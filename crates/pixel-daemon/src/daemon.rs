@@ -998,8 +998,9 @@ fn pruned_watch_dirs(roots: &[PathBuf]) -> Vec<PathBuf> {
 /// `logs` for the `HEAD` reflog every commit, checkout and reset appends to.
 const GIT_WATCHED_DIRS: [&str; 3] = ["", "info", "logs"];
 
-/// Add one non-recursive watch per directory in a single backend commit;
-/// return how many hold one. A directory removed since the walk is skipped.
+/// Add one non-recursive watch per directory in one `update_paths` batch
+/// (one more per vanished directory); return the directories that hold one.
+/// A directory removed since the walk is skipped.
 fn watch_each(watcher: &mut impl Watcher, dirs: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
     let mut ops: Vec<PathOp> = dirs
         .iter()
