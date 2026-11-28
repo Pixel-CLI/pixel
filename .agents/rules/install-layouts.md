@@ -5,7 +5,7 @@ paths:
 
 # Install Layouts
 
-Loaded when `pixel-install` is in play. `install`, `uninstall` and `doctor`
+Loaded when `pixel-setup` is in play. `install`, `uninstall` and `doctor`
 run on machines whose layout the author did not choose; test the layouts
 below beside the ordinary one.
 

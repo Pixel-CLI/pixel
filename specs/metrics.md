@@ -110,8 +110,10 @@ Where a host hides a command's stderr, or shows only the header a
 non-terminal stderr gets, `pixel run-hook metrics` replays the finalized line,
 rows included, through the host's user-visible channel after a call that ran
 `pixel`. It never answers with `additionalContext`: the line is not replayed
-into the model's context, and no prompt asks the model to repeat it. A global "latest record" is unsafe under concurrency and is never used;
-each relay matches its own invocation.
+into the model's context, and no prompt asks the model to repeat a command's
+line (the one request to repeat a line is Devin's and Antigravity's
+prompt-submit line, under **Hooks** above). A global "latest record" is unsafe
+under concurrency and is never used; each relay matches its own invocation.
 
 | Provider | Relay |
 |---|---|
