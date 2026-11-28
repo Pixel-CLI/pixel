@@ -267,3 +267,34 @@ fn a_go_call_through_a_major_version_import_should_link_the_package_before_the_s
         )]
     );
 }
+
+/// `v1.Run()` through `example.com/app/api/v1`, the Kubernetes layout whose
+/// directory declares `package v1`: `v1` is never a major-version suffix,
+/// so the last element still names the package.
+#[test]
+fn a_go_package_named_v1_should_keep_its_name() {
+    let root = tempfile::tempdir().unwrap();
+    write(
+        root.path(),
+        "main.go",
+        "package main\n\nimport \"example.com/app/api/v1\"\n\nfunc main() {\n\tv1.Run()\n}\n",
+    );
+    write(
+        root.path(),
+        "api/v1/types.go",
+        "package v1\n\nfunc Run() {}\n",
+    );
+    write(root.path(), "internal/start/start.go", START);
+    let db = root.path().join(".pixel/graph.db");
+    fs::create_dir_all(db.parent().unwrap()).unwrap();
+    build_graph(root.path(), &db).unwrap();
+
+    assert_eq!(
+        runs_reached_from_main(&db),
+        vec![(
+            "api/v1/types.go#Run#function".to_string(),
+            EdgeKind::Calls,
+            Tier::Probable,
+        )]
+    );
+}
