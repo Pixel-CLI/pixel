@@ -104,7 +104,8 @@ preserved. `pixel setup` no longer cleans up what earlier releases registered
 (the `guard`, `session-start`, `prompt-submit`, `post-compaction` and
 `post-tool-use` verbs of `run-hook`): delete those entries by hand. `pixel
 doctor` lists them, with the instruction block an earlier release left in
-Codex's `developer_instructions` or Pi's `APPEND_SYSTEM.md`, under
+Codex's `developer_instructions`, a home `CLAUDE.md` or `AGENTS.md`,
+OpenCode's, zcode's or Pi's `AGENTS.md`, or Pi's `APPEND_SYSTEM.md`, under
 `install.leftovers`. The binary
 still answers them with exit 0, so a leftover does not block a tool call. Native
 reads need no Pixel retrieval callback.
@@ -125,8 +126,8 @@ you review it with `/hooks`. It adds no native-search rewrite or denial.
 Do not copy the full agent prompt into `developer_instructions`. `pixel setup`
 no longer removes a Pixel block an earlier release left in
 `developer_instructions` or in a project `AGENTS.md`: delete it by hand (the
-`<!-- pixel:managed:begin -->` and `<!-- pixel:setup:start -->` markers
-delimit it). Existing sessions retain previously received context until a
+`<!-- pixel:managed:begin -->` or, in a project `AGENTS.md` from 0.6.1,
+`<!-- pixel:warp-retrieval:begin -->` markers delimit it). Existing sessions retain previously received context until a
 fresh session.
 
 ### Pi

@@ -722,8 +722,10 @@ fn retired_hook_verb(verb: &str) -> bool {
 }
 
 /// The hooks of a settings value that an earlier release registered and
-/// `pixel setup` no longer cleans up (#965), as `Event→verb` lines in the
-/// file's order, for `pixel doctor` to name.
+/// `pixel setup` no longer cleans up (#965), as `Event→verb` lines, for
+/// `pixel doctor` to name: events by name (`serde_json`'s map is a
+/// `BTreeMap` here, its `preserve_order` feature is off), the entries of one
+/// event in the file's order.
 pub(crate) fn retired_pixel_hooks(value: &Value, exe: &Path) -> Vec<String> {
     let Some(events) = value.get("hooks").and_then(Value::as_object) else {
         return Vec::new();
@@ -761,8 +763,34 @@ mod tests {
         }})
     }
 
+    /// The events of a file come out by name, whatever order the file wrote
+    /// them in; the entries of one event keep the file's order.
     #[test]
-    fn retired_hooks_should_be_named_per_event_in_file_order() {
+    fn retired_hooks_should_sort_events_by_name_and_keep_each_event_s_entries_in_file_order() {
+        let exe = Path::new("/usr/local/bin/pixel");
+        let text = [
+            r#"{"hooks":{"#,
+            r#""UserPromptSubmit":[{"hooks":[{"type":"command","command":"pixel run-hook prompt-submit"}]}],"#,
+            r#""SessionStart":[{"hooks":[{"type":"command","command":"pixel run-hook session-start"}]},"#,
+            r#"{"hooks":[{"type":"command","command":"pixel run-hook post-compaction"}]}],"#,
+            r#""PreToolUse":[{"hooks":[{"type":"command","command":"pixel run-hook guard"}]}]"#,
+            r"}}",
+        ]
+        .join("\n");
+        let value: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(
+            retired_pixel_hooks(&value, exe),
+            [
+                "PreToolUse→guard",
+                "SessionStart→session-start",
+                "SessionStart→post-compaction",
+                "UserPromptSubmit→prompt-submit",
+            ]
+        );
+    }
+
+    #[test]
+    fn retired_hooks_should_be_named_per_event() {
         let exe = Path::new("/usr/local/bin/pixel");
         assert_eq!(
             retired_pixel_hooks(&settings_of_0_4_0(), exe),

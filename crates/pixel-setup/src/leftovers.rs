@@ -62,13 +62,48 @@ fn retired_hooks(path: PathBuf, exe: &Path) -> Option<Leftover> {
     })
 }
 
+/// The instruction files an earlier release wrote a managed block into,
+/// besides Codex's `developer_instructions`, with the agent that reads each
+/// in every session when there is one: `CLAUDE.md` and `AGENTS.md` at the
+/// home and under `.claude/`, zcode's and Pi's `AGENTS.md` (0.1.0), OpenCode's
+/// `AGENTS.md` (through 0.7.1) and Pi's `APPEND_SYSTEM.md` (before 0.8).
+fn instruction_files(
+    home: &Path,
+    opencode_dir: &Path,
+    pi_agent_dir: &Path,
+) -> [(PathBuf, Option<&'static str>); 8] {
+    [
+        (home.join(".claude/CLAUDE.md"), Some("Claude Code")),
+        (home.join(".claude/AGENTS.md"), None),
+        (home.join("CLAUDE.md"), None),
+        (home.join("AGENTS.md"), None),
+        (opencode_dir.join("AGENTS.md"), Some("OpenCode")),
+        (home.join(".zcode/AGENTS.md"), Some("zcode")),
+        (pi_agent_dir.join("AGENTS.md"), Some("Pi")),
+        (pi_agent_dir.join(PI_APPEND_FILE), Some("Pi")),
+    ]
+}
+
+/// The managed block of one instruction file, when it holds one.
+fn instruction_block(path: PathBuf, reader: Option<&str>) -> Option<Leftover> {
+    let bytes = managed_block_len(&fs::read_to_string(&path).ok()?)?;
+    let read_by = reader.map_or_else(String::new, |agent| {
+        format!(", read by {agent} in every session")
+    });
+    Some(Leftover {
+        what: format!("a {MANAGED_BEGIN} block of {bytes} bytes{read_by}"),
+        path,
+    })
+}
+
 /// Everything an earlier release left for the agents of `home`: retired
-/// hooks in the Claude, Devin and Codex hook files, and the managed
-/// instruction block in Codex's `developer_instructions` and in Pi's
-/// `APPEND_SYSTEM.md`. In that order; empty on a current install.
+/// hooks in the Claude, Devin and Codex hook files, the managed instruction
+/// block in Codex's `developer_instructions`, then the same block in each
+/// file of [`instruction_files`]. In that order; empty on a current install.
 pub(crate) fn find(
     home: &Path,
     codex_home: &Path,
+    opencode_dir: &Path,
     pi_agent_dir: &Path,
     exe: &Path,
 ) -> Vec<Leftover> {
@@ -88,17 +123,11 @@ pub(crate) fn find(
             ),
         });
     }
-    let append = pi_agent_dir.join(PI_APPEND_FILE);
-    if let Some(bytes) = fs::read_to_string(&append)
-        .ok()
-        .as_deref()
-        .and_then(managed_block_len)
-    {
-        found.push(Leftover {
-            path: append,
-            what: format!("a {MANAGED_BEGIN} block of {bytes} bytes, read by Pi in every session"),
-        });
-    }
+    found.extend(
+        instruction_files(home, opencode_dir, pi_agent_dir)
+            .into_iter()
+            .filter_map(|(path, reader)| instruction_block(path, reader)),
+    );
     found
 }
 
@@ -174,6 +203,7 @@ mod tests {
         find(
             home,
             &home.join(".codex"),
+            &home.join(".config/opencode"),
             &home.join(".pi/agent"),
             Path::new("/usr/local/bin/pixel"),
         )
@@ -279,6 +309,63 @@ mod tests {
                 },
             ]
         );
+    }
+
+    /// What 0.1.0 wrote into the home's instruction files and what OpenCode's
+    /// `AGENTS.md` kept through 0.7.1: each block named with its file and,
+    /// where one agent loads the file, that agent. The user's text around a
+    /// block does not count, and a file without a block is not named.
+    #[test]
+    fn find_should_name_the_managed_block_of_every_instruction_file_an_earlier_release_wrote() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let files = [
+            ".claude/CLAUDE.md",
+            ".claude/AGENTS.md",
+            "CLAUDE.md",
+            "AGENTS.md",
+            ".config/opencode/AGENTS.md",
+            ".zcode/AGENTS.md",
+            ".pi/agent/AGENTS.md",
+        ];
+        for (i, rel) in files.iter().enumerate() {
+            let path = home.join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(
+                &path,
+                format!("# Mine\n\n{}\n\nMine after.\n", block(&"x".repeat(i))),
+            )
+            .unwrap();
+        }
+        fs::write(home.join(".pi/agent/APPEND_SYSTEM.md"), "Mine only.\n").unwrap();
+        let named = |i: usize, read_by: &str| Leftover {
+            path: home.join(files[i]),
+            what: format!(
+                "a {MANAGED_BEGIN} block of {} bytes{read_by}",
+                block(&"x".repeat(i)).len()
+            ),
+        };
+        assert_eq!(
+            find_in(home),
+            [
+                named(0, ", read by Claude Code in every session"),
+                named(1, ""),
+                named(2, ""),
+                named(3, ""),
+                named(4, ", read by OpenCode in every session"),
+                named(5, ", read by zcode in every session"),
+                named(6, ", read by Pi in every session"),
+            ]
+        );
+
+        for rel in files {
+            fs::write(
+                home.join(rel),
+                "# Mine, mentioning pixel:managed in passing.\n",
+            )
+            .unwrap();
+        }
+        assert_eq!(find_in(home), []);
     }
 
     #[test]
