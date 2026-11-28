@@ -169,8 +169,10 @@ fn a_stderr_that_is_not_a_terminal_gets_the_identity_header_alone() {
     assert_success(&full);
     let full_event = fixture.events("search-content").pop().unwrap();
     let full_block = metric_lines(&full).pop().unwrap();
+    // Since #1416 a search is measured against its own answer: the full
+    // block carries that row, which the header-alone runs below must drop.
     assert!(
-        full_block.contains("estimated LLM context saved:"),
+        full_block.contains("§ a native search returns the same output"),
         "{full_block}"
     );
 
