@@ -29,6 +29,10 @@ use super::chain::{BRIEF_TAG, Evidence, RichHit, SymbolHit};
 use super::decision_log;
 use super::sent::Seen;
 
+mod roster;
+pub(crate) use roster::is_pack;
+use roster::{Entry, Roster};
+
 /// Environment kill switch of the pack (`0`, `false` or `off`): the brief is
 /// then the packet it was before the pack existed.
 pub(crate) const PACK_ENV: &str = "PIXEL_BRIEF_PACK";
@@ -79,6 +83,11 @@ const MAX_BLOCK_CHARS: usize = 8_000;
 const MAX_FILE_LINES: u64 = 20_000;
 /// Files one pack reads.
 const MAX_FILES: usize = 16;
+/// Files read to name the function of each site of the list of every site.
+const ROSTER_FILES: usize = 64;
+/// The list of every site may keep this fraction of the parts from the
+/// blocks (one in `ROSTER_SHARE`); it takes any room they leave besides.
+const ROSTER_SHARE: usize = 4;
 /// Longest declaration looked for around a match.
 const LONG_DECL_LINES: usize = 400;
 /// Lines of a long function shown around a match in it.
@@ -233,6 +242,11 @@ pub(crate) struct Pack {
     /// Blocks a locator contributed.
     locators: usize,
     fallback: bool,
+    /// Every code site of the symbols, for the line-per-site list of the ones
+    /// no block shows.
+    roster: Option<Roster>,
+    /// The limit the list is fitted to.
+    limit: Limit,
 }
 
 impl Pack {
@@ -282,7 +296,7 @@ impl Pack {
         let mut pack = self.clone();
         pack.searched = format!("{notice}\n{}", pack.searched);
         while !pack.blocks.is_empty() {
-            let text = pack.text_hedged(true);
+            let text = pack.text_within(true, limit);
             if fits(&text, limit) {
                 return Some(text);
             }
@@ -300,8 +314,15 @@ impl Pack {
 
     /// [`Pack::text`]; `hedge` (the packet it replaces was cut short, so the
     /// search behind it may have missed something) ends a complete pack on the
-    /// lead line instead of the directive.
+    /// lead line instead of the directive. The list of every site is fitted to
+    /// the limit the pack was built for ([`Input::limit`]), which is the limit
+    /// the brief delivers it under; [`Pack::text_within`] takes another.
     pub(crate) fn text_hedged(&self, hedge: bool) -> String {
+        self.text_within(hedge, self.limit)
+    }
+
+    /// [`Pack::text_hedged`] with the list of every site fitted to `limit`.
+    pub(crate) fn text_within(&self, hedge: bool, limit: Limit) -> String {
         let mut lines = vec![BRIEF_TAG.to_string(), self.searched.clone()];
         lines.extend(self.blocks.iter().map(Block::text));
         lines.push(
@@ -312,7 +333,26 @@ impl Pack {
             }
             .to_string(),
         );
-        lines.join("\n")
+        let text = lines.join("\n");
+        self.place_roster(&text, &|text| fits(text, limit))
+    }
+
+    /// The pack carries the list of every code site of its symbols.
+    #[cfg(test)]
+    pub(crate) const fn lists_sites(&self) -> bool {
+        self.roster.is_some()
+    }
+
+    /// `text` (this pack's text, or the brief made of it) with one line per
+    /// code site of the pack's symbols that no block of `text` shows, as many
+    /// as `fits` accepts, and the line under the header that says how many
+    /// sites are covered. A list placed before is replaced; `text` is returned
+    /// as it is when the pack has no list or `text` holds no pack header.
+    pub(crate) fn place_roster(&self, text: &str, fits: &dyn Fn(&str) -> bool) -> String {
+        match self.roster.as_ref().filter(|_| roster::is_pack(text)) {
+            Some(roster) => roster::place(text, roster, fits),
+            None => text.to_string(),
+        }
     }
 }
 
@@ -393,9 +433,24 @@ pub(crate) fn split_parts(text: &str, max: usize) -> Vec<String> {
 }
 
 /// Whether the text fits `parts` parts.
-fn fits(text: &str, limit: Limit) -> bool {
+pub(crate) fn fits(text: &str, limit: Limit) -> bool {
     let cut = split_parts(text, limit.chars);
     cut.len() <= limit.parts && cut.iter().all(|part| part.len() <= limit.chars)
+}
+
+/// What is left of the parts once `text` is cut into them, measured as
+/// [`fits`] measures (bytes of a part, a continuation line for each part
+/// after the first): none when the text does not fit.
+fn room(text: &str, limit: Limit) -> usize {
+    let cut = split_parts(text, limit.chars);
+    if cut.len() > limit.parts {
+        return 0;
+    }
+    let last = cut
+        .last()
+        .map_or(limit.chars, |part| limit.chars.saturating_sub(part.len()));
+    let later = limit.chars.saturating_sub(CONTINUATION_CHARS + 1);
+    last + (limit.parts - cut.len()) * later
 }
 
 // ---------------------------------------------------------------------------
@@ -861,30 +916,35 @@ pub(crate) struct Window {
 
 /// The window of the site at `line` at `detail`, kept inside the function
 /// that holds the line when one does, blank edges trimmed.
+#[cfg(test)]
 pub(crate) fn site_window(lines: &[String], line: u64, detail: Detail) -> Option<Window> {
+    site_window_in(lines, &function_spans(lines), line, detail)
+}
+
+/// [`site_window`] with the [`function_spans`] of `lines` already found.
+pub(crate) fn site_window_in(
+    lines: &[String],
+    spans: &[Span],
+    line: u64,
+    detail: Detail,
+) -> Option<Window> {
     let at = usize::try_from(line.checked_sub(1)?).ok()?;
     if at >= lines.len() {
         return None;
     }
-    let signature = answer::enclosing_start(1, lines, line);
-    let start = usize::try_from(signature.checked_sub(1)?).ok()?;
-    let function = lines
-        .get(start)
-        .filter(|text| answer::is_signature(text))
-        .and_then(|text| answer::symbol_of_signature(text));
-    let (end, _) = decl_end(lines, start, 400);
-    let inside = function.is_some() && signature <= line && at <= end;
+    let span = innermost(spans, at);
     let (before, after) = detail.around();
     let (mut first, mut last) = (
         line.saturating_sub(before).max(1),
         (line + after).min(lines.len() as u64),
     );
-    if inside {
-        if detail == Detail::Function && end - start < FUNCTION_LINES {
-            (first, last) = (signature, end as u64 + 1);
+    if let Some(span) = span {
+        let (signature, end) = (span.start as u64 + 1, span.end as u64 + 1);
+        if detail == Detail::Function && span.end - span.start < FUNCTION_LINES {
+            (first, last) = (signature, end);
         }
         first = first.max(signature);
-        last = last.min(end as u64 + 1);
+        last = last.min(end);
     }
     let blank = |number: u64| {
         usize::try_from(number - 1)
@@ -898,14 +958,244 @@ pub(crate) fn site_window(lines: &[String], line: u64, detail: Detail) -> Option
     while last > line && blank(last) {
         last -= 1;
     }
-    let test = answer::in_test_module(lines, line)
-        || function.as_deref().is_some_and(answer::is_test_symbol);
+    let (function, test) = enclosing_in(lines, spans, line);
     Some(Window {
         first,
         last,
         funcs: function.into_iter().collect(),
         test,
     })
+}
+
+/// A function assigned to a name: `const run = async (a) => {`,
+/// `private run = function (`, `run: (a) =>`.
+static ASSIGNED_FN: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"^\s*(?:(?:export|default|public|private|protected|internal|static|readonly|override|async)\s+)*(?:(?:const|let|var)\s+)?([A-Za-z_$][\w$]*)\s*(?::[^=]*)?[=:]\s*(?:async\s*)?(?:function\b|\([^)]*\)\s*(?::[^=]*)?=>|[A-Za-z_$][\w$]*\s*=>)",
+    )
+    .expect("the assigned-function pattern is a literal")
+});
+/// A method of a class or an object, with the words before its name
+/// (modifiers, a return type): `async run(a: T): R {`,
+/// `public static void main(String[] args) {`, `int Foo::bar(int x) {`.
+static METHOD: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"^\s*((?:[A-Za-z_$][\w$<>\[\],.?*&:]*\s+)*?)([A-Za-z_$~][\w$:~]*)\s*(?:<[^>]*>)?\(([^)]*)\)\s*(?:const\s*)?(?:(?::|->|throws)[^={;]*)?\{\s*$",
+    )
+    .expect("the method pattern is a literal")
+});
+/// Words that start a statement, not a declaration: never the name of a
+/// method, nor a word before one.
+const STATEMENTS: &[&str] = &[
+    "if",
+    "elif",
+    "elseif",
+    "for",
+    "foreach",
+    "while",
+    "until",
+    "unless",
+    "switch",
+    "when",
+    "catch",
+    "return",
+    "await",
+    "new",
+    "typeof",
+    "sizeof",
+    "else",
+    "do",
+    "try",
+    "with",
+    "using",
+    "lock",
+    "synchronized",
+    "match",
+    "loop",
+    "defer",
+    "go",
+    "throw",
+    "yield",
+    "delete",
+];
+/// Longest function a site is placed in.
+const ENCLOSING_DECL_LINES: usize = 2_000;
+
+/// Whether `line` declares a value (`const`, `let`, `var`), not a function
+/// (`const fn`, `static int foo(`).
+fn value_declaration(line: &str) -> bool {
+    let mut words = line
+        .split_whitespace()
+        .skip_while(|word| *word == "export" || *word == "pub" || word.starts_with("pub("));
+    match words.next() {
+        Some("const" | "let" | "var") => {
+            !matches!(words.next(), Some("fn" | "async" | "unsafe" | "extern"))
+        }
+        // `static X: T = …` in Rust; `static int foo(…) {` declares a function.
+        Some("static") => line.contains('=') && !line.contains("=>"),
+        _ => false,
+    }
+}
+
+/// An anonymous function: `function (a) {`, `export default function () {`,
+/// `setTimeout(function () {`. It is named by what it is assigned to, if
+/// anything.
+static ANONYMOUS_FN: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\bfunction\s*\*?\s*\(").expect("the anonymous-function pattern is a literal")
+});
+
+/// Whether files at `path` call a function with a block after it
+/// (`withContext(ctx) {` in Kotlin, Swift, Scala, Groovy, Ruby): a bare
+/// `name(args) {` there is a call, never a declaration.
+fn trailing_closures(path: &str) -> bool {
+    let extension = path.rsplit_once('.').map_or("", |(_, extension)| extension);
+    matches!(
+        extension,
+        "kt" | "kts" | "swift" | "scala" | "sc" | "groovy" | "gradle" | "rb"
+    )
+}
+
+/// Whether `name(args) {` with no word before the name reads as a call that
+/// ends in a block, not a method: a macro (`FOR_EACH(x) {`), arguments that
+/// hold a literal or a function (`describe('x', () => {`), or any bare form in
+/// a language with trailing closures.
+fn bare_call(name: &str, args: &str, closures: bool) -> bool {
+    let macro_name = name.chars().any(|ch| ch.is_ascii_uppercase())
+        && name
+            .chars()
+            .all(|ch| ch.is_ascii_uppercase() || ch.is_ascii_digit() || ch == '_');
+    // A parameter with a default (`name = 'x'`) is a declaration's; a literal
+    // or a function passed as it is, a call's.
+    let passed = |arg: &str| {
+        let arg = arg.trim();
+        let default = arg.split_once('=').is_some_and(|(param, value)| {
+            !value.starts_with('>')
+                && !param.trim().is_empty()
+                && param
+                    .trim()
+                    .chars()
+                    .all(|ch| ch.is_alphanumeric() || matches!(ch, '_' | '$' | ':' | ' ' | '?'))
+        });
+        !default
+            && (arg.starts_with(['\'', '"', '`'])
+                || arg.contains("=>")
+                || arg.starts_with("function")
+                || arg.starts_with("async "))
+    };
+    closures || macro_name || args.split(',').any(passed)
+}
+
+/// Test macros that open a test body (GoogleTest): `TEST(Suite, Name) {`.
+const TEST_MACROS: &[&str] = &["TEST", "TEST_F", "TEST_P", "TYPED_TEST", "TYPED_TEST_P"];
+
+/// The name of the function, method or type `line` starts, when it starts
+/// one: a value declaration counts only when a function is assigned, an
+/// anonymous function only by the name it is assigned to. A keyword
+/// declaration (`fn`, `def`, `function`, `class`…) names what follows the
+/// keyword, unless that word is a return type the method shape puts before
+/// the name (`static int foo(void) {`). `closures`: the file's language calls
+/// with a trailing block ([`trailing_closures`]).
+fn callable(line: &str, closures: bool) -> Option<String> {
+    let statement = |word: &str| STATEMENTS.contains(&word);
+    let assigned = || {
+        let found = ASSIGNED_FN.captures(line)?;
+        let name = found.get(1)?.as_str();
+        (!statement(name)).then(|| name.to_string())
+    };
+    if ANONYMOUS_FN.is_match(line) {
+        return assigned();
+    }
+    let method = METHOD.captures(line).and_then(|found| {
+        let before = found.get(1).map_or("", |words| words.as_str());
+        let name = found.get(2)?.as_str();
+        let args = found.get(3).map_or("", |args| args.as_str());
+        // A test macro is a test, named by its arguments.
+        if before.trim().is_empty() && TEST_MACROS.contains(&name) {
+            return Some((before, Some(format!("{name}({})", args.trim()))));
+        }
+        let declares = !statement(name)
+            && !before.split_whitespace().any(statement)
+            && (!before.trim().is_empty() || !bare_call(name, args, closures));
+        Some((before, declares.then(|| name.to_string())))
+    });
+    if answer::is_signature(line) && !value_declaration(line) {
+        // `const fn name`: the name follows `fn`, not `const`.
+        let named = answer::symbol_of_signature(&line.replacen("const fn ", "fn ", 1));
+        return match (&method, named) {
+            // The keyword's next word is a type before the method's name.
+            (Some((before, Some(name))), Some(named))
+                if before.split_whitespace().any(|word| word == named) =>
+            {
+                Some(name.clone())
+            }
+            (_, named) => named,
+        };
+    }
+    match method {
+        Some((_, name)) => name,
+        None => assigned(),
+    }
+}
+
+/// A function, method or type of a file: the 0-based lines it spans.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Span {
+    pub(crate) start: usize,
+    pub(crate) end: usize,
+    pub(crate) name: String,
+}
+
+/// Every function, method and type `lines` declares, with where it ends:
+/// one pass over the file, reused for each site in it.
+#[cfg(test)]
+pub(crate) fn function_spans(lines: &[String]) -> Vec<Span> {
+    function_spans_for("", lines)
+}
+
+/// [`function_spans`] of the file at `path`, read by its language's syntax.
+pub(crate) fn function_spans_for(path: &str, lines: &[String]) -> Vec<Span> {
+    let closures = trailing_closures(path);
+    lines
+        .iter()
+        .enumerate()
+        .filter_map(|(start, line)| {
+            let name = callable(line, closures)?;
+            let (end, _) = decl_end(lines, start, ENCLOSING_DECL_LINES);
+            Some(Span { start, end, name })
+        })
+        .collect()
+}
+
+/// The innermost span that holds the 0-based line `at`.
+fn innermost(spans: &[Span], at: usize) -> Option<&Span> {
+    spans
+        .iter()
+        .filter(|span| span.start <= at && at <= span.end)
+        .max_by_key(|span| span.start)
+}
+
+/// The function that holds line `line` (1-based) of `lines`, by its
+/// [`function_spans`], and whether the line sits in test code. A statement
+/// that only declares a value (`const path = check(…)`) is not the function:
+/// the declaration around it is.
+pub(crate) fn enclosing_in(lines: &[String], spans: &[Span], line: u64) -> (Option<String>, bool) {
+    let Some(at) = line
+        .checked_sub(1)
+        .and_then(|at| usize::try_from(at).ok())
+        .filter(|at| *at < lines.len())
+    else {
+        return (None, false);
+    };
+    let function = innermost(spans, at).map(|span| span.name.clone());
+    let test = answer::in_test_module(lines, line)
+        || function.as_deref().is_some_and(|name| {
+            answer::is_test_symbol(name)
+                || TEST_MACROS.iter().any(|test| {
+                    name.strip_prefix(test)
+                        .is_some_and(|rest| rest.starts_with('('))
+                })
+        });
+    (function, test)
 }
 
 /// Windows of one file, overlapping or touching ones joined.
@@ -1094,6 +1384,10 @@ pub(crate) struct Input {
     pub(crate) facts: Vec<String>,
     pub(crate) wants_tests: bool,
     pub(crate) wants_docs: bool,
+    /// The pack lists every code site of its symbols that no block shows: the
+    /// prompt is a question about code (see `Brief::lists_sites`), not a chat
+    /// message whose words happen to name a symbol.
+    pub(crate) list_sites: bool,
     /// Blocks a locator found for a question about a setting or about tests,
     /// best first. They stand beside the symbols' blocks, and alone when the
     /// prompt names no symbol.
@@ -1128,6 +1422,8 @@ struct Files<'a> {
     evidence: &'a dyn Evidence,
     deadline: Instant,
     held: HashMap<String, Option<Vec<String>>>,
+    /// The [`function_spans`] of each file read, found once.
+    spans: HashMap<String, Vec<Span>>,
     searched: HashMap<String, Vec<RichHit>>,
 }
 
@@ -1137,8 +1433,25 @@ impl<'a> Files<'a> {
             evidence,
             deadline,
             held: HashMap::new(),
+            spans: HashMap::new(),
             searched: HashMap::new(),
         }
+    }
+
+    /// [`Files::get`] and the functions of the file.
+    fn with_spans(&mut self, path: &str) -> Option<(&Vec<String>, &Vec<Span>)> {
+        self.with_spans_within(path, MAX_FILES)
+    }
+
+    /// [`Files::get_within`] and the functions of the file.
+    fn with_spans_within(&mut self, path: &str, cap: usize) -> Option<(&Vec<String>, &Vec<Span>)> {
+        self.get_within(path, cap)?;
+        let lines = self.held.get(path).and_then(Option::as_ref)?;
+        let spans = self
+            .spans
+            .entry(path.to_string())
+            .or_insert_with(|| function_spans_for(path, lines));
+        Some((lines, spans))
     }
 
     /// The rows of the literal search of `needle`, searched once.
@@ -1157,8 +1470,13 @@ impl<'a> Files<'a> {
     }
 
     fn get(&mut self, path: &str) -> Option<&Vec<String>> {
+        self.get_within(path, MAX_FILES)
+    }
+
+    /// [`Files::get`] with room for `cap` files read in all.
+    fn get_within(&mut self, path: &str, cap: usize) -> Option<&Vec<String>> {
         if !self.held.contains_key(path) {
-            if self.held.len() >= MAX_FILES || Instant::now() >= self.deadline {
+            if self.held.len() >= cap || Instant::now() >= self.deadline {
                 return None;
             }
             let lines = self
@@ -1472,15 +1790,66 @@ pub(crate) fn build(
         }
         levels.push(ladder);
         let stage = select(&base, &tests, &levels, &vec![0; levels.len()]);
-        if let Some((pack, _)) = assemble(input, &targets, &stage, fallback, false) {
+        if let Some((pack, _)) = assemble(input, &targets, &stage, fallback, false, 0) {
             publish(&pack);
         }
     }
     let tests = unseen_tests(tests);
-    // Raise the detail of each target, in turn, while everything still fits.
+    // The list of every site is read last: the blocks had the files first.
+    // It is read whether or not it is listed, so the count and the blocks
+    // leave out the same rows that are no site (a caller's first line, a line
+    // past the end of its file) either way.
+    let mut found = roster_of(&targets, input, &mut files);
+    if !input.list_sites {
+        found.roster = None;
+    }
+    let roster = found.roster;
+    // A block that stands only for graph rows that are not sites (a caller's
+    // first line) shows no site: the list shows the calls instead.
+    if !found.phantoms.is_empty() {
+        // Every site found, the ones past the list's cap too.
+        let real: HashSet<(&str, u64)> = found
+            .sites
+            .iter()
+            .map(|(path, line)| (path.as_str(), *line))
+            .collect();
+        for level in levels.iter_mut().flatten() {
+            level
+                .blocks
+                .retain(|candidate| !phantom_only(candidate, &found.phantoms, &real));
+        }
+    }
+    // The header counts the sites the list stands for.
+    let phantoms = found.phantoms.len();
+    let counted = |(candidates, sites): (Vec<Candidate>, usize)| {
+        let sites = roster
+            .as_ref()
+            .map_or_else(|| sites.saturating_sub(phantoms), Roster::total);
+        (candidates, sites)
+    };
+    // Room for the sites the blocks do not show, at most a share of the parts.
     let mut chosen = vec![0; levels.len()];
-    let mut best = select(&base, &tests, &levels, &chosen);
-    let fits_all = assemble(input, &targets, &best, fallback, true).is_some_and(|(_, all)| all);
+    let reserve = roster.as_ref().map_or(0, |roster| {
+        let first = assemble(
+            input,
+            &targets,
+            &counted(select(&base, &tests, &levels, &chosen)),
+            fallback,
+            true,
+            0,
+        );
+        let shown: Vec<(String, u64, u64)> = first.map_or_default(|(pack, _)| pack.ranges());
+        let missing = roster.size_where(|entry| {
+            !shown
+                .iter()
+                .any(|(path, a, b)| *path == entry.path && (*a..=*b).contains(&entry.line))
+        });
+        missing.min(input.limit.parts * input.limit.chars / ROSTER_SHARE)
+    });
+    // Raise the detail of each target, in turn, while everything still fits.
+    let mut best = counted(select(&base, &tests, &levels, &chosen));
+    let fits_all =
+        assemble(input, &targets, &best, fallback, true, reserve).is_some_and(|(_, all)| all);
     for index in 0..levels.len() {
         if !fits_all {
             break;
@@ -1488,15 +1857,181 @@ pub(crate) fn build(
         for step in (1..levels[index].len()).rev() {
             let mut trial = chosen.clone();
             trial[index] = step;
-            let stage = select(&base, &tests, &levels, &trial);
-            if assemble(input, &targets, &stage, fallback, true).is_some_and(|(_, all)| all) {
+            let stage = counted(select(&base, &tests, &levels, &trial));
+            if assemble(input, &targets, &stage, fallback, true, reserve)
+                .is_some_and(|(_, all)| all)
+            {
                 chosen = trial;
                 best = stage;
                 break;
             }
         }
     }
-    assemble(input, &targets, &best, fallback, true).map(|(pack, _)| pack)
+    let mut pack =
+        assemble(input, &targets, &best, fallback, true, reserve).map(|(pack, _)| pack)?;
+    if ends_incomplete(found.late, input.list_sites) {
+        pack.complete = false;
+    }
+    pack.roster = roster;
+    pack.limit = input.limit;
+    Some(pack)
+}
+
+/// The window ended while the files of the list were read (`late`): some of
+/// its lines are unverified, and a pack that lists them does not say it is
+/// complete. A pack that lists nothing shows only whole blocks, whatever was
+/// left unread.
+const fn ends_incomplete(late: bool, list_sites: bool) -> bool {
+    late && list_sites
+}
+
+/// Whether `candidate` is a usage block whose range holds a graph row that is
+/// not a site and none of the real sites.
+fn phantom_only(
+    candidate: &Candidate,
+    phantoms: &[(String, u64)],
+    real: &HashSet<(&str, u64)>,
+) -> bool {
+    if candidate.part != Part::Usage || candidate.block.head.contains("(reaches ") {
+        return false;
+    }
+    let Some((path, first, last)) = block_range(&candidate.block) else {
+        return false;
+    };
+    let holds = |line: &u64| (first..=last).contains(line);
+    phantoms
+        .iter()
+        .any(|(held, line)| *held == path && holds(line))
+        && !real.iter().any(|(held, line)| *held == path && holds(line))
+}
+
+/// Whether `name` is one identifier (`check`, `$el`, `Foo::bar`), not a
+/// passage of words or punctuation.
+fn identifier(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .chars()
+            .all(|ch| ch.is_alphanumeric() || matches!(ch, '_' | '$' | ':'))
+}
+
+/// The functions of a file read without them.
+static NO_SPANS: Vec<Span> = Vec::new();
+
+/// What [`roster_of`] found.
+struct RosterFound {
+    roster: Option<Roster>,
+    /// Graph caller rows that are not sites: the line, once read, does not
+    /// hold the name (it is where the caller starts, not the call), or the
+    /// file read has no such line (the index is older than the file).
+    phantoms: Vec<(String, u64)>,
+    /// Every site found, also those past the list's [`roster::MAX_ENTRIES`].
+    sites: HashSet<(String, u64)>,
+    /// The window ended before every file of the list was read.
+    late: bool,
+}
+
+/// Every code site of the symbols the pack is about, by the search the
+/// header counts them with (one search per symbol, as the usage blocks),
+/// each with the function that holds it and its source line.
+fn roster_of(targets: &[Target], input: &Input, files: &mut Files) -> RosterFound {
+    let mut phantoms: Vec<(String, u64)> = Vec::new();
+    let mut names: Vec<String> = Vec::new();
+    let mut entries: Vec<Entry> = Vec::new();
+    let mut at: HashMap<(String, u64), usize> = HashMap::new();
+    let mut unread = false;
+    let mut done: Vec<&str> = Vec::new();
+    for target in targets {
+        // The same name with a second definition counts its sites once, as
+        // the header does.
+        if target.region.is_none() && done.contains(&target.name.as_str()) {
+            continue;
+        }
+        done.push(&target.name);
+        if !names.contains(&target.name) {
+            names.push(target.name.clone());
+        }
+        let (definition, like) = site_filters(target);
+        let sites = pick_sites(
+            &target.rows,
+            &target.name,
+            definition,
+            like,
+            input.wants_docs,
+            usize::MAX,
+        );
+        // Only a symbol's name is looked for as a word: a passage or a region
+        // may match across words or punctuation `word_in` would reject.
+        let word = target.region.is_none() && identifier(&target.name);
+        let texts: HashMap<(&str, u64), &str> = target
+            .rows
+            .iter()
+            .filter_map(|row| Some(((row.path.as_str(), row.line), row.text.as_deref()?)))
+            .collect();
+        for site in &sites.code {
+            // Telling a site from a row that is none needs the file's lines
+            // only; the function around a site is for the list's line.
+            let file = if input.list_sites {
+                files.with_spans_within(&site.path, ROSTER_FILES)
+            } else {
+                files
+                    .get_within(&site.path, ROSTER_FILES)
+                    .map(|lines| (lines, &NO_SPANS))
+            };
+            unread |= file.is_none();
+            let read = file
+                .and_then(|(lines, _)| lines.get(usize::try_from(site.line.checked_sub(1)?).ok()?))
+                .map(String::as_str);
+            let past_end = file.is_some() && read.is_none();
+            if past_end || (word && read.is_some_and(|line| !answer::word_in(line, &target.name))) {
+                phantoms.push((site.path.clone(), site.line));
+                continue;
+            }
+            let key = (site.path.clone(), site.line);
+            if let Some(&index) = at.get(&key) {
+                entries[index].weight += 1;
+                continue;
+            }
+            let (func, test) = file
+                .filter(|_| input.list_sites)
+                .map_or((None, false), |(lines, spans)| {
+                    enclosing_in(lines, spans, site.line)
+                });
+            let text = read
+                .or_else(|| texts.get(&(site.path.as_str(), site.line)).copied())
+                .map(roster::source_line);
+            at.insert(key, entries.len());
+            entries.push(Entry {
+                path: site.path.clone(),
+                line: site.line,
+                func,
+                text,
+                test,
+                weight: 1,
+                read: file.is_some(),
+            });
+        }
+    }
+    RosterFound {
+        sites: at.into_keys().collect(),
+        roster: (!entries.is_empty()).then(|| Roster::new(names, entries)),
+        phantoms,
+        late: unread && Instant::now() >= files.deadline,
+    }
+}
+
+/// What [`pick_sites`] leaves out for `target`: the lines of its own
+/// definition, and files in another language than its definition (or region).
+fn site_filters(target: &Target) -> (Option<(&str, u64, u64)>, Option<&str>) {
+    let definition = target.definition.as_ref().map(|site| {
+        let end = site.end.unwrap_or(site.start);
+        (site.path.as_str(), site.start, end.max(site.start))
+    });
+    let like = target
+        .definition
+        .as_ref()
+        .map(|site| site.path.as_str())
+        .or_else(|| target.region.as_ref().map(|region| region.path.as_str()));
+    (definition, like)
 }
 
 /// `tests` with each entry (and each body) kept the first time it appears:
@@ -1766,15 +2301,7 @@ fn usage_candidates(
     detail: Detail,
     context: &mut Context,
 ) -> (Vec<Candidate>, usize, Vec<Candidate>) {
-    let definition = target.definition.as_ref().map(|site| {
-        let end = site.end.unwrap_or(site.start);
-        (site.path.as_str(), site.start, end.max(site.start))
-    });
-    let like = target
-        .definition
-        .as_ref()
-        .map(|site| site.path.as_str())
-        .or_else(|| target.region.as_ref().map(|region| region.path.as_str()));
+    let (definition, like) = site_filters(target);
     // Sites the session was sent already do not count against the cap: with
     // some sent, twice as many are weighed, and the first `target.sites` that
     // are new are shown.
@@ -1800,10 +2327,10 @@ fn usage_candidates(
         if fresh >= target.sites {
             break;
         }
-        let Some(lines) = context.files.get(&site.path) else {
+        let Some((lines, spans)) = context.files.with_spans(&site.path) else {
             continue;
         };
-        let Some(window) = site_window(lines, site.line, detail) else {
+        let Some(window) = site_window_in(lines, spans, site.line, detail) else {
             continue;
         };
         if context
@@ -1918,10 +2445,10 @@ fn caller_candidates(
             HOP_SITES + 1,
         );
         for (rank, site) in sites.code.iter().enumerate() {
-            let Some(lines) = context.files.get(&site.path) else {
+            let Some((lines, spans)) = context.files.with_spans(&site.path) else {
                 continue;
             };
-            let Some(window) = site_window(lines, site.line, detail) else {
+            let Some(window) = site_window_in(lines, spans, site.line, detail) else {
                 continue;
             };
             // The function's own declaration is not a call.
@@ -2080,13 +2607,15 @@ fn test_candidates(
 }
 
 /// The pack made of the candidates that fit the parts, highest priority
-/// first, shown in display order; and whether every candidate fit.
+/// first, shown in display order; and whether every candidate fit. The
+/// blocks leave `reserve` characters of the parts to the list of every site.
 fn assemble(
     input: &Input,
     targets: &[Target],
     (candidates, found_sites): &(Vec<Candidate>, usize),
     fallback: bool,
     complete: bool,
+    reserve: usize,
 ) -> Option<(Pack, bool)> {
     if candidates.is_empty() {
         return None;
@@ -2102,6 +2631,8 @@ fn assemble(
         definitions: 0,
         locators: 0,
         fallback,
+        roster: None,
+        limit: input.limit,
     };
     let mut ranked: Vec<&Candidate> = candidates.iter().collect();
     ranked.sort_by_key(|candidate| candidate.priority);
@@ -2118,7 +2649,8 @@ fn assemble(
         chosen.sort_by_key(|held| held.order);
         pack.blocks = chosen.iter().map(|held| held.block.clone()).collect();
         pack.searched = header(input, targets, &chosen, *found_sites, fallback);
-        if fits(&pack.text(), input.limit) {
+        let text = pack.text();
+        if fits(&text, input.limit) && room(&text, input.limit) >= reserve {
             shown.extend(block_range(&candidate.block));
         } else {
             chosen.retain(|held| !std::ptr::eq(*held, candidate));
@@ -3093,6 +3625,7 @@ mod tests {
             facts: Vec::new(),
             wants_tests: false,
             wants_docs: false,
+            list_sites: true,
             locators: Vec::new(),
             limit: Limit::of(parts),
             seen: Seen::default(),
@@ -3114,6 +3647,296 @@ mod tests {
             .filter(|line| line.starts_with("### "))
             .map(|line| line[4..].to_string())
             .collect()
+    }
+
+    /// `check` defined in `src/check.rs` and called from twelve functions of
+    /// `src/calls.rs`: more sites than a pack shows usage blocks for.
+    fn crowded() -> (Repo, Input) {
+        let mut calls: Vec<String> = Vec::new();
+        let mut rows: Vec<RichHit> = Vec::new();
+        for index in 0..12 {
+            calls.push(format!("fn caller_{index}() {{"));
+            calls.push(format!("    let checked = `{index}`;"));
+            calls.push(format!("    check(\"path/{index}\", checked);"));
+            calls.push("}".to_string());
+            calls.push(String::new());
+            let line = u64::try_from(index * 5 + 3).unwrap();
+            rows.push(row(
+                "src/calls.rs",
+                line,
+                &format!("    check(\"path/{index}\", checked);"),
+            ));
+        }
+        let check = lines(&[
+            "/// Checks a path.",
+            "pub fn check(path: &str, _: &str) -> bool {",
+            "    !path.is_empty()",
+            "}",
+        ]);
+        let repo = Repo {
+            sources: vec![
+                ("src/check.rs".into(), check),
+                ("src/calls.rs".into(), calls),
+            ],
+            rows: vec![("check".into(), rows)],
+            symbols: vec![(
+                "check".into(),
+                Ok(vec![symbol_hit("src/check.rs", "check", "function", 2, 4)]),
+            )],
+        };
+        let mut input = input(3);
+        input.names = vec!["check".into()];
+        input.defined = vec![site("src/check.rs", 2, Some(4), "function")];
+        // The graph names the first caller by the line it starts on.
+        input.callers = vec![("src/calls.rs".into(), 1)];
+        (repo, input)
+    }
+
+    #[test]
+    fn build_should_list_every_site_no_usage_block_shows_one_line_each() {
+        let (repo, input) = crowded();
+        let text = built(&input, &repo).unwrap().text();
+        let lines: Vec<&str> = text.lines().collect();
+        // The caller's first line is not a site: the count is the twelve calls.
+        assert!(
+            lines[1].contains("of 12 code site(s) found"),
+            "{}",
+            lines[1]
+        );
+        assert!(
+            lines[2].starts_with("code sites of check: all 12 shown, "),
+            "{}",
+            lines[2]
+        );
+        let listed: Vec<&str> = lines
+            .iter()
+            .copied()
+            .filter(|line| line.starts_with("src/calls.rs:"))
+            .collect();
+        let usage = lines
+            .iter()
+            .filter(|line| line.starts_with("### src/calls.rs:") && line.contains(" usage"))
+            .count();
+        assert!((1..12).contains(&usage), "{usage}");
+        let in_blocks = 12 - listed.len();
+        assert!(
+            lines[2].contains(&format!(
+                "{in_blocks} in the blocks and {} one per line",
+                listed.len()
+            )),
+            "{text}"
+        );
+        assert!(
+            listed.contains(&"src/calls.rs:58 in caller_11: `check(\"path/11\", checked);`"),
+            "{listed:?}"
+        );
+        assert!(
+            !text.contains("src/calls.rs:1 in"),
+            "the caller row is not listed"
+        );
+        assert!(fits(&text, input.limit));
+    }
+
+    #[test]
+    fn build_should_list_no_site_when_the_prompt_is_not_a_question_about_code() {
+        let (repo, mut input) = crowded();
+        input.list_sites = false;
+        let pack = built(&input, &repo).unwrap();
+        let text = pack.text();
+        assert!(!text.contains("code sites of check"), "{text}");
+        assert!(!text.contains("every other code site"), "{text}");
+        assert!(
+            !text.lines().any(|line| line.starts_with("src/calls.rs:")),
+            "{text}"
+        );
+        // The blocks still stand, under the same count of twelve calls: the
+        // caller's first line is still no site, and gets no block.
+        let header = text.lines().nth(1).unwrap();
+        assert!(header.contains("of 12 code site(s) found"), "{header}");
+        // Every usage block holds a call (line 5k + 3), none stands for the
+        // caller's first line alone.
+        for head in text
+            .lines()
+            .filter(|line| line.starts_with("### src/calls.rs:"))
+        {
+            let range = head["### src/calls.rs:".len()..].split(' ').next().unwrap();
+            let (first, last) = range.split_once('-').unwrap();
+            let (first, last): (u64, u64) = (first.parse().unwrap(), last.parse().unwrap());
+            assert!(
+                (first..=last).any(|line| line % 5 == 3),
+                "{head} shows no call"
+            );
+        }
+        assert!(!pack.lists_sites());
+        assert!(pack.has_evidence());
+        // Placing it again after the probes adds nothing either.
+        assert_eq!(pack.place_roster(&text, &|_| true), text);
+    }
+
+    #[test]
+    fn a_window_ended_on_the_list_should_leave_incomplete_only_a_pack_that_lists_sites() {
+        assert!(ends_incomplete(true, true));
+        assert!(!ends_incomplete(true, false), "no list, whole blocks");
+        assert!(!ends_incomplete(false, true));
+        assert!(!ends_incomplete(false, false));
+    }
+
+    #[test]
+    fn build_should_count_the_same_sites_with_or_without_the_list() {
+        // A text-search row past the end of its file is no site in either mode.
+        let (mut repo, input) = crowded();
+        repo.rows[0]
+            .1
+            .push(row("src/calls.rs", 900, "check(\"gone\", x);"));
+        let header = |list_sites: bool| {
+            let input = Input {
+                list_sites,
+                names: input.names.clone(),
+                defined: input.defined.clone(),
+                callers: input.callers.clone(),
+                ..super::tests::input(3)
+            };
+            built(&input, &repo)
+                .unwrap()
+                .text()
+                .lines()
+                .nth(1)
+                .unwrap()
+                .to_string()
+        };
+        let (listed, unlisted) = (header(true), header(false));
+        assert!(listed.contains("of 12 code site(s) found"), "{listed}");
+        assert_eq!(listed, unlisted);
+    }
+
+    #[test]
+    fn callable_should_name_functions_of_each_language_and_skip_values_and_statements() {
+        let cases: &[(&str, Option<&str>)] = &[
+            ("pub fn check(path: &str) -> bool {", Some("check")),
+            ("pub(crate) const fn limit() -> usize {", Some("limit")),
+            ("    public static void main(String[] args) {", Some("main")),
+            ("    static int foo(void) {", Some("foo")),
+            (
+                "    private static final List<String> names(int n) throws IOException {",
+                Some("names"),
+            ),
+            ("int Foo::bar(int x) const {", Some("Foo::bar")),
+            ("    public function handle($request) {", Some("handle")),
+            (
+                "    private runOnce = async (spec: Spec): Promise<R> => {",
+                Some("runOnce"),
+            ),
+            ("    execute: async (id, args) => {", Some("execute")),
+            ("    async render(args: any): Component {", Some("render")),
+            ("    const path = check(args.path, cwd);", None),
+            ("pub static ROWS: usize = 3;", None),
+            ("    } else if (ready) {", None),
+            ("    foreach (var item in items) {", None),
+            ("    using (var scope = Open()) {", None),
+            ("    synchronized (lock) {", None),
+            ("    return new Widget(x) {", None),
+        ];
+        for (line, want) in cases {
+            assert_eq!(callable(line, false).as_deref(), *want, "{line}");
+        }
+        // Calls that end in a block, and anonymous functions.
+        let calls: &[(&str, bool, Option<&str>)] = &[
+            ("describe('x', function () {", false, None),
+            ("    setTimeout(function () {", false, None),
+            ("export default function (a) {", false, None),
+            ("    async function (x) {", false, None),
+            ("const run = function (a) {", false, Some("run")),
+            ("export default function load(a) {", false, Some("load")),
+            ("    FOR_EACH(x) {", false, None),
+            ("    it(\"works\", () => {", false, None),
+            ("    withContext(ctx) {", true, None),
+            ("    withContext(ctx) {", false, Some("withContext")),
+            ("    fun load(id: Int): Row {", true, Some("load")),
+            ("    constructor(name = 'x') {", false, Some("constructor")),
+            (
+                "    handle(event = \"click\", n = 2) {",
+                false,
+                Some("handle"),
+            ),
+            ("    route(\"/x\") {", false, None),
+            (
+                "TEST(Paths, Allowed) {",
+                false,
+                Some("TEST(Paths, Allowed)"),
+            ),
+            (
+                "TEST_F(Fixture, Reads) {",
+                false,
+                Some("TEST_F(Fixture, Reads)"),
+            ),
+        ];
+        for (line, closures, want) in calls {
+            assert_eq!(callable(line, *closures).as_deref(), *want, "{line}");
+        }
+        assert!(identifier("check") && identifier("$el") && identifier("Foo::bar"));
+        assert!(!identifier("check the path") && !identifier("check(") && !identifier(""));
+        let gtest = lines(&[
+            "TEST(Paths, Allowed) {",
+            "  EXPECT_TRUE(check(\"x\"));",
+            "}",
+        ]);
+        let spans = function_spans(&gtest);
+        assert_eq!(
+            enclosing_in(&gtest, &spans, 2),
+            (Some("TEST(Paths, Allowed)".to_string()), true)
+        );
+        assert!(trailing_closures("app/src/Main.kt"));
+        assert!(!trailing_closures("src/main.ts"));
+        assert!(!value_declaration("public static void main(String[] a) {"));
+        assert!(value_declaration("pub const ROWS: usize = 3;"));
+    }
+
+    #[test]
+    fn enclosing_should_name_the_function_around_a_site_not_the_value_it_assigns() {
+        let source = lines(&[
+            "class Runner {",
+            "    private runOnce = async (spec: Spec) => {",
+            "        const owned = files.map((path) => ownership === \"read\"",
+            "            ? assertReadablePath(path)",
+            "            : assertAllowedPath(path));",
+            "        return owned;",
+            "    };",
+            "}",
+            "const top = assertAllowedPath(\"x\");",
+        ]);
+        let spans = function_spans(&source);
+        assert_eq!(
+            enclosing_in(&source, &spans, 4).0.as_deref(),
+            Some("runOnce")
+        );
+        assert_eq!(enclosing_in(&source, &spans, 9).0, None);
+        let window = site_window_in(&source, &spans, 4, Detail::Lines).unwrap();
+        assert_eq!(
+            window.funcs,
+            ["runOnce"],
+            "the block head names the same function"
+        );
+    }
+
+    #[test]
+    fn build_should_cut_the_list_to_the_limit_and_name_the_command() {
+        let (repo, mut input) = crowded();
+        input.limit = Limit {
+            parts: 1,
+            chars: 1_200,
+        };
+        let text = built(&input, &repo).unwrap().text();
+        assert!(text.len() <= 1_200, "{}", text.len());
+        assert!(
+            text.contains("left out (`pixel search-content '\\bcheck\\b'` lists them)"),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "more site(s) not listed: `pixel search-content '\\bcheck\\b'` lists them."
+            ),
+            "{text}"
+        );
     }
 
     #[test]

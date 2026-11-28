@@ -83,17 +83,30 @@ fn read_stdout(reader: Option<Receiver<Output>>, deadline: Instant) -> Output {
 }
 
 /// A decided intent: the winning label and its probability, used as the
-/// confidence a deny needs.
+/// confidence a deny needs, and the probability the judge put on `none`.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Verdict {
     pub(crate) label: String,
     pub(crate) confidence: f64,
+    /// How likely the judge finds that the prompt is no coding task at all.
+    /// An answer that gives `none` no probability leaves the label to decide:
+    /// `1.0` when `none` won, `0.0` when another label did.
+    pub(crate) none: f64,
 }
 
 /// Denying needs conviction: below this top-label probability a `none`
 /// verdict falls back to the heuristic plan — proceeding never requires a
 /// threshold because it is what today does anyway.
 const MIN_DENY_PROBABILITY: f64 = 0.5;
+
+/// A prompt is a coding task, for what only a coding task gets, while the
+/// judge puts less than this on `none`. Measured with the Jev preset on 16
+/// prompts, two or three runs each: a chat message (`did we finish it working?`,
+/// `ok continue and finish the remaining items`) never went below 0.32, a
+/// question about code (`where is finish called?`, `list every caller of
+/// roster_after_probes`, `the metrics line is missing when i run the pi
+/// harness`) never above 0.05, whichever label won.
+const MAX_CODE_TASK_NONE: f64 = 0.2;
 
 impl Verdict {
     /// Only `none` silences a brief, and only confidently: a code-evidence
@@ -108,6 +121,14 @@ impl Verdict {
     /// `impact`, where the stem table would have said so too.
     pub(crate) fn change_intent(&self) -> bool {
         matches!(self.label.as_str(), "bugfix" | "refactor" | "review")
+    }
+
+    /// The judge is sure the prompt is a coding task: a label other than
+    /// `none` won and `none` got less than [`MAX_CODE_TASK_NONE`]. The top
+    /// label's own probability cannot say it: a chat message is often a
+    /// `question` (`did it work?`: 0.63) while `none` still holds a third.
+    pub(crate) fn is_code_task(&self) -> bool {
+        self.label != NONE_LABEL && self.none < MAX_CODE_TASK_NONE
     }
 }
 
@@ -213,10 +234,25 @@ fn judge_with_command(mut command: Command, input: &Value, deadline: Instant) ->
         None => bail!(format!("classify answered without a prediction: {output}")),
     };
     let confidence = doc["probs"][&label].as_f64().unwrap_or(0.0);
+    // An engine that reports only the winner's probability says nothing of
+    // `none`: the winning label decides alone.
+    let none = match doc["probs"][NONE_LABEL].as_f64() {
+        Some(none) => none,
+        None => {
+            if debug {
+                eprintln!("pixel-brief intent: no probability on none, the label {label} decides");
+            }
+            if label == NONE_LABEL { 1.0 } else { 0.0 }
+        }
+    };
     if debug {
-        eprintln!("pixel-brief intent: verdict {label} ({confidence:.2})");
+        eprintln!("pixel-brief intent: verdict {label} ({confidence:.2}, none {none:.2})");
     }
-    Some(Verdict { label, confidence })
+    Some(Verdict {
+        label,
+        confidence,
+        none,
+    })
 }
 
 #[cfg(test)]
@@ -255,12 +291,14 @@ mod tests {
         let verdict = |label: &str| Verdict {
             label: label.to_string(),
             confidence: 0.9,
+            none: 0.0,
         };
         assert!(verdict("none").denies_brief());
         assert!(!verdict("ops").denies_brief(), "ops steers, never silences");
         let low = Verdict {
             label: "none".to_string(),
             confidence: MIN_DENY_PROBABILITY - 0.01,
+            none: MIN_DENY_PROBABILITY - 0.01,
         };
         assert!(
             !low.denies_brief(),
@@ -294,7 +332,7 @@ mod tests {
     #[test]
     fn judge_should_parse_a_valid_subprocess_json_verdict() {
         let command = engine(
-            "printf '%s\\n' '{\"ok\":true,\"predicted\":\"bugfix\",\"probs\":{\"bugfix\":0.91}}'",
+            "printf '%s\\n' '{\"ok\":true,\"predicted\":\"bugfix\",\"probs\":{\"bugfix\":0.91,\"none\":0.04}}'",
         );
 
         assert_eq!(
@@ -302,8 +340,49 @@ mod tests {
             Some(Verdict {
                 label: "bugfix".to_string(),
                 confidence: 0.91,
+                none: 0.04,
             })
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn judge_should_let_the_label_decide_when_the_answer_gives_none_no_probability() {
+        let answer = |label: &str| {
+            let script = format!(
+                "printf '%s\\n' '{{\"ok\":true,\"predicted\":\"{label}\",\"probs\":{{}}}}'"
+            );
+            judge_with_command(engine(&script), &request("x"), Instant::now() + SECOND).unwrap()
+        };
+        let question = answer("question");
+        assert_eq!(question.none, 0.0);
+        assert!(question.is_code_task());
+        let none = answer("none");
+        assert_eq!(none.none, 1.0);
+        assert!(!none.is_code_task());
+    }
+
+    #[test]
+    fn a_verdict_should_be_a_code_task_only_below_the_none_bound_and_never_as_none() {
+        let verdict = |label: &str, none: f64| Verdict {
+            label: label.to_string(),
+            confidence: 0.6,
+            none,
+        };
+        // The measured cases: a chat message the judge calls a question still
+        // holds a third on `none`; a question about code holds almost nothing.
+        assert!(!verdict("question", 0.33).is_code_task(), "did it work?");
+        assert!(!verdict("feature", 0.32).is_code_task(), "ok continue");
+        assert!(
+            verdict("question", 0.04).is_code_task(),
+            "where is finish called?"
+        );
+        assert!(verdict("investigate", 0.0).is_code_task());
+        // The bound itself is not below it.
+        assert!(!verdict("question", MAX_CODE_TASK_NONE).is_code_task());
+        assert!(verdict("question", MAX_CODE_TASK_NONE - 0.001).is_code_task());
+        // `none` winning is never a coding task, however little it won with.
+        assert!(!verdict("none", 0.1).is_code_task());
     }
 
     #[test]
@@ -412,6 +491,7 @@ mod tests {
             Some(Verdict {
                 label: "none".to_string(),
                 confidence: 0.97,
+                none: 0.97,
             })
         );
         assert!(verdict.unwrap().denies_brief());

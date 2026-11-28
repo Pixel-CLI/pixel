@@ -1084,6 +1084,18 @@ pub(crate) struct Brief {
 }
 
 impl Brief {
+    /// Whether the pack lists every code site of its symbols. A prompt whose
+    /// shape names code ([`Signal::Strong`]) gets the list without a model, as
+    /// it gets its brief; any other prompt only when the intent judge answered
+    /// that it is a coding task ([`Verdict::is_code_task`]). No verdict (the
+    /// classifier off, failed or out of time) means no list: a chat message
+    /// whose words name a symbol (`did we finish it working?` and `finish`)
+    /// must not receive a line for each of its 170 sites.
+    fn lists_sites(&self) -> bool {
+        self.signal == Some(Signal::Strong)
+            || self.judged.as_ref().is_some_and(Verdict::is_code_task)
+    }
+
     /// The tier the relevance decision put the prompt in; `None` when it was
     /// not made, or when the model did not apply (no code graph). A prompt the
     /// score put off topic is still briefed, as a maybe ([`Admission::Ranked`]).
@@ -1715,6 +1727,7 @@ fn pack_evidence(plan: &Plan, evidence: &dyn Evidence, state: &Mutex<Brief>, dea
             .collect(),
         wants_tests: brief.wants_tests,
         wants_docs: brief.wants_docs,
+        list_sites: brief.lists_sites(),
         locators: located,
         limit: brief.pack_limit,
         seen: brief.seen.clone(),
@@ -2902,6 +2915,46 @@ impl Pending {
         }
     }
 
+    /// The brief the probes rewrote with the pack's list of every site placed
+    /// again: the blocks they dropped or added change which sites a block
+    /// shows. Only a brief made of the pack's text (both before and after the
+    /// probes it holds the pack's header) gets it, fitted to the pack's own
+    /// limit, the parts it is delivered in.
+    fn roster_after_probes(
+        &self,
+        brief: &Brief,
+        packed: Option<&str>,
+        text: Option<String>,
+    ) -> Option<String> {
+        let (Some(pack), Some(setup)) = (brief.pack.as_ref(), &self.probes) else {
+            return text;
+        };
+        let text = text?;
+        if packed == Some(text.as_str())
+            || !packed.is_some_and(region_pack::is_pack)
+            || !region_pack::is_pack(&text)
+        {
+            return Some(text);
+        }
+        let text = text.trim_end_matches('\n');
+        // The skill line follows the brief: the pack's limit leaves it room in
+        // each part already (`pack_limit` is cut by it), the probes' cap and
+        // byte bound are reserved for it here, as `probe_stage` does. Both
+        // bounds are inclusive, as the probes' merge holds them.
+        let footer_reserve = SKILL_LINE.len() + 1;
+        let limit = brief.pack_limit;
+        let cap = setup.cap.saturating_sub(footer_reserve);
+        let max_bytes = setup
+            .max_bytes
+            .map(|max_bytes| max_bytes.saturating_sub(footer_reserve));
+        let fits = |text: &str| {
+            region_pack::fits(text, limit)
+                && text.chars().count() <= cap
+                && max_bytes.is_none_or(|max| text.len() <= max)
+        };
+        Some(pack.place_roster(text, &fits))
+    }
+
     /// [`Pending::finish`], and the decision it recorded.
     pub(crate) fn finish_with_record(self) -> Finished {
         let timed_out = matches!(
@@ -2928,7 +2981,9 @@ impl Pending {
         };
         let render_ms = millis(render_started.elapsed());
         let probe_started = Instant::now();
+        let packed = text.clone();
         let (text, probe_runs) = self.probe_stage(&brief, text);
+        let text = self.roster_after_probes(&brief, packed.as_deref(), text);
         let text = text.map(|text| format!("{}\n{SKILL_LINE}", text.trim_end_matches('\n')));
         let probe_ms = (!probe_runs.is_empty()).then(|| millis(probe_started.elapsed()));
         let recovered = matches!(brief.admission, Admission::Closed(_)) && text.is_some();
@@ -4047,7 +4102,7 @@ pub(crate) fn fit(brief: &Brief) -> Option<(String, AnswerStats)> {
                 Some(text) => text,
                 None => return render_low(brief).map(|text| (text, AnswerStats::default())),
             },
-            None => pack.text_hedged(brief.cut || low),
+            None => pack.text_within(brief.cut || low, brief.pack_limit),
         };
         let stats = AnswerStats {
             answer: true,
@@ -4525,6 +4580,7 @@ mod tests {
             Some(Verdict {
                 label: label.to_string(),
                 confidence: 0.9,
+                none: 0.0,
             })
         }
     }
@@ -6974,6 +7030,7 @@ mod tests {
         Some(Some(Verdict {
             label: label.into(),
             confidence,
+            none: if label == "none" { confidence } else { 0.0 },
         }))
     }
 
@@ -9788,6 +9845,67 @@ mod tests {
         let past = Instant::now().checked_sub(SECOND).unwrap();
         pack_evidence(&plan, &repo, &late, past);
         assert!(late.into_inner().unwrap().pack.is_none());
+    }
+
+    #[test]
+    fn the_pack_should_list_every_site_only_for_a_prompt_the_shape_or_the_judge_calls_code() {
+        let plan = Plan::from_prompt(PACK_PROMPT).unwrap();
+        let judged = |label: &str, none: f64| {
+            Some(Verdict {
+                label: label.to_string(),
+                confidence: 0.6,
+                none,
+            })
+        };
+        let repo = pack_source();
+        for (why, signal, judged, listed) in [
+            ("code-shaped", Signal::Strong, None, true),
+            (
+                "code-shaped, whatever the judge",
+                Signal::Strong,
+                judged("none", 0.9),
+                true,
+            ),
+            ("no verdict", Signal::Prose, None, false),
+            ("no verdict on a weak prompt", Signal::Weak, None, false),
+            // `did we finish it working?`, measured: a question, a third on none.
+            (
+                "chat the judge calls a question",
+                Signal::Prose,
+                judged("question", 0.48),
+                false,
+            ),
+            ("chat", Signal::Prose, judged("none", 0.56), false),
+            (
+                "a question about code",
+                Signal::Prose,
+                judged("question", 0.04),
+                true,
+            ),
+            (
+                "a weak question about code",
+                Signal::Weak,
+                judged("investigate", 0.0),
+                true,
+            ),
+        ] {
+            let state = Mutex::new(Brief {
+                signal: Some(signal),
+                judged,
+                pack_limit: region_pack::Limit::of(1),
+                answered: 1,
+                searched: true,
+                ..Brief::default()
+            });
+            assert_eq!(edit(&state, |brief| brief.lists_sites()), listed, "{why}");
+            pack_evidence(&plan, &repo, &state, Instant::now() + SECOND);
+            let brief = state.into_inner().unwrap();
+            assert_eq!(
+                brief.pack.as_ref().map(region_pack::Pack::lists_sites),
+                Some(listed),
+                "{why}"
+            );
+        }
     }
 
     // ---- the kinds that name no symbol ------------------------------------------
