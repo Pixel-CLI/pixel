@@ -1,0 +1,1 @@
+**graph:** a Go call through a package imported with a major-version suffix (`example.com/foo/v2`), a gopkg.in `.vN` path (`gopkg.in/yaml.v3`) or a `go-` prefix now links the package's function, read under the name Go assumes (`foo`, `yaml`), not the path's last element.

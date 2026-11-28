@@ -1065,14 +1065,38 @@ fn go_directory(path: &str) -> &str {
     path.rsplit_once('/').map_or("", |(directory, _)| directory)
 }
 
+/// The name a Go import path binds when the import gives none, as the go
+/// tool assumes it before reading the package clause
+/// (`ImportPathToAssumedName` in `golang.org/x/tools/internal/imports`):
+/// the last element, the one before it when the last is a major-version
+/// suffix (`example.com/foo/v2` is `foo`), without a `go-` prefix, cut at
+/// the first character that cannot be in an identifier (`gopkg.in/yaml.v3`
+/// is `yaml`, `example.com/go-sqlite3` is `sqlite3`). A package clause that
+/// says otherwise is not read: the graph stores no package clause.
+fn go_package_name(import: &str) -> &str {
+    let mut elements = import.rsplit('/');
+    let last = elements.next().unwrap_or_default();
+    let major = last
+        .strip_prefix('v')
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+    let base = match elements.next() {
+        Some(parent) if major => parent,
+        _ => last,
+    };
+    let base = base.strip_prefix("go-").unwrap_or(base);
+    base.find(|c: char| !(c.is_alphanumeric() || c == '_'))
+        .map_or(base, |end| &base[..end])
+}
+
 /// True iff the Go import path `import` names the package `package` kept
-/// in `directory`: the path's last element is the package name, and the
-/// path ends with the whole directory (`example.com/app/internal/daemon`
-/// with `internal/daemon` or `app/internal/daemon`, never `nal/daemon`). A
-/// root-level package has an empty directory: the whole path is then what
-/// stands in front of it, which never ends on a `/`, so it is never named.
+/// in `directory`: the package name the path assumes ([`go_package_name`])
+/// is `package`, and the path ends with the whole directory
+/// (`example.com/app/internal/daemon` with `internal/daemon` or
+/// `app/internal/daemon`, never `nal/daemon`). A root-level package has an
+/// empty directory: the whole path is then what stands in front of it,
+/// which never ends on a `/`, so it is never named.
 fn go_import_names(import: &str, package: &str, directory: &str) -> bool {
-    import.rsplit('/').next() == Some(package)
+    go_package_name(import) == package
         && import
             .strip_suffix(directory)
             .is_some_and(|front| front.is_empty() || front.ends_with('/'))
@@ -2255,6 +2279,10 @@ mod tests {
             ),
             ("example.com/app/internal/daemon", "daemon", "", false),
             ("daemon", "daemon", "", false),
+            ("example.com/app/config/v2", "config", "config/v2", true),
+            ("example.com/app/config/v2", "v2", "config/v2", false),
+            ("gopkg.in/yaml.v3", "yaml", "yaml.v3", true),
+            ("gopkg.in/yaml.v3", "yaml.v3", "yaml.v3", false),
         ];
         for (import, package, directory, want) in cases {
             assert_eq!(
@@ -2265,6 +2293,34 @@ mod tests {
         }
         assert_eq!(go_directory("internal/daemon/cli.go"), "internal/daemon");
         assert_eq!(go_directory("main.go"), "");
+    }
+
+    /// The name each import path shape assumes, as `go` and `goimports`
+    /// read it: a plain path, a major-version suffix, a `gopkg.in` `.vN`, a
+    /// `go-` prefix, and the look-alikes that keep their last element.
+    #[test]
+    fn go_package_name_should_drop_the_version_suffix_and_the_go_prefix() {
+        let cases = [
+            ("example.com/app/internal/daemon", "daemon"),
+            ("daemon", "daemon"),
+            ("github.com/x/foo/v2", "foo"),
+            ("github.com/x/foo/v10", "foo"),
+            ("gopkg.in/yaml.v3", "yaml"),
+            ("gopkg.in/check.v1", "check"),
+            ("github.com/mattn/go-sqlite3", "sqlite3"),
+            ("github.com/x/go-foo/v2", "foo"),
+            ("github.com/x/kebab-case", "kebab"),
+            ("github.com/x/foo_bar", "foo_bar"),
+            ("github.com/x/données", "données"),
+            ("v2", "v2"),
+            ("github.com/x/v", "v"),
+            ("github.com/x/v2beta", "v2beta"),
+            ("github.com/x/version", "version"),
+            ("github.com/x/gopher", "gopher"),
+        ];
+        for (import, want) in cases {
+            assert_eq!(go_package_name(import), want, "{import}");
+        }
     }
 
     /// `is_test_path` in three files, one of them a method: the module path
