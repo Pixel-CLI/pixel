@@ -2002,7 +2002,11 @@ mod tests {
             .and_then(|request| request[pixel_proto::REQUEST_DEADLINE_FIELD].as_u64())
             .expect("the symbol request names a deadline");
         let window = WINDOW.as_millis();
-        let (earliest, latest) = (before.as_millis() + window, after.as_millis() + window);
+        // `unix_ms_at` reads the wall clock, then the monotonic one: the time
+        // between the two reads is lost, and truncating to milliseconds can
+        // land the deadline one millisecond before `before + WINDOW` (CI run
+        // 45581117386: 1795597370449 against 1795597370450).
+        let (earliest, latest) = (before.as_millis() + window - 1, after.as_millis() + window);
         assert!(
             (earliest..=latest).contains(&u128::from(sent)),
             "{sent} ms is not {window} ms after the call ({earliest}..={latest})"
