@@ -507,7 +507,7 @@ pub mod potion {
             _kind: EmbedKind, // static embeddings have no query/passage split
         ) -> Result<Vec<Vec<f32>>, String> {
             let owned: Vec<String> = texts.iter().map(ToString::to_string).collect();
-            Ok(self.model.encode_with_args(&owned, Some(512), 1024))
+            Ok(self.model.encode_with_args(&owned, Some(512), 1024, None))
         }
     }
 }
