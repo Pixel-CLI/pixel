@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.1] - 2026-11-28
+
+### Added
+- **brief:** a `grep`, `rg` or Grep call that names a symbol now gets that symbol's definitions and callers from the code graph in a `[PIXEL:GRAPH]` note after the search (Claude Code and Codex), so graph retrieval reaches the agent without a `pixel` command. ([#1455](https://github.com/Pixel-CLI/pixel/pull/1455))
+
+### Fixed
+- **brief:** Skip repository retrieval and multipart injection when Codex asks for an automatic next-message suggestion. ([#1450](https://github.com/Pixel-CLI/pixel/pull/1450))
+- **brief:** the Claude desktop app's `<ci-monitor-event>` and `<create-pr-command>` messages no longer get a brief: they are harness envelopes, not prompts, and drew 72 unrelated briefs in two months of Omni sessions. ([#1455](https://github.com/Pixel-CLI/pixel/pull/1455))
+- **brief:** Show exact incoming call sites for a nested function identified by its owner and file, even when a shorter file defines a homonym. ([#1453](https://github.com/Pixel-CLI/pixel/pull/1453))
+- **metrics:** Attribute tool calls and stops in linked worktrees to the checkout that received the session’s prompt, preserving the source checkout on routed tool rows. ([#1451](https://github.com/Pixel-CLI/pixel/pull/1451))
+
 ## [0.12.0] - 2026-11-17
 
 Pixel 0.12.0 limits memory growth in semantic code indexing and fixes setup and configuration reporting. Building from source now requires Rust 1.100 or newer; prebuilt binaries are unaffected.
