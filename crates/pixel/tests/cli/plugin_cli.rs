@@ -131,8 +131,17 @@ fn an_installed_plugin_runs_with_the_args_the_environment_and_its_exit_code() {
     let out = world.pixel(&["--metrics", "off", "tool", "a", "--flag", "b c"]);
     let text = ok(&out);
     let repo = world.repo().canonicalize().unwrap();
+    // The binary path is compared canonical on both sides: a `target/` that
+    // is a symlink (a shared build cache) hands the plugin the link's path.
+    let lines: Vec<String> = text
+        .lines()
+        .map(|line| match line.strip_prefix("bin=") {
+            Some(bin) => format!("bin={}", Path::new(bin).canonicalize().unwrap().display()),
+            None => line.to_owned(),
+        })
+        .collect();
     assert_eq!(
-        text.lines().collect::<Vec<_>>(),
+        lines,
         [
             "args=a --flag b c".to_owned(),
             "api=1".to_owned(),

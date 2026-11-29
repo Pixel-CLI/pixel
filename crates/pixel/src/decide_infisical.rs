@@ -488,6 +488,9 @@ mod tests {
                     std::thread::sleep(std::time::Duration::from_millis(10));
                     continue;
                 };
+                // macOS hands the accepted socket the listener's O_NONBLOCK (Linux
+                // does not): without this the read below can fail with WouldBlock.
+                stream.set_nonblocking(false).unwrap();
                 stream
                     .set_read_timeout(Some(std::time::Duration::from_secs(5)))
                     .unwrap();

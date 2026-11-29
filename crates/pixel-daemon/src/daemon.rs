@@ -4693,7 +4693,17 @@ mod tests {
 
     #[test]
     fn fit_sun_path_should_keep_a_short_path_and_shorten_a_long_one() {
-        let scratch = tempfile::Builder::new().prefix("pxfit-").tempdir().unwrap();
+        // A short base, as `socket_path`'s `/tmp`: macOS's `$TMPDIR` alone is
+        // about 50 bytes, too long for the fitted path to stay under the limit.
+        let short_root = if cfg!(unix) {
+            PathBuf::from("/tmp")
+        } else {
+            std::env::temp_dir()
+        };
+        let scratch = tempfile::Builder::new()
+            .prefix("pxfit-")
+            .tempdir_in(short_root)
+            .unwrap();
         let base = scratch.path().to_path_buf();
         let name = "pixel-0123456789abcdef.sock";
         let short_dir = Path::new("/a/b");
