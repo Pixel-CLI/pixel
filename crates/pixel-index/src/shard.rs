@@ -210,12 +210,29 @@ pub struct ShardBuilder {
     commit_oid: Option<String>,
 }
 
+/// The cache's spill directory, or the system temp directory when no cache
+/// directory can be determined.
+#[cfg(not(test))]
+#[cfg_attr(test, mutants::skip)] // compiled out of this crate's tests: nothing there can observe it
+fn default_spill_dir() -> PathBuf {
+    crate::cache::spill_dir().unwrap_or_else(std::env::temp_dir)
+}
+
+/// Under this crate's tests, a per-process directory that no test owns.
+/// The cache tests repoint the process-global `XDG_CACHE_HOME` at scratch
+/// directories they delete (or at a file), so a shard written by a parallel
+/// test lost its spill directory mid-write: `prop_shard_roundtrip` failed
+/// with `NotFound` under the release job's single-process `cargo test`.
+#[cfg(test)]
+fn default_spill_dir() -> PathBuf {
+    std::env::temp_dir().join(format!("pixel-index-test-spill-{}", std::process::id()))
+}
+
 impl ShardBuilder {
     /// A builder that spills to the cache's spill directory (or the system
     /// temp directory when no cache directory can be determined).
     pub fn new(extractor_id: &str) -> Self {
-        let spill_dir = crate::cache::spill_dir().unwrap_or_else(std::env::temp_dir);
-        Self::with_spill(extractor_id, spill_dir, DEFAULT_RUN_PAIRS)
+        Self::with_spill(extractor_id, default_spill_dir(), DEFAULT_RUN_PAIRS)
     }
 
     /// A builder with an explicit spill directory and run budget. Tests use
