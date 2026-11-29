@@ -367,7 +367,10 @@ pub fn format_metrics_line(event: &ActionEvent) -> Option<String> {
         .as_ref()
         .and_then(|evidence| evidence.native_output_bytes)
     {
-        format!("{}{partial_tag}", same_output_section(bytes))
+        format!(
+            "{}{partial_tag}",
+            same_output_section(bytes, metrics.answer_bytes)
+        )
     } else if let Some(native_bytes) = metrics.native_workflow_bytes {
         let native_tok = native_bytes as f64 / 4.0;
         if native_tok > 0.0 {
@@ -425,12 +428,24 @@ fn measured_read_section(file_bytes: u64, answer_bytes: u64) -> String {
 }
 
 /// The token row of an answer one native command prints as well: its size,
-/// and no saving, whatever the reporting block adds on top.
-fn same_output_section(bytes: u64) -> String {
-    format!(
-        "a native search returns the same output, {} tok (no saving)",
-        read_tokens(bytes)
-    )
+/// and no saving, whatever the reporting block adds on top. When stdout
+/// carried the answer in another shape (`search-content --json`), both sides
+/// are stated, floored like [`measured_read_section`]: the NDJSON is not the
+/// same output and is larger than what the native search prints.
+fn same_output_section(native_bytes: u64, answer_bytes: Option<u64>) -> String {
+    let native_tok = read_tokens(native_bytes);
+    match answer_bytes.filter(|&answer| answer != native_bytes) {
+        None => format!("a native search returns the same output, {native_tok} tok (no saving)"),
+        Some(answer) => {
+            let answer_tok = read_tokens(answer);
+            let both =
+                format!("a native search prints {native_tok} tok, pixel answer {answer_tok} tok");
+            match saved_percent(native_tok, answer_tok) {
+                Some(pct) => format!("{both} (-{pct}%)"),
+                None => format!("{both} (no saving)"),
+            }
+        }
+    }
 }
 
 /// Tokens a measured read counts for `bytes` of UTF-8: divided by four,
@@ -1472,6 +1487,28 @@ mod tests {
         assert_eq!(
             measured_read_section(0, 0),
             "full read 0 tok, pixel answer 0 tok (no saving)"
+        );
+    }
+
+    /// A search answer in its plain shape is the native output itself; the
+    /// `--json` shape states both sides, since its NDJSON is larger.
+    #[test]
+    fn a_search_answer_in_another_shape_states_both_sides() {
+        assert_eq!(
+            same_output_section(173, None),
+            "a native search returns the same output, 43 tok (no saving)"
+        );
+        assert_eq!(
+            same_output_section(173, Some(173)),
+            "a native search returns the same output, 43 tok (no saving)"
+        );
+        assert_eq!(
+            same_output_section(69, Some(573)),
+            "a native search prints 17 tok, pixel answer 143 tok (no saving)"
+        );
+        assert_eq!(
+            same_output_section(400, Some(300)),
+            "a native search prints 100 tok, pixel answer 75 tok (-25%)"
         );
     }
 
