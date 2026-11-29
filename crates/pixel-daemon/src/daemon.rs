@@ -24,7 +24,7 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use fs2::FileExt;
-use notify::{RecursiveMode, Watcher};
+use notify::{PathOp, RecursiveMode, Watcher};
 
 use crate::api::{Request, Response, ServeError, Service, failure_response};
 use crate::wire::{
@@ -998,20 +998,35 @@ fn pruned_watch_dirs(roots: &[PathBuf]) -> Vec<PathBuf> {
 /// `logs` for the `HEAD` reflog every commit, checkout and reset appends to.
 const GIT_WATCHED_DIRS: [&str; 3] = ["", "info", "logs"];
 
-/// Add one non-recursive watch per directory in a single backend commit;
-/// return how many hold one. A directory removed since the walk is skipped.
+/// Add one non-recursive watch per directory in one `update_paths` batch
+/// (one more per vanished directory); return the directories that hold one.
+/// A directory removed since the walk is skipped.
 fn watch_each(watcher: &mut impl Watcher, dirs: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
-    let mut paths = watcher.paths_mut();
-    let mut watched = Vec::with_capacity(dirs.len());
-    for dir in dirs {
-        match paths.add(dir, RecursiveMode::NonRecursive) {
-            Ok(()) => watched.push(dir.clone()),
-            Err(error) if vanished(&error) => {}
-            Err(error) => return Err(format!("watch {}: {error}", dir.display())),
+    let mut ops: Vec<PathOp> = dirs
+        .iter()
+        .map(|dir| PathOp::watch_non_recursive(dir.clone()))
+        .collect();
+    let mut skipped = Vec::new();
+    // A failed op stops the batch: the ops before it hold, the rest come
+    // back in `remaining`, so a vanished directory is dropped and the rest
+    // retried.
+    while let Err(error) = watcher.update_paths(ops) {
+        match error.origin {
+            Some(PathOp::Watch(dir, _)) if vanished(&error.source) => {
+                skipped.push(dir);
+                ops = error.remaining;
+            }
+            Some(PathOp::Watch(dir, _)) => {
+                return Err(format!("watch {}: {}", dir.display(), error.source));
+            }
+            _ => return Err(format!("watch commit: {}", error.source)),
         }
     }
-    paths.commit().map_err(|e| format!("watch commit: {e}"))?;
-    Ok(watched)
+    Ok(dirs
+        .iter()
+        .filter(|dir| !skipped.contains(dir))
+        .cloned()
+        .collect())
 }
 
 /// The backend refused a path because it no longer exists.
