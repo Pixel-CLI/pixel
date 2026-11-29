@@ -1,0 +1,1 @@
+**doctor:** `install.leftovers` also names the instruction block earlier releases left in `~/CLAUDE.md`, `~/AGENTS.md`, `~/.claude/CLAUDE.md`, `~/.claude/AGENTS.md` and zcode's and Pi's `AGENTS.md` (0.1.0), and in OpenCode's `AGENTS.md` (through 0.7.1). Before, only Codex's `developer_instructions` and Pi's `APPEND_SYSTEM.md` were checked, so those blocks stayed unnoticed.

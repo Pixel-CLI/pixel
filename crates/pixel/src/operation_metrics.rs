@@ -82,6 +82,10 @@ struct Evidence {
     gap: Option<ComparisonGap>,
     /// The answer came from somewhere a native search would not have looked.
     answer_is_not_native_output: bool,
+    /// What a native search prints for this answer, when stdout carries it in
+    /// another shape (`--json`'s NDJSON): the plain lines' bytes, summed over
+    /// every page this invocation printed. `None` when stdout is that shape.
+    native_answer_bytes: Option<u64>,
 }
 static EVIDENCE: Mutex<Option<Evidence>> = Mutex::new(None);
 
@@ -176,6 +180,17 @@ pub fn answered_beyond_native() {
     }
 }
 
+/// Record `bytes` as what a native search prints for the page just written,
+/// when stdout rendered it in another shape (`search-content --json`): that
+/// plain size, not the NDJSON, is the baseline a native search costs.
+pub fn native_answer(bytes: u64) {
+    if let Ok(mut slot) = EVIDENCE.lock()
+        && let Some(e) = slot.as_mut()
+    {
+        e.native_answer_bytes = Some(e.native_answer_bytes.unwrap_or(0).saturating_add(bytes));
+    }
+}
+
 pub fn observe(value: &Value) {
     if let Ok(mut slot) = EVIDENCE.lock()
         && let Some(e) = slot.as_mut()
@@ -243,6 +258,8 @@ const SAME_OUTPUT_AS_NATIVE: &[&str] = &["search-content"];
 /// `answer_bytes` is what the invocation printed on stdout: the whole
 /// baseline of a command whose native equivalent prints the same thing,
 /// unless the answer came from a fallback a native command does not have.
+/// When stdout carried the answer in another shape, the plain bytes recorded
+/// by [`native_answer`] replace it.
 fn workflow_evidence(
     command: &str,
     commands: u64,
@@ -265,7 +282,7 @@ fn workflow_evidence(
             relationships: 0,
             native_commands: commands,
             known_file_bytes: None,
-            native_output_bytes: Some(answer_bytes),
+            native_output_bytes: Some(e.native_answer_bytes.unwrap_or(answer_bytes)),
             partial: e.partial,
         };
     }
@@ -469,6 +486,7 @@ mod tests {
             partial: true,
             gap: None,
             answer_is_not_native_output: false,
+            native_answer_bytes: None,
         };
         assert_eq!(
             workflow_evidence("list-signatures", 1, &e, 7),
@@ -519,6 +537,24 @@ mod tests {
             }
         );
         assert_eq!(evidence.estimated_bytes(), 173);
+    }
+
+    /// A `--json` search prints NDJSON, a native search the plain lines: the
+    /// baseline is the plain bytes recorded for the page, never the NDJSON
+    /// stdout, which would make every JSON answer its own baseline.
+    #[test]
+    fn a_json_search_is_measured_against_the_plain_lines_a_grep_prints() {
+        let e = Evidence {
+            native_answer_bytes: Some(69),
+            ..Evidence::default()
+        };
+        let evidence = workflow_evidence("search-content", 1, &e, 573);
+        assert_eq!(evidence.native_output_bytes, Some(69));
+        assert_eq!(evidence.estimated_bytes(), 69);
+        assert_eq!(
+            workflow_evidence("search-content", 1, &Evidence::default(), 573).native_output_bytes,
+            Some(573)
+        );
     }
 
     /// An exact search answered by the task-aware fallback did not print what
@@ -579,6 +615,16 @@ mod tests {
         let fallback = evidence("search-content", true).unwrap();
         assert_eq!(fallback.native_output_bytes, None);
         assert_eq!(fallback.distinct_files, 1);
+        // Pages of one invocation add up; `begin` forgets them.
+        begin(Path::new("/fixture"));
+        native_answer(40);
+        native_answer(29);
+        assert_eq!(
+            evidence("search-content", true)
+                .unwrap()
+                .native_output_bytes,
+            Some(69)
+        );
         begin(Path::new("/fixture"));
         let cleared = evidence("search-content", true).unwrap();
         assert!(cleared.native_output_bytes.is_some());

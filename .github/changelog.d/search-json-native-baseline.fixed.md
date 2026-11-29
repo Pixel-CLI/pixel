@@ -1,0 +1,1 @@
+**metrics:** `pixel search-content --json` records the size of the plain lines a native search prints as its baseline, not its own NDJSON. Every JSON search was its own baseline, so its NDJSON overhead (573 bytes against 69 on a two-match fixture) never showed in the record or in `pixel token-savings`.

@@ -410,10 +410,7 @@ fn search_json_is_identical_with_reporting_on_off_and_env_off() {
     assert_eq!(event["metrics"]["reporting_bytes"], 0);
     // The matches are the answer: no matched file counts as a read saved.
     assert_eq!(event["metrics"]["evidence"]["distinct_files"], 0);
-    assert_eq!(
-        event["metrics"]["evidence"]["native_output_bytes"],
-        on.stdout.len()
-    );
+    let json_baseline = event["metrics"]["evidence"]["native_output_bytes"].clone();
 
     let mut disabled_bytes = Vec::new();
     for before in [true, false] {
@@ -447,6 +444,13 @@ fn search_json_is_identical_with_reporting_on_off_and_env_off() {
         assert_eq!(event["metrics"]["reporting_bytes"], 0);
         assert_eq!(event["metrics"]["output_bytes"], bytes);
     }
+
+    // A native search prints the plain lines, not this NDJSON: the JSON
+    // record's baseline is the plain answer's size, smaller than its stdout.
+    let plain = fixture.run(&["search-content", "login_user", ".", "--no-daemon"]);
+    assert_success(&plain);
+    assert!(plain.stdout.len() < on.stdout.len(), "{plain:?} {on:?}");
+    assert_eq!(json_baseline, plain.stdout.len());
 }
 
 /// A search from a subdirectory that finds nothing prints nothing on stdout;

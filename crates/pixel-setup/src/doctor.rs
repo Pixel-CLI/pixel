@@ -530,6 +530,7 @@ pub fn doctor(options: &DoctorOptions) -> Result<DoctorReport> {
         Ok(leftovers_check(&crate::leftovers::find(
             &home,
             &codex_home,
+            &crate::opencode_config::opencode_config_dir(&home, options.home.is_some()),
             &pi_paths.agent_dir,
             &exe,
         )))
@@ -966,7 +967,7 @@ fn leftovers_check(
         return (
             CheckStatus::Green,
             DoctorCheckDetail {
-                summary: "no hook or instruction block of an earlier release in the Claude, Codex, Devin or Pi configuration".to_owned(),
+                summary: "no hook or instruction block of an earlier release in the Claude, Codex, Devin, OpenCode, zcode or Pi configuration".to_owned(),
                 detail: None,
             },
             Remedy::Manual,

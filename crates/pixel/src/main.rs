@@ -2661,6 +2661,15 @@ fn search_match_line(m: &Value, json: bool) -> String {
     }
 }
 
+/// Bytes the plain (non-`--json`) form of `matches` takes: what a native
+/// search prints for the same page.
+fn plain_lines_bytes(matches: &[Value]) -> u64 {
+    matches
+        .iter()
+        .map(|m| search_match_line(m, false).len() as u64)
+        .sum()
+}
+
 /// The NDJSON line a `--json` search page ends with: the page state no match
 /// line carries, because a page cut by a cap is otherwise byte-for-byte a
 /// complete answer. `epistemics`/`warnings` are the envelope honesty fields
@@ -2753,6 +2762,11 @@ fn print_search_matches(
         }
         output.push_str(&line);
         printed += 1;
+    }
+    if json {
+        // A native search prints the plain lines, not this NDJSON: they are
+        // the baseline the metrics compare the answer with.
+        operation_metrics::native_answer(plain_lines_bytes(&matches[..printed]));
     }
     let truncated = cap_fired || daemon_truncated;
     // The first match left out resumes the page; past the last one, the page end.
@@ -7411,6 +7425,16 @@ mod tests {
             search_match_line(&enriched, false),
             "--- a.rs:3 ---\n>> 3: x\n"
         );
+    }
+
+    #[test]
+    fn plain_lines_bytes_counts_the_human_form_of_every_match() {
+        let plain = serde_json::json!({"path": "a.rs", "line": 3, "text": "x"});
+        let enriched =
+            serde_json::json!({"path": "a.rs", "line": 3, "text": "x", "context": ">> 3: x"});
+        assert_eq!(plain_lines_bytes(&[]), 0);
+        assert_eq!(plain_lines_bytes(std::slice::from_ref(&plain)), 9);
+        assert_eq!(plain_lines_bytes(&[plain, enriched]), 9 + 23);
     }
 }
 

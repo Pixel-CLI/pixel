@@ -1151,19 +1151,22 @@ runs both entry points from Pi's extension events:
 | `PostInvocation` (Antigravity, `pixel-guard` in the IDE and CLI Pixel plugins) | `pixel run-hook metrics --provider antigravity --event post-invocation` | Consumes matching pending metrics for the same `conversationId` and `artifactDirectoryPath`, injects each as one `ephemeralMessage`, and clears the stored record. |
 
 What earlier releases wrote is not cleaned up: the managed
-`<!-- pixel:setup:start -->` and `<!-- pixel:managed:begin -->` blocks in
-instruction files and `developer_instructions`, rule files, the `claude()`
+`<!-- pixel:managed:begin -->` blocks in instruction files and
+`developer_instructions`, rule files, the `claude()`
 shell wrapper, the `guard`, `composed-guard`, `session-start`,
 `prompt-submit`, `post-compaction` and `post-tool-use` hook verbs, Pi's
 `APPEND_SYSTEM.md` block and project guard, OpenCode's `AGENTS.md` block and
 guard plugin, and the zcode, Cursor, Copilot CLI and Warp artifacts. A hook
 verb `pixel run-hook` does not know prints an error on stderr and exits 0, so
 a registration left in an agent's settings cannot block or fail a host.
-`pixel doctor` names three of those leftovers so they do not stay unnoticed
-(`install.leftovers`, yellow, no repair command, `pixel_setup::leftovers`):
-the retired hook verbs in the Claude, Devin and Codex hook files, the
-`<!-- pixel:managed:begin -->` block in Codex's `developer_instructions`, and
-the same block in Pi's `APPEND_SYSTEM.md`. An agent reads such a block in
+`pixel doctor` names the hooks and blocks among them so they do not stay
+unnoticed (`install.leftovers`, yellow, no repair command,
+`pixel_setup::leftovers`): the retired hook verbs in the Claude, Devin and
+Codex hook files, the `<!-- pixel:managed:begin -->` block in Codex's
+`developer_instructions`, and the same block in `CLAUDE.md` and `AGENTS.md`
+at the home and under `~/.claude/` (0.1.0), in OpenCode's `AGENTS.md`
+(through 0.7.1), in zcode's and Pi's `AGENTS.md` (0.1.0) and in Pi's
+`APPEND_SYSTEM.md`. An agent reads such a block in
 every session, and it names commands the binary no longer has. A
 panic in a hook's own work exits 0 as well: `task-event` and `metrics` run
 inside `hook_input::exit_0_after`, which catches the unwind, keeps whatever
