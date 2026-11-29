@@ -1281,7 +1281,13 @@ fn a_search_naming_a_symbol_should_get_its_definition_and_callers_after_the_call
     let switched_off = post_search(&root, "rg -n handleError", &[("PIXEL_BRIEF", "0")]);
     let filter = post_search(&root, "git log --oneline | grep handleError", &[]);
     // Stop before any assertion so a red test never leaves a daemon behind.
+    // `daemon stop` returns once the daemon was asked to exit, not once it
+    // has: wait for the process, as `stop_daemon` does, before the scan below.
     let stopped = daemon(&root, "stop");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline && !daemons_serving(&root).is_empty() {
+        std::thread::sleep(Duration::from_millis(50));
+    }
     assert!(started.status.success(), "{started:?}");
     assert!(up, "the daemon never answered");
     assert!(stopped.status.success(), "{stopped:?}");
