@@ -1793,9 +1793,12 @@ untouched; a separate host-supported channel is required for their live relay.
 Protected paths lacking output-volume capture retain unavailable volumes rather
 than fabricate counts.
 
-No prompt asks an agent to repeat the line, and the metrics hook answers with
-the user-visible `systemMessage` only, never `additionalContext`: the person
-sees the finalized block, the model does not get it replayed. A global latest
+No prompt asks an agent to repeat a command's line, and the metrics hook
+answers with the user-visible `systemMessage` only, never `additionalContext`:
+the person sees the finalized block, the model does not get it replayed. The
+one request to repeat a line is the prompt-submit line on Devin and
+Antigravity, which draw no hook output: `task_hook::ask_model_to_relay` ends
+their brief asking the model to close its answer with it. A global latest
 record is unsafe under concurrency and must never be used. Claude Code, Codex and
 Antigravity use host-supported metrics hooks where available; mock-wrapper tests
 prove command output and stream/exit preservation, not actual model adherence or
