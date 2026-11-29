@@ -752,8 +752,10 @@ fn walk_call_arguments(w: &mut Walker, call: Node, arg_of: Option<String>) {
 pub(crate) const GO_PACKAGE_REFERENCE: &str = ":go-package ";
 
 /// The `(package, member)` of a Go selector `start.Run` whose operand is a
-/// plain identifier ending an import this file has stated so far (imports
-/// precede every other declaration of a Go file). A member of anything else
+/// plain identifier naming an import this file has stated so far (imports
+/// precede every other declaration of a Go file), under the name Go assumes
+/// for it (`config` or `v2` for `…/config/v2`, `yaml` for `gopkg.in/yaml.v3`:
+/// [`crate::resolve::go_import_binds`]). A member of anything else
 /// (`user.Name`, `start.cfg.Hook`, `load().Run`) is data. A local variable
 /// named like an imported package is read as the package: the resolver
 /// keeps such a reference at `Probable`.
@@ -769,7 +771,7 @@ fn go_package_member(w: &Walker, arg: Node) -> Option<(String, String)> {
     let imported = w
         .imports
         .iter()
-        .any(|import| import.spec.rsplit('/').next() == Some(package.as_str()));
+        .any(|import| crate::resolve::go_import_binds(&import.spec, &package));
     if !imported {
         return None;
     }

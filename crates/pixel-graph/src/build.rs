@@ -193,7 +193,11 @@ pub const EXTRACTOR_VERSION_KEY: &str = "extractor_version";
 ///    `Probable`, where several packages define the name (#1456).
 /// 33: a Go package member passed as an argument (`run(start.Run)`) is a
 ///    reference to that package's function (#1458).
-pub const EXTRACTOR_VERSION: &str = "33";
+/// 34: a Go import binds the name Go assumes for its path, not its last
+///    element: `…/foo/v2` is `foo` or `v2`, `gopkg.in/yaml.v3` is `yaml`,
+///    `go-sqlite3` is `sqlite3`; `v0`/`v1` keep their name, for the package
+///    calls and member arguments of 32 and 33 (#1476).
+pub const EXTRACTOR_VERSION: &str = "34";
 
 /// True iff the graph's rows were written by the current extractor, from
 /// the Rust and Ruby sources the switches ask for now

@@ -298,3 +298,35 @@ fn a_go_package_named_v1_should_keep_its_name() {
         )]
     );
 }
+
+/// `run(config.Run)` through `example.com/app/internal/config/v2`: the
+/// member argument reads the package under the name its import assumes,
+/// like the call does.
+#[test]
+fn a_go_function_passed_through_a_major_version_import_should_be_referenced() {
+    let root = tempfile::tempdir().unwrap();
+    write(
+        root.path(),
+        "main.go",
+        "package main\n\nimport \"example.com/app/internal/config/v2\"\n\nfunc main() {\n\trun(config.Run)\n}\n\nfunc run(f func()) { f() }\n",
+    );
+    write(
+        root.path(),
+        "internal/config/v2/config.go",
+        "package config\n\nfunc Run() {}\n",
+    );
+    write(root.path(), "internal/start/start.go", START);
+    let db = root.path().join(".pixel/graph.db");
+    fs::create_dir_all(db.parent().unwrap()).unwrap();
+    build_graph(root.path(), &db).unwrap();
+
+    assert_eq!(
+        runs_reached_from_main(&db),
+        vec![(
+            "internal/config/v2/config.go#Run#function".to_string(),
+            EdgeKind::References,
+            Tier::Probable,
+        )]
+    );
+    assert_eq!(unresolved_runs(&db), 0);
+}

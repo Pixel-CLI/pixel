@@ -1104,16 +1104,23 @@ fn go_assumed_name(element: &str) -> &str {
         .map_or(base, |end| &base[..end])
 }
 
+/// True iff `package` is one of the names the Go import path `import` may
+/// bind ([`go_package_names`]): the extractor's test for a package operand
+/// (`start` in `run(start.Run)`) and the first half of [`go_import_names`].
+pub(crate) fn go_import_binds(import: &str, package: &str) -> bool {
+    let (last, parent) = go_package_names(import);
+    last == package || parent == Some(package)
+}
+
 /// True iff the Go import path `import` names the package `package` kept
-/// in `directory`: `package` is one of the names the path may bind
-/// ([`go_package_names`]), and the path ends with the whole directory
+/// in `directory`: the path may bind `package` ([`go_import_binds`]), and
+/// the path ends with the whole directory
 /// (`example.com/app/internal/daemon` with `internal/daemon` or
 /// `app/internal/daemon`, never `nal/daemon`). A root-level package has an
 /// empty directory: the whole path is then what stands in front of it,
 /// which never ends on a `/`, so it is never named.
 fn go_import_names(import: &str, package: &str, directory: &str) -> bool {
-    let (last, parent) = go_package_names(import);
-    (last == package || parent == Some(package))
+    go_import_binds(import, package)
         && import
             .strip_suffix(directory)
             .is_some_and(|front| front.is_empty() || front.ends_with('/'))
