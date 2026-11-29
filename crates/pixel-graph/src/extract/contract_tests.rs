@@ -310,6 +310,39 @@ fn go_should_record_a_package_member_argument_and_no_member_of_a_value() {
     );
 }
 
+const GO_VERSIONED_VALUE_SRC: &str = r#"package main
+
+import (
+	"example.com/app/internal/config/v2"
+	"example.com/app/api/v1"
+	"gopkg.in/yaml.v3"
+)
+
+func main() {
+	run(config.Load, v2.Load, v1.Load, api.Load, yaml.Unmarshal, app.Load)
+}
+"#;
+
+#[test]
+fn go_should_read_a_package_member_argument_under_the_name_its_import_assumes() {
+    // `…/config/v2` may be `config` or `v2`, `…/api/v1` is `v1` only (never
+    // a major-version suffix), `gopkg.in/yaml.v3` is `yaml`. `api` and `app`
+    // are elements of an import path, not a package it binds.
+    let fx = extract("main.go", GO_VERSIONED_VALUE_SRC);
+    assert_eq!(
+        references(&fx),
+        vec![
+            ("Load".to_string(), Some(":go-package config".to_string())),
+            ("Load".to_string(), Some(":go-package v2".to_string())),
+            ("Load".to_string(), Some(":go-package v1".to_string())),
+            (
+                "Unmarshal".to_string(),
+                Some(":go-package yaml".to_string())
+            ),
+        ]
+    );
+}
+
 // --- Java --------------------------------------------------------------------
 
 const JAVA_SRC: &str = r#"package com.example;

@@ -234,3 +234,99 @@ fn a_member_of_a_go_value_passed_as_an_argument_should_record_nothing() {
     assert_eq!(runs_reached_from_main(&db), Vec::new());
     assert_eq!(unresolved_runs(&db), 0);
 }
+
+/// `config.Run()` through `example.com/app/internal/config/v2`: the package
+/// is `config`, the element before the major-version suffix, not `v2`.
+#[test]
+fn a_go_call_through_a_major_version_import_should_link_the_package_before_the_suffix() {
+    let root = tempfile::tempdir().unwrap();
+    write(
+        root.path(),
+        "main.go",
+        "package main\n\nimport \"example.com/app/internal/config/v2\"\n\nfunc main() {\n\tconfig.Run()\n}\n",
+    );
+    write(
+        root.path(),
+        "internal/config/v2/config.go",
+        "package config\n\nfunc Run() {}\n",
+    );
+    write(root.path(), "internal/start/start.go", START);
+    let db = root.path().join(".pixel/graph.db");
+    fs::create_dir_all(db.parent().unwrap()).unwrap();
+    build_graph(root.path(), &db).unwrap();
+
+    // Two packages define `Run`. Read as the last element, the import named
+    // a package `v2`, so `config` matched no import and the call stayed
+    // unresolved.
+    assert_eq!(
+        runs_reached_from_main(&db),
+        vec![(
+            "internal/config/v2/config.go#Run#function".to_string(),
+            EdgeKind::Calls,
+            Tier::Probable,
+        )]
+    );
+}
+
+/// `v1.Run()` through `example.com/app/api/v1`, the Kubernetes layout whose
+/// directory declares `package v1`: `v1` is never a major-version suffix,
+/// so the last element still names the package.
+#[test]
+fn a_go_package_named_v1_should_keep_its_name() {
+    let root = tempfile::tempdir().unwrap();
+    write(
+        root.path(),
+        "main.go",
+        "package main\n\nimport \"example.com/app/api/v1\"\n\nfunc main() {\n\tv1.Run()\n}\n",
+    );
+    write(
+        root.path(),
+        "api/v1/types.go",
+        "package v1\n\nfunc Run() {}\n",
+    );
+    write(root.path(), "internal/start/start.go", START);
+    let db = root.path().join(".pixel/graph.db");
+    fs::create_dir_all(db.parent().unwrap()).unwrap();
+    build_graph(root.path(), &db).unwrap();
+
+    assert_eq!(
+        runs_reached_from_main(&db),
+        vec![(
+            "api/v1/types.go#Run#function".to_string(),
+            EdgeKind::Calls,
+            Tier::Probable,
+        )]
+    );
+}
+
+/// `run(config.Run)` through `example.com/app/internal/config/v2`: the
+/// member argument reads the package under the name its import assumes,
+/// like the call does.
+#[test]
+fn a_go_function_passed_through_a_major_version_import_should_be_referenced() {
+    let root = tempfile::tempdir().unwrap();
+    write(
+        root.path(),
+        "main.go",
+        "package main\n\nimport \"example.com/app/internal/config/v2\"\n\nfunc main() {\n\trun(config.Run)\n}\n\nfunc run(f func()) { f() }\n",
+    );
+    write(
+        root.path(),
+        "internal/config/v2/config.go",
+        "package config\n\nfunc Run() {}\n",
+    );
+    write(root.path(), "internal/start/start.go", START);
+    let db = root.path().join(".pixel/graph.db");
+    fs::create_dir_all(db.parent().unwrap()).unwrap();
+    build_graph(root.path(), &db).unwrap();
+
+    assert_eq!(
+        runs_reached_from_main(&db),
+        vec![(
+            "internal/config/v2/config.go#Run#function".to_string(),
+            EdgeKind::References,
+            Tier::Probable,
+        )]
+    );
+    assert_eq!(unresolved_runs(&db), 0);
+}

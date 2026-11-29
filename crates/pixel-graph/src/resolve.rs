@@ -1065,14 +1065,62 @@ fn go_directory(path: &str) -> &str {
     path.rsplit_once('/').map_or("", |(directory, _)| directory)
 }
 
+/// The names a Go import path may bind when the import gives none. The
+/// package clause decides, and the graph stores none, so this follows the
+/// go tool's assumption (`ImportPathToAssumedName` in
+/// `golang.org/x/tools/internal/imports`) element by element
+/// ([`go_assumed_name`]: `gopkg.in/yaml.v3` is `yaml`, `go-sqlite3` is
+/// `sqlite3`) and returns the last element's name and, when that element is
+/// a [major-version suffix](https://go.dev/ref/mod#major-version-suffixes),
+/// its parent's: `example.com/foo/v2` may be `foo` or `v2`, since a `v2`
+/// directory may declare `package v2`. `v0` and `v1` are never such a
+/// suffix, so `k8s.io/api/core/v1` binds `v1` only, its Kubernetes package
+/// clause, and never `core`.
+fn go_package_names(import: &str) -> (&str, Option<&str>) {
+    let mut elements = import.rsplit('/');
+    let last = elements.next().unwrap_or_default();
+    let parent = elements
+        .next()
+        .filter(|_| is_go_major_suffix(last))
+        .map(go_assumed_name);
+    (go_assumed_name(last), parent)
+}
+
+/// True iff a Go import path element is a major-version suffix: `v`
+/// followed by a version of 2 or more, written without a leading zero.
+fn is_go_major_suffix(element: &str) -> bool {
+    element.strip_prefix('v').is_some_and(|n| {
+        !n.starts_with('0')
+            && n.bytes().all(|b| b.is_ascii_digit())
+            && n.parse::<u64>().is_ok_and(|major| major >= 2)
+    })
+}
+
+/// The package name the go tool assumes for one import path element: no
+/// `go-` prefix, cut at the first character that cannot be in an identifier.
+fn go_assumed_name(element: &str) -> &str {
+    let base = element.strip_prefix("go-").unwrap_or(element);
+    base.find(|c: char| !(c.is_alphanumeric() || c == '_'))
+        .map_or(base, |end| &base[..end])
+}
+
+/// True iff `package` is one of the names the Go import path `import` may
+/// bind ([`go_package_names`]): the extractor's test for a package operand
+/// (`start` in `run(start.Run)`) and the first half of [`go_import_names`].
+pub(crate) fn go_import_binds(import: &str, package: &str) -> bool {
+    let (last, parent) = go_package_names(import);
+    last == package || parent == Some(package)
+}
+
 /// True iff the Go import path `import` names the package `package` kept
-/// in `directory`: the path's last element is the package name, and the
-/// path ends with the whole directory (`example.com/app/internal/daemon`
-/// with `internal/daemon` or `app/internal/daemon`, never `nal/daemon`). A
-/// root-level package has an empty directory: the whole path is then what
-/// stands in front of it, which never ends on a `/`, so it is never named.
+/// in `directory`: the path may bind `package` ([`go_import_binds`]), and
+/// the path ends with the whole directory
+/// (`example.com/app/internal/daemon` with `internal/daemon` or
+/// `app/internal/daemon`, never `nal/daemon`). A root-level package has an
+/// empty directory: the whole path is then what stands in front of it,
+/// which never ends on a `/`, so it is never named.
 fn go_import_names(import: &str, package: &str, directory: &str) -> bool {
-    import.rsplit('/').next() == Some(package)
+    go_import_binds(import, package)
         && import
             .strip_suffix(directory)
             .is_some_and(|front| front.is_empty() || front.ends_with('/'))
@@ -2255,6 +2303,17 @@ mod tests {
             ),
             ("example.com/app/internal/daemon", "daemon", "", false),
             ("daemon", "daemon", "", false),
+            ("example.com/app/config/v2", "config", "config/v2", true),
+            // A `v2` directory may declare `package v2`: both names stand.
+            ("example.com/app/config/v2", "v2", "config/v2", true),
+            ("example.com/app/config/v2", "app", "config/v2", false),
+            // `v1` is never a major-version suffix: the Kubernetes layout
+            // `api/v1` declares `package v1`, and `api` is a different
+            // package the path does not import.
+            ("example.com/app/api/v1", "v1", "api/v1", true),
+            ("example.com/app/api/v1", "api", "api/v1", false),
+            ("gopkg.in/yaml.v3", "yaml", "yaml.v3", true),
+            ("gopkg.in/yaml.v3", "yaml.v3", "yaml.v3", false),
         ];
         for (import, package, directory, want) in cases {
             assert_eq!(
@@ -2265,6 +2324,40 @@ mod tests {
         }
         assert_eq!(go_directory("internal/daemon/cli.go"), "internal/daemon");
         assert_eq!(go_directory("main.go"), "");
+    }
+
+    /// The names each import path shape may bind: a plain path, a
+    /// major-version suffix (its parent too), `v0`/`v1`/`v02` that are not
+    /// one, a `gopkg.in` `.vN`, a `go-` prefix, and the look-alikes that keep
+    /// their last element alone.
+    #[test]
+    fn go_package_names_should_add_the_parent_of_a_major_version_suffix_only() {
+        let cases = [
+            ("example.com/app/internal/daemon", ("daemon", None)),
+            ("daemon", ("daemon", None)),
+            ("github.com/x/foo/v2", ("v2", Some("foo"))),
+            ("github.com/x/foo/v10", ("v10", Some("foo"))),
+            ("github.com/x/go-foo/v2", ("v2", Some("foo"))),
+            ("github.com/x/foo/v1", ("v1", None)),
+            ("github.com/x/foo/v0", ("v0", None)),
+            ("github.com/x/foo/v02", ("v02", None)),
+            ("k8s.io/api/core/v1", ("v1", None)),
+            ("gopkg.in/yaml.v3", ("yaml", None)),
+            ("gopkg.in/check.v1", ("check", None)),
+            ("github.com/mattn/go-sqlite3", ("sqlite3", None)),
+            ("github.com/x/kebab-case", ("kebab", None)),
+            ("github.com/x/foo_bar", ("foo_bar", None)),
+            ("github.com/x/données", ("données", None)),
+            ("v2", ("v2", None)),
+            ("github.com/x/v", ("v", None)),
+            ("github.com/x/v2beta", ("v2beta", None)),
+            ("github.com/x/v+2", ("v", None)),
+            ("github.com/x/version", ("version", None)),
+            ("github.com/x/gopher", ("gopher", None)),
+        ];
+        for (import, want) in cases {
+            assert_eq!(go_package_names(import), want, "{import}");
+        }
     }
 
     /// `is_test_path` in three files, one of them a method: the module path
