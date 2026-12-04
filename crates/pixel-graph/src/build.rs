@@ -1753,6 +1753,30 @@ fn final_actions<'a>(files: &[(&'a str, bool)]) -> Vec<(&'a str, bool)> {
     out
 }
 
+/// The actions of `batch` minus the files whose row already describes them:
+/// a path listed while its bytes are the ones its row was extracted from
+/// keeps that row, as a file outside the batch does, and stays one the
+/// update may read again (a caller of a name the batch defines). A watcher
+/// rescan lists every admitted path: staging each unchanged file's content
+/// and extraction in the one transaction held gigabytes on a 49k-file tree.
+fn changed_actions<'a>(
+    root: &Path,
+    store: &GraphStore,
+    batch: &[(&'a str, bool)],
+) -> Result<Vec<(&'a str, bool)>, BoxErr> {
+    let mut changed = Vec::with_capacity(batch.len());
+    for &(rel, removed) in batch {
+        if !removed
+            && let Some(old) = store.file_by_path(rel)?
+            && read_source_file(&root.join(rel)).is_some_and(|c| old.blob_oid == content_oid(&c))
+        {
+            continue;
+        }
+        changed.push((rel, removed));
+    }
+    Ok(changed)
+}
+
 /// The one write transaction behind [`update_files`] and [`apply_tree_delta`]:
 /// open the store, `BEGIN IMMEDIATE`, write the rows for the batch (one final
 /// action per path, see [`final_actions`]), run `probe` (a test seam), ask
@@ -1777,7 +1801,8 @@ fn update_files_in_one_transaction(
     let batch = final_actions(files);
     let mut store = GraphStore::open(db_path)?;
     store.begin_write()?;
-    write_rows(root, &mut store, &batch)?;
+    let changed = changed_actions(root, &store, &batch)?;
+    write_rows(root, &mut store, &changed)?;
     probe();
     let signature = sign(&store, &batch)?;
     store.meta_set(
@@ -3248,6 +3273,85 @@ mod tests {
         assert_eq!(published, Publication::Signed);
         assert_eq!(stored_hash(&reader, "a.ts"), hash_of(v2));
         drop(reader);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A watcher rescan hands the update every admitted path, nearly all of
+    /// them unchanged: only the edited, removed and new files are written
+    /// again, so what a rescan of a large tree stages is what changed.
+    #[test]
+    fn changed_actions_should_drop_the_files_their_rows_already_describe() {
+        let root_dir = tmpdir("changed-actions");
+        let root = root_dir.path();
+        write_tree(
+            root,
+            &[
+                ("a.ts", "export function alpha() { return 1 }\n"),
+                ("b.ts", "export function beta() { return 2 }\n"),
+                ("c.ts", "export function gamma() { return 3 }\n"),
+            ],
+        );
+        let db = root.join(".pixel").join("graph.db");
+        build_graph(root, &db).unwrap();
+        write_tree(
+            root,
+            &[
+                ("b.ts", "export function beta() { return 4 }\n"),
+                ("d.ts", "export function delta() { return 5 }\n"),
+            ],
+        );
+        std::fs::remove_file(root.join("c.ts")).unwrap();
+        let store = GraphStore::open(&db).unwrap();
+
+        let batch = [
+            ("a.ts", false),
+            ("b.ts", false),
+            ("c.ts", true),
+            ("d.ts", false),
+        ];
+        let changed = changed_actions(root, &store, &batch).unwrap();
+
+        assert_eq!(
+            changed,
+            vec![("b.ts", false), ("c.ts", true), ("d.ts", false)]
+        );
+        drop(store);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// An update whose batch names unchanged files beside a changed one (a
+    /// watcher rescan) ends equal to a fresh build of the same tree, the
+    /// edges into the unchanged file included.
+    #[test]
+    fn update_files_should_keep_the_rows_of_an_unchanged_file_of_the_batch() {
+        let root_dir = tmpdir("unchanged-in-batch");
+        let root = root_dir.path();
+        write_tree(
+            root,
+            &[
+                ("a.ts", "export function alpha() { return 1 }\n"),
+                (
+                    "b.ts",
+                    "import { alpha } from './a'\nexport function beta() { return alpha() }\n",
+                ),
+            ],
+        );
+        let db = root.join(".pixel").join("graph.db");
+        build_graph(root, &db).unwrap();
+        write_tree(
+            root,
+            &[(
+                "b.ts",
+                "import { alpha } from './a'\nexport function beta() { return alpha() + alpha() }\n",
+            )],
+        );
+
+        let published = update_files(root, &db, &[("a.ts", false), ("b.ts", false)]).unwrap();
+
+        assert_eq!(published, Publication::Signed);
+        let fresh = root.join("fresh.db");
+        build_graph(root, &fresh).unwrap();
+        assert_eq!(graph_rows(&db), graph_rows(&fresh));
         let _ = std::fs::remove_dir_all(root);
     }
 
