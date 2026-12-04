@@ -72,7 +72,7 @@ jobs:
       # release here, before anything is built, until it is fixed or accepted
       # with its reason in deny.toml and osv-scanner.toml.
       - name: Install cargo-deny
-        uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2
+        uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2
         with:
           tool: cargo-deny
 
@@ -157,7 +157,7 @@ jobs:
           cat release-notes.md
 
       - name: Upload release assets
-        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3
         with:
           body_path: release-notes.md
           # install.sh ships with the release, not from a branch: main moves
