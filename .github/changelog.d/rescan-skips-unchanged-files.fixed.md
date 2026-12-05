@@ -1,0 +1,1 @@
+**graph:** an incremental update no longer extracts again the listed files whose content its rows already describe. The daemon's rescan after a watcher overflow lists every admitted file, and staged them all in one transaction: on a 49k-file tree the daemon grew to 10 GB in under a minute.

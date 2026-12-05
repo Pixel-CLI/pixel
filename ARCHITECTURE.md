@@ -2051,17 +2051,16 @@ The allocation-budget test bounds allocations while reading request frames.
   to `api.scorecard.dev` and the findings to code scanning) and `codeql.yml`
   (CodeQL on every pull request into `main`, every push to `main` and
   nightly at 05:41 UTC: workflows, Python and JavaScript/TypeScript always
-  scan; Rust runs only after merge, nightly or via manual dispatch. To scan
-  a sensitive branch before merge, dispatch the workflow on that branch;
-  inspect its run and code-scanning results before merging. Rust findings
-  are post-merge feedback and must be triaged before the next release.
+  scan. Rust scans PRs changing Rust sources, Cargo manifests or lockfiles,
+  or the CodeQL workflow. Main pushes, nightly and manual runs scan all four
+  languages. Dispatch the workflow on a branch for an additional full scan.
   Scans use `build-mode: none` and default security queries, preserving
   eligibility for incremental analysis in supported languages. The existing
   CodeQL merge-protection rule remains enabled for PR analyses. The three
   `Analyze (actions)`, `Analyze (python)` and `Analyze (javascript-typescript)`
   jobs are required checks from GitHub Actions in the main ruleset. GitHub's
   aggregate CodeQL check can be neutral because main has a Rust configuration
-  absent on PRs; the required jobs still enforce completion of the PR scans.
+  absent on PRs without Rust inputs; the required jobs still enforce completion of the PR scans.
   A dedicated Rust extraction cache is keyed by runner, compiler,
   manifests/lockfiles and workflow. Manual branch scans may restore it;
   only successful main analyses save it) and
