@@ -1,1 +1,0 @@
-**daemon:** Stream graph extractions and bound text-index gram staging during large watcher updates. Readers see the batch in one publication, and edited files remain searchable after their gram sets leave the cache.

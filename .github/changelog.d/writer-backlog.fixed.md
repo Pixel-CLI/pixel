@@ -1,1 +1,0 @@
-**daemon:** Bound the writer backlog to eight waiting jobs during sustained filesystem churn. Fresh requests keep their place behind pending edits, and liveness probes can still answer while the queue is full.

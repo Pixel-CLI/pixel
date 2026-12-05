@@ -1,1 +1,0 @@
-**arena:** Verify Codex's review of the installed Pixel hooks and compare each scored prompt's delivered brief with the multipart cache. The Docker arena can now run a brief-off control with Pixel installed.
