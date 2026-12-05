@@ -488,7 +488,7 @@ fn build_with_caps(
         elapsed_ms: 0,
     };
     for chunk in all_paths.chunks(BUILD_CHUNK_FILES) {
-        let extracted: Vec<(String, u64, Vec<u64>)> = chunk
+        let extracted: Vec<_> = chunk
             .par_iter()
             .filter_map(|path| {
                 let content = read_regular_bounded(path, MAX_FILE_BYTES).ok()?;
@@ -505,14 +505,19 @@ fn build_with_caps(
                 let mut hashes: Vec<u64> = hits.iter().map(|h| h.hash).collect();
                 hashes.sort_unstable();
                 hashes.dedup();
-                Some((rel, content.len() as u64, hashes))
+                Some((
+                    rel,
+                    content.len() as u64,
+                    hashes,
+                    crate::shard::content_digest(&content),
+                ))
             })
             .collect();
-        for (rel, bytes, hashes) in extracted {
+        for (rel, bytes, hashes, digest) in extracted {
             stats.files += 1;
             stats.bytes += bytes;
             stats.grams += hashes.len() as u64;
-            builder.add_file(&rel, hashes);
+            builder.add_text_file(&rel, hashes, digest);
         }
         if let Some(d) = budget
             && started.elapsed() > d
@@ -528,7 +533,7 @@ fn build_with_caps(
     }
 
     let dest = shard_path(root);
-    builder.write(&dest)?;
+    builder.write_text(&dest)?;
     stats.shard_bytes = std::fs::metadata(&dest)?.len();
     stats.elapsed_ms = started.elapsed().as_millis();
     Ok(stats)

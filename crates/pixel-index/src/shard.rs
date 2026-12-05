@@ -20,6 +20,7 @@
 //!   postings_off u64, postings_len u64           16
 //!   padding to 192
 //! files:    per file: u32 path_len, path bytes
+//! v2 text shards: one SHA-256 per file ID, between files and lookup.
 //! lookup:   gram_count records of 20 bytes: u64 hash, u64 postings_off(rel), u32 postings_len
 //!           sorted by hash — binary-searched via mmap
 //! postings: delta-varint (LEB128) encoded sorted file-id lists
@@ -38,6 +39,13 @@ use memmap2::Mmap;
 
 pub const MAGIC: &[u8; 8] = b"GPXSHARD";
 pub const VERSION: u32 = 1;
+pub(crate) const TEXT_VERSION: u32 = 2;
+pub(crate) type ContentDigest = [u8; 32];
+
+pub(crate) fn content_digest(content: &[u8]) -> ContentDigest {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(content).into()
+}
 const HEADER_LEN: usize = 192;
 const LOOKUP_RECORD: usize = 20;
 /// Safety caps to prevent OOM / overflow on malformed shards. A real shard
@@ -206,6 +214,7 @@ pub struct ShardBuilder {
     /// First spill failure. `add_file` cannot return it, so `write` does.
     spill_error: Option<io::Error>,
     files: Vec<String>,
+    digests: Vec<ContentDigest>,
     extractor_id: String,
     commit_oid: Option<String>,
 }
@@ -245,6 +254,7 @@ impl ShardBuilder {
             runs: Vec::new(),
             spill_error: None,
             files: Vec::new(),
+            digests: Vec::new(),
             extractor_id: extractor_id.to_string(),
             commit_oid: None,
         }
@@ -307,7 +317,21 @@ impl ShardBuilder {
     }
 
     /// Write the shard to `dest` atomically (tmp + fsync + rename).
-    pub fn write(mut self, dest: &Path) -> Result<(), ShardError> {
+    pub fn write(self, dest: &Path) -> Result<(), ShardError> {
+        self.write_version(dest, VERSION)
+    }
+
+    pub(crate) fn add_text_file(&mut self, path: &str, hashes: Vec<u64>, digest: ContentDigest) {
+        self.add_file(path, hashes);
+        self.digests.push(digest);
+    }
+
+    pub(crate) fn write_text(self, dest: &Path) -> Result<(), ShardError> {
+        assert_eq!(self.digests.len(), self.files.len());
+        self.write_version(dest, TEXT_VERSION)
+    }
+
+    fn write_version(mut self, dest: &Path, version: u32) -> Result<(), ShardError> {
         let tmp: PathBuf = dest.with_extension("tmp");
         if let Some(parent) = dest.parent() {
             // Owner-only (0700), and never created or chmodded through a
@@ -370,12 +394,12 @@ impl ShardBuilder {
             let lookup_len = gram_count * LOOKUP_RECORD as u64;
 
             let files_off = HEADER_LEN as u64;
-            let lookup_off = files_off + files_buf.len() as u64;
+            let lookup_off = files_off + files_buf.len() as u64 + self.digests.len() as u64 * 32;
             let postings_off = lookup_off + lookup_len;
 
             let mut header = [0u8; HEADER_LEN];
             header[0..8].copy_from_slice(MAGIC);
-            header[8..12].copy_from_slice(&VERSION.to_le_bytes());
+            header[8..12].copy_from_slice(&version.to_le_bytes());
             // 12..16 reserved
             let oid = self.commit_oid.as_deref().unwrap_or("");
             let oid_bytes = oid.as_bytes();
@@ -394,6 +418,7 @@ impl ShardBuilder {
 
             w.write_all(&header)?;
             w.write_all(&files_buf)?;
+            w.write_all(self.digests.as_flattened())?;
             io::copy(&mut BufReader::new(fs::File::open(&lookup_tmp.0)?), &mut w)?;
             io::copy(
                 &mut BufReader::new(fs::File::open(&postings_tmp.0)?),
@@ -474,6 +499,9 @@ fn write_lookup<L: Write>(lookup: &mut L, hash: u64, start: u64, len: u32) -> io
 
 pub struct Shard {
     mmap: Mmap,
+    digest_offset: Option<usize>,
+    /// File IDs ordered by path for lookup in the immutable digest table.
+    path_order: Vec<u32>,
     files: Vec<String>,
     gram_count: u64,
     lookup_off: usize,
@@ -500,7 +528,7 @@ impl Shard {
             return Err(ShardError::Corrupt("bad magic"));
         }
         let version = u32::from_le_bytes(mmap[8..12].try_into().unwrap());
-        if version != VERSION {
+        if version != VERSION && version != TEXT_VERSION {
             return Err(ShardError::VersionMismatch { found: version });
         }
         let read_u64 = |off: usize| -> usize {
@@ -593,7 +621,19 @@ impl Shard {
             pos += len;
         }
 
+        let digest_offset = (version == TEXT_VERSION).then_some(files_off + files_len);
+        let mut path_order = Vec::new();
+        if let Some(start) = digest_offset {
+            if lookup_off - start != file_count as usize * 32 {
+                return Err(ShardError::Corrupt("content digest table length mismatch"));
+            }
+            path_order.extend(0..file_count);
+            path_order.sort_unstable_by_key(|&id| &files[id as usize]);
+        }
+
         Ok(Self {
+            digest_offset,
+            path_order,
             mmap,
             files,
             gram_count,
@@ -603,6 +643,26 @@ impl Shard {
             extractor_id,
             commit_oid,
         })
+    }
+
+    /// Old text shards are rebuilt under the normal build lock. Recall
+    /// segments still use the original gram-only format via `open`.
+    pub(crate) fn open_text(path: &Path) -> Result<Self, ShardError> {
+        let shard = Self::open(path)?;
+        if shard.digest_offset.is_none() {
+            return Err(ShardError::Corrupt("text shard has no content digests"));
+        }
+        Ok(shard)
+    }
+
+    pub(crate) fn digest(&self, path: &str) -> Option<&ContentDigest> {
+        let start = self.digest_offset?;
+        let i = self
+            .path_order
+            .binary_search_by(|&id| self.files[id as usize].as_str().cmp(path))
+            .ok()?;
+        let offset = start + self.path_order[i] as usize * 32;
+        self.mmap[offset..offset + 32].try_into().ok()
     }
 
     pub fn file_count(&self) -> u32 {

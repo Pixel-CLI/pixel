@@ -29,7 +29,7 @@ use crate::lock::{BuildLock, is_pixel_only_gitignore, is_pixel_only_gitignore_te
 use crate::overlay::Overlay;
 use crate::plan::plan_pattern;
 use crate::posting::{GramQuery, resolve_query};
-use crate::shard::{Shard, ShardBuilder, ShardError};
+use crate::shard::{ContentDigest, Shard, ShardBuilder, ShardError, content_digest};
 use crate::verify::{MatchLine, Verifier, VerifyError};
 use crate::{gitsync, index};
 
@@ -169,6 +169,8 @@ enum StagedChange {
     Indexed(Option<HashSet<u64>>),
     /// Readable text whose grams exceeded the staging budget.
     VerifyContent,
+    /// The immutable base or delta already indexes these bytes.
+    InShard,
 }
 
 impl StagedRefresh {
@@ -180,9 +182,9 @@ impl StagedRefresh {
             .map(|(path, change)| {
                 let outcome = match change {
                     StagedChange::Excluded => RefreshOutcome::Excluded,
-                    StagedChange::Indexed(_) | StagedChange::VerifyContent => {
-                        RefreshOutcome::Indexed
-                    }
+                    StagedChange::Indexed(_)
+                    | StagedChange::VerifyContent
+                    | StagedChange::InShard => RefreshOutcome::Indexed,
                 };
                 (path.clone(), outcome)
             })
@@ -458,7 +460,7 @@ fn is_regular_file(p: &Path) -> bool {
 /// What reading one committed blob produced.
 enum BlobExtraction {
     /// The blob's path and sorted, deduplicated gram hashes.
-    Indexed(String, Vec<u64>),
+    Indexed(String, Vec<u64>, ContentDigest),
     /// Not indexed by design: over the size cap, empty or binary.
     Skipped,
     /// Git could not report or produce the blob: the shard misses a file it
@@ -508,7 +510,7 @@ fn extract_content(rel: &str, content: &[u8], extractor: &dyn GramExtractor) -> 
     let mut hashes: Vec<u64> = hits.iter().map(|h| h.hash).collect();
     hashes.sort_unstable();
     hashes.dedup();
-    BlobExtraction::Indexed(rel.to_string(), hashes)
+    BlobExtraction::Indexed(rel.to_string(), hashes, content_digest(content))
 }
 
 /// [`extract_blob`] for a run of paths, read through one `git cat-file
@@ -639,15 +641,15 @@ fn build_shard_from(
             .collect();
         for outcome in outcomes {
             match outcome {
-                BlobExtraction::Indexed(rel, hashes) => {
-                    builder.add_file(&rel, hashes);
+                BlobExtraction::Indexed(rel, hashes, digest) => {
+                    builder.add_text_file(&rel, hashes, digest);
                 }
                 BlobExtraction::Skipped => {}
                 BlobExtraction::Unreadable => unreadable += 1,
             }
         }
     }
-    builder.write(dest)?;
+    builder.write_text(dest)?;
     Ok(BuiltShard {
         shard: Shard::open(dest)?,
         unreadable,
@@ -701,7 +703,7 @@ impl IndexSet {
         let mut source = BaseSource::Reused;
 
         // --- base layer (fast path: no lock if shard is valid) ---
-        let mut base = match Shard::open(&base_path) {
+        let mut base = match Shard::open_text(&base_path) {
             Ok(s) if s.extractor_id() == extractor.id() => Some(s),
             _ => None,
         };
@@ -730,7 +732,7 @@ impl IndexSet {
                 let _lock = BuildLock::acquire(root)?;
 
                 // Re-check after acquiring the lock.
-                if let Ok(s) = Shard::open(&base_path)
+                if let Ok(s) = Shard::open_text(&base_path)
                     && s.extractor_id() == extractor.id()
                 {
                     let valid = if head.is_some() {
@@ -765,7 +767,7 @@ impl IndexSet {
                         let cached = !bypass_cache
                             && cache::try_link_from_cache(oid, &cache_key, &base_path);
                         let shard = if cached
-                            && let Ok(s) = Shard::open(&base_path)
+                            && let Ok(s) = Shard::open_text(&base_path)
                             && s.extractor_id() == extractor_id
                             && s.commit_oid() == Some(oid.as_str())
                         {
@@ -819,7 +821,7 @@ impl IndexSet {
                     None => {
                         source = BaseSource::BuiltFromWalk;
                         index::build(root, extractor.as_ref())?;
-                        let shard = Shard::open(&base_path)?;
+                        let shard = Shard::open_text(&base_path)?;
                         save_plain_sig(&gpx_dir, &plain_signature(root)?);
                         shard
                     }
@@ -953,7 +955,7 @@ impl IndexSet {
         if let Some(state) = DeltaState::load(gpx_dir)
             && state.base_oid == base_oid
             && state.delta_oid.as_deref() == Some(head_oid)
-            && let Ok(s) = Shard::open(&delta_path)
+            && let Ok(s) = Shard::open_text(&delta_path)
             && s.extractor_id() == self.extractor.id()
         {
             self.delta_tombstones = state.tombstones.into_iter().collect();
@@ -1098,6 +1100,28 @@ impl IndexSet {
         let Some(content) = Overlay::text(&self.root, path) else {
             return StagedChange::Indexed(None);
         };
+        let delta = self.delta.as_ref().and_then(|shard| shard.digest(path));
+        let indexed = delta.or_else(|| {
+            if self.delta_tombstones.contains(path) {
+                None
+            } else {
+                self.base.digest(path)
+            }
+        });
+        // The git shard deliberately omits Pixel's housekeeping-only ignore file.
+        if self.head.is_some()
+            && path == ".gitignore"
+            && is_pixel_only_gitignore_text(&String::from_utf8_lossy(&content))
+        {
+            return if indexed.is_none() {
+                StagedChange::InShard
+            } else {
+                StagedChange::Excluded
+            };
+        }
+        if indexed.is_some_and(|digest| *digest == content_digest(&content)) {
+            return StagedChange::InShard;
+        }
         if *slots == 0 {
             return StagedChange::VerifyContent;
         }
@@ -1117,6 +1141,11 @@ impl IndexSet {
     pub fn apply_refresh(&mut self, staged: StagedRefresh) {
         for (path, change) in staged.changes {
             match change {
+                StagedChange::InShard => {
+                    self.overlay.files.remove(&path);
+                    self.overlay.uncached.remove(&path);
+                    self.overlay.tombstones.remove(&path);
+                }
                 StagedChange::Excluded => self.overlay.remove_file(&path),
                 StagedChange::Indexed(grams) => self.overlay.insert_extracted(&path, grams),
                 StagedChange::VerifyContent => self.overlay.verify_content(&path),
@@ -1657,7 +1686,7 @@ mod tests {
         assert!(matches!(outcome("at_cap.txt"), BlobExtraction::Indexed(..)));
         assert!(matches!(outcome("over_cap.txt"), BlobExtraction::Skipped));
         assert!(
-            matches!(outcome(".gitignore"), BlobExtraction::Indexed(p, _) if p == ".gitignore")
+            matches!(outcome(".gitignore"), BlobExtraction::Indexed(p, _, _) if p == ".gitignore")
         );
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -1708,7 +1737,7 @@ mod tests {
         let extractor = ex();
         let outcome = |rel: &str| extract_blob(&dir, &head, rel, extractor.as_ref());
         assert!(
-            matches!(outcome("code.rs"), BlobExtraction::Indexed(p, h) if p == "code.rs" && !h.is_empty())
+            matches!(outcome("code.rs"), BlobExtraction::Indexed(p, h, _) if p == "code.rs" && !h.is_empty())
         );
         assert!(matches!(outcome("empty.txt"), BlobExtraction::Skipped));
         assert!(matches!(outcome("bin.dat"), BlobExtraction::Skipped));
@@ -1843,10 +1872,10 @@ mod tests {
         let shape: Vec<String> = outcomes
             .iter()
             .map(|outcome| match outcome {
-                BlobExtraction::Indexed(rel, hashes) if !hashes.is_empty() => {
+                BlobExtraction::Indexed(rel, hashes, _) if !hashes.is_empty() => {
                     format!("indexed {rel}")
                 }
-                BlobExtraction::Indexed(rel, _) => format!("empty {rel}"),
+                BlobExtraction::Indexed(rel, _, _) => format!("empty {rel}"),
                 BlobExtraction::Skipped => "skipped".to_string(),
                 BlobExtraction::Unreadable => "unreadable".to_string(),
             })
@@ -1858,7 +1887,7 @@ mod tests {
         from_batch.sort_unstable();
         from_batch.dedup();
         assert!(
-            matches!(&outcomes[0], BlobExtraction::Indexed(_, hashes) if *hashes == from_batch),
+            matches!(&outcomes[0], BlobExtraction::Indexed(_, hashes, _) if *hashes == from_batch),
             "a.rs is indexed from the batch's answer, not re-read"
         );
         std::fs::remove_dir_all(&dir).ok();
@@ -2548,7 +2577,7 @@ mod tests {
             .collect();
         assert_eq!(
             published,
-            [format!("{head}.{}.v1.shard", ex().id())],
+            [format!("{head}.{}.v2.shard", ex().id())],
             "the shard is published in the test's cache"
         );
 
@@ -2817,9 +2846,19 @@ mod tests {
         let head = git_out(&dir, &["rev-parse", "HEAD"]);
         let mut forged = ShardBuilder::new(&ex().id());
         forged.set_commit_oid(&head);
-        forged.add_file("a.rs", hashes_of(b"fn insideNeedle() {}\n"));
-        forged.add_file("link/secret.txt", hashes_of(b"fn outsideNeedle() {}\n"));
-        forged.write(&dir.join(SHARD_DIR).join(SHARD_FILE)).unwrap();
+        forged.add_text_file(
+            "a.rs",
+            hashes_of(b"fn insideNeedle() {}\n"),
+            content_digest(b"fn insideNeedle() {}\n"),
+        );
+        forged.add_text_file(
+            "link/secret.txt",
+            hashes_of(b"fn outsideNeedle() {}\n"),
+            content_digest(b"fn outsideNeedle() {}\n"),
+        );
+        forged
+            .write_text(&dir.join(SHARD_DIR).join(SHARD_FILE))
+            .unwrap();
 
         let set = IndexSet::open_or_build(&dir, ex()).unwrap();
         assert_eq!(
@@ -2935,6 +2974,70 @@ mod tests {
         git(&dir, &["add", "."]);
         git(&dir, &["commit", "-qm", "one"]);
         guard
+    }
+
+    #[test]
+    fn unchanged_rescan_reuses_the_effective_shard_and_keeps_real_edits() {
+        let _cache = IsolatedCache::new("unchanged-rescan");
+        let fixture = ruled_repo("unchanged-rescan");
+        let root = fixture.path();
+        // Pin a base, then reopen with a delta that supersedes a base path.
+        drop(IndexSet::open_or_build(root, ex()).unwrap());
+        let delta = "src/a.rs";
+        let base = "src/sub/b.rs";
+        let changed = "fn delta_committed() {}\n";
+        std::fs::write(root.join(delta), changed).unwrap();
+        git(root, &["commit", "-qam", "delta"]);
+        let mut set = IndexSet::open_or_build(root, ex()).unwrap();
+        let paths = [(delta, false), (base, false), (".gitignore", false)];
+        // Even with no space for dirty grams, identical bytes need no disk verification.
+        let staged = set.stage_refresh_with_budget(&paths, 0);
+        set.apply_refresh(staged);
+        assert!(set.overlay_paths().is_empty());
+        assert_eq!(
+            set.search("absent_zqvx_90382", None).unwrap().1.candidates,
+            0
+        );
+
+        // Restoring the obsolete base bytes is a real change relative to the delta.
+        std::fs::write(root.join(delta), "fn alpha_known() {}\n").unwrap();
+        let staged = set.stage_refresh_with_budget(&paths, 0);
+        set.apply_refresh(staged);
+        assert_eq!(set.overlay_paths(), BTreeSet::from([delta.to_owned()]));
+        assert_eq!(set.search("alpha_known", None).unwrap().0.len(), 1);
+        assert!(set.search("delta_committed", None).unwrap().0.is_empty());
+
+        std::fs::remove_file(root.join(base)).unwrap();
+        std::fs::write(root.join(delta), changed).unwrap();
+        set.refresh_files(&[(delta, false), (base, true)]);
+        assert_eq!(set.overlay_paths(), BTreeSet::from([base.to_owned()]));
+        assert_eq!(set.search("delta_committed", None).unwrap().0.len(), 1);
+        assert!(set.search("beta_known", None).unwrap().0.is_empty());
+        std::fs::write(root.join(base), "fn beta_known() {}\n").unwrap();
+        set.refresh_file(base);
+        assert!(set.overlay_paths().is_empty());
+        assert_eq!(set.search("beta_known", None).unwrap().0.len(), 1);
+    }
+
+    #[test]
+    fn old_text_shard_is_upgraded_while_gram_only_readers_can_still_open_it() {
+        let _cache = IsolatedCache::new("old-text-shard");
+        let dir = ruled_repo("old-text-shard");
+        let root = dir.path();
+        let set = IndexSet::open_or_build(root, ex()).unwrap();
+        let path = root.join(SHARD_DIR).join(SHARD_FILE);
+        let mut old = ShardBuilder::new(&ex().id());
+        old.set_commit_oid(set.opened_head().unwrap());
+        old.add_file("src/a.rs", hashes_of(b"fn alpha_known() {}\n"));
+        drop(set);
+        old.write(&path).unwrap();
+        assert_eq!(Shard::open(&path).unwrap().file_count(), 1);
+        assert!(Shard::open_text(&path).is_err());
+        let mut set = IndexSet::open_or_build(root, ex()).unwrap();
+        set.refresh_file("src/a.rs");
+        assert!(set.overlay_paths().is_empty());
+        assert_eq!(set.search("beta_known", None).unwrap().0.len(), 1);
+        assert!(Shard::open_text(&path).is_ok());
     }
 
     #[test]

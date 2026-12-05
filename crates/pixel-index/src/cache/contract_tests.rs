@@ -147,7 +147,7 @@ fn cached_shard_path_should_stay_inside_the_cache_when_the_key_has_separators() 
     assert_eq!(p.parent(), Some(dir.as_path()));
     assert_eq!(
         p.file_name().unwrap().to_string_lossy(),
-        ".._.._etc_passwd.a_b_c.v1.shard"
+        ".._.._etc_passwd.a_b_c.v2.shard"
     );
 }
 
@@ -235,7 +235,7 @@ fn evict_cache_should_spare_an_entry_touched_by_a_cache_hit() {
     fs::create_dir_all(&dir).unwrap();
     let used = cached_shard_path("used", "trigram").unwrap();
     aged(&used, b"0123456789", 500);
-    aged(&dir.join("idle.trigram.v1.shard"), b"0123456789", 100);
+    aged(&dir.join("idle.trigram.v2.shard"), b"0123456789", 100);
     assert!(try_link_from_cache(
         "used",
         "trigram",
@@ -243,5 +243,5 @@ fn evict_cache_should_spare_an_entry_touched_by_a_cache_hit() {
     ));
     evict_cache(10).unwrap();
     assert!(used.exists(), "the hit refreshed its LRU position");
-    assert!(!dir.join("idle.trigram.v1.shard").exists());
+    assert!(!dir.join("idle.trigram.v2.shard").exists());
 }
