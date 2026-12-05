@@ -26,9 +26,9 @@ pub(crate) static CACHE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(
 /// Default cap for the on-disk shard cache.
 pub const DEFAULT_CACHE_CAP_BYTES: u64 = 5_000_000_000; // 5 GB
 
-/// Shard format version — must match `shard.rs`'s VERSION so that a
+/// Text shard format version. A
 /// version bump invalidates the cache (prevents cross-version ping-pong).
-const CACHE_SHARD_VERSION: u32 = 1;
+const CACHE_SHARD_VERSION: u32 = crate::shard::TEXT_VERSION;
 
 /// Resolve the cache directory (`$XDG_CACHE_HOME/pixel/shards` or
 /// `$HOME/.cache/pixel/shards`), creating it if needed. Returns `None` when
@@ -318,7 +318,7 @@ mod tests {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _env = CacheEnv::new("path");
         let p = cached_shard_path("abc123", "trigram").unwrap();
-        assert_eq!(p.file_name().unwrap(), "abc123.trigram.v1.shard");
+        assert_eq!(p.file_name().unwrap(), "abc123.trigram.v2.shard");
     }
 
     #[test]
