@@ -18,7 +18,7 @@ default = ["pixel-recall/fastembed", "pixel-recall/model2vec"]
 instruction-counts = ["dep:gungraun"]
 
 [dependencies]
-gungraun = { version = "=0.20.0", optional = true }
+gungraun = { version = "=0.20.1", optional = true }
 
 [dev-dependencies]
 pixel-index = { path = "../pixel-index" }
