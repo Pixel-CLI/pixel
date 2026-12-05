@@ -237,32 +237,22 @@ if [ "$prep_rc" -ne 0 ]; then
 fi
 
 if [ "$REVIEWED_PIXEL_HOOKS" = "1" ]; then
-  if ! python3 /usr/local/lib/arena-hook-audit.py audit \
+  if ! timeout 30 python3 /usr/local/lib/arena-hook-audit.py audit \
     --arm "${ARM_TOOL:-raw}" --codex-home "${CODEX_HOME:-$HOME/.codex}" \
-    --repo "$REPO_DIR" --rep "${REP:-1}" \
+    --repo "$REPO_DIR" --rep "${REP:-1}" --require-trust \
     --receipt "/out/hook-audit-${ARM_TOOL:-raw}-${REP:-1}.json"; then
     exit 1
   fi
   touch "$HOOK_AUDIT_READY"
-  for _ in $(seq 1 240); do
-    if [ -e "/out/hook-audit-raw-${HOOK_AUDIT_KEY}.failed" ] || \
-       [ -e "/out/hook-audit-pixel-${HOOK_AUDIT_KEY}.failed" ]; then
-      touch "/out/hook-audit-${ARM_TOOL:-raw}-${HOOK_AUDIT_KEY}.failed"
-      echo "paired hook audit failed; refusing to start Codex" >&2
-      exit 1
-    fi
-    if [ -e "/out/hook-audit-raw-${HOOK_AUDIT_KEY}.ready" ] && \
-       [ -e "/out/hook-audit-pixel-${HOOK_AUDIT_KEY}.ready" ]; then
-      break
-    fi
-    sleep 1
+  for peer in ${ARENA_AUDIT_ARMS:-raw pixel}; do
+    peer_audit="/out/hook-audit-$peer-${HOOK_AUDIT_KEY}"
+    for _ in $(seq 1 120); do
+      [ -e "$peer_audit.ready" ] && break
+      [ -e "$peer_audit.failed" ] && exit 1
+      sleep 1
+    done
+    [ -e "$peer_audit.ready" ] || { echo "timed out waiting for $peer hook audit" >&2; exit 1; }
   done
-  if [ ! -e "/out/hook-audit-raw-${HOOK_AUDIT_KEY}.ready" ] || \
-     [ ! -e "/out/hook-audit-pixel-${HOOK_AUDIT_KEY}.ready" ]; then
-    touch "/out/hook-audit-${ARM_TOOL:-raw}-${HOOK_AUDIT_KEY}.failed"
-    echo "timed out waiting for both paired hook audits; refusing to start Codex" >&2
-    exit 1
-  fi
 fi
 # This receipt is captured after arm setup, immediately before Codex runs, so
 # the arena can verify the static instructions visible to each arm.
@@ -296,42 +286,23 @@ for task in "${TASK_LIST[@]}"; do
   t0=$(date +%s)
   # The container is the sandbox: docker's default seccomp blocks codex's
   # bubblewrap namespaces, so read-only mode would fail every command.
+  if [ "$REVIEWED_PIXEL_HOOKS" = "1" ] && [ "${ARM_TOOL:-raw}" = "pixel" ]; then
+    export PIXEL_BRIEF="${ARENA_PIXEL_BRIEF:-1}"
+  fi
   codex exec --json --sandbox danger-full-access --skip-git-repo-check \
     "${MODEL_ARGS[@]}" "$prompt" \
     > "/out/$tag.jsonl" 2> "/out/$tag.stderr"
   rc=$?
   t1=$(date +%s)
   echo $((t1 - t0)) > "/out/$tag.seconds"
+  if [ "$rc" = "0" ] && [ "$REVIEWED_PIXEL_HOOKS" = "1" ] && [ "${ARM_TOOL:-raw}" = "pixel" ]; then
+    python3 /usr/local/lib/arena-prompt-delivery.py "/prompts/$task.json" "/out/$tag.jsonl" \
+      "${CODEX_HOME:-$HOME/.codex}" "$REPO_DIR" "$PIXEL_BRIEF" > "/out/$tag-delivery.json" || rc=1
+  fi
   if [ "$rc" -ne 0 ]; then
     echo "arm=$ARM_TOOL task=$task rc=$rc" >&2
     touch "/out/$tag.failed"
     overall_rc=1
   fi
 done
-if [ "$REVIEWED_PIXEL_HOOKS" = "1" ] && [ "${ARM_TOOL:-raw}" = "pixel" ]; then
-  hook_receipt="/out/pixel-hook-${REP:-1}.jsonl"
-  if ! python3 - "$hook_receipt" <<'PY'
-import json
-import sys
-from pathlib import Path
-
-path = Path(sys.argv[1])
-try:
-    rows = [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
-except (OSError, ValueError):
-    rows = []
-if not rows or any(
-    row.get("response_valid") is not True
-    or row.get("emitted_context") is not True
-    for row in rows
-):
-    sys.exit(1)
-PY
-  then
-    task="${TASK_LIST[0]:-unknown}"
-    echo "Pixel prompt-hook receipt is missing or invalid; excluding this run" >&2
-    touch "/out/pixel-${task}-${REP:-1}.failed"
-    overall_rc=1
-  fi
-fi
 exit "$overall_rc"

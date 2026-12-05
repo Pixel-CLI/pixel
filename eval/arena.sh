@@ -79,20 +79,26 @@ if [ "$PREPARE_PIXEL_GRAPH" = "1" ] && [[ " $ARMS " != *" pixel "* ]]; then
 fi
 if [ "$REVIEWED_PIXEL_HOOKS" = "1" ]; then
   read -r -a reviewed_arms <<< "$ARMS"
-  if [ "${#reviewed_arms[@]}" -ne 2 ] || \
-     ! { [[ " ${reviewed_arms[*]} " == *" raw "* ]] && [[ " ${reviewed_arms[*]} " == *" pixel "* ]]; }; then
-    echo "--review-pixel-hooks requires exactly the raw and pixel arms" >&2
+  if [[ " $ARMS " != *" pixel "* ]] || [[ " $ARMS " == *" raw "* && "${#reviewed_arms[@]}" != 2 ]] || \
+     [[ " $ARMS " != *" raw "* && "${#reviewed_arms[@]}" != 1 ]]; then
+    echo "--review-pixel-hooks requires pixel, optionally paired with raw" >&2
     exit 2
   fi
-  read -r -a reviewed_tasks <<< "$TASKS"
-  if [ "${#reviewed_tasks[@]}" -ne 1 ]; then
-    echo "--review-pixel-hooks requires exactly one task so its receipt is unambiguous" >&2
+  case "${ARENA_PIXEL_BRIEF:-1}" in 0|1) ;; *) echo "ARENA_PIXEL_BRIEF must be 0 or 1" >&2; exit 2 ;; esac
+
+fi
+
+review_mount=()
+if [ "$REVIEWED_PIXEL_HOOKS" = "1" ] && [ -n "${ARENA_HOOK_REVIEW_CONFIG:-}" ]; then
+  if [[ "$ARENA_HOOK_REVIEW_CONFIG" != /* || ! -f "$ARENA_HOOK_REVIEW_CONFIG" ]]; then
+    echo "ARENA_HOOK_REVIEW_CONFIG must name the absolute path of a reviewed Docker config.toml" >&2
     exit 2
   fi
+  review_mount=(-v "$ARENA_HOOK_REVIEW_CONFIG:/root/.codex/config.toml:ro")
 fi
 
 if [ "$REVIEWED_PIXEL_HOOKS" != "1" ] && [ " $ARMS " = " raw pixel " ]; then
-  echo "WARNING: live Pixel brief evidence is disabled; rerun with --review-pixel-hooks and a reviewed hook image" >&2
+  echo "WARNING: Pixel preflight only; use --review-pixel-hooks to verify live prompt delivery" >&2
 fi
 SKILL_PILOT=0
 if [ -n "$SKILL_CANDIDATE_DIR" ]; then
@@ -161,6 +167,7 @@ files = {
     "arena_runner": (arena_dir / "arena.sh", None),
     "entrypoint": (arena_dir / "arena/entrypoint.sh", "/usr/local/bin/arena-entrypoint"),
     "context_manifest": (arena_dir / "arena/context_manifest.py", "/usr/local/lib/arena-context-manifest.py"),
+    "prompt_delivery": (arena_dir / "arena/prompt_delivery.py", "/usr/local/lib/arena-prompt-delivery.py"),
     "hook_audit": (arena_dir / "arena/hook_audit.py", "/usr/local/lib/arena-hook-audit.py"),
     "skill_candidate": (arena_dir / "arena/skill_candidate.py", "/usr/local/lib/arena-skill-candidate.py"),
 }
@@ -262,10 +269,9 @@ launch_arm() {  # arm rep immutable-image-id — one container runs all tasks
         return 1
       fi
     fi
-    if [ "$arm" = "pixel" ]; then
-      # Reviewed hook experiments must not inherit a repo-local Codex hook
-      # file from the source checkout; the disposable user-level registry is
-      # the only hook surface under audit.
+    if [ "$arm" = "pixel" ] && [ "$REVIEWED_PIXEL_HOOKS" != "1" ]; then
+      # The ordinary snapshot uses the installed user-level hook file.
+      # Reviewed mode must see and reject any foreign source during audit.
       rm -f "$snap/.codex/hooks.json" "$snap/.codex/pixel-composed-guard-backup.json"
     fi
   fi
@@ -279,7 +285,10 @@ launch_arm() {  # arm rep immutable-image-id — one container runs all tasks
     [ -s "$RESULTS/$arm-$task-$rep.jsonl" ] || missing=1
   done
   [ "$missing" -eq 0 ] && { echo "skip arm=$arm rep=$rep (all tasks exist)"; return 0; }
+  local arm_review_mount=()
+  if [ "$arm" = "pixel" ]; then arm_review_mount=(${review_mount[@]+"${review_mount[@]}"}); fi
   if ! "$DOCKER_BIN" create --name "$container" \
+    ${arm_review_mount[@]+"${arm_review_mount[@]}"} \
     -v "$snap":/repo \
   -v "$AUTH":/root/.codex/auth.json:ro \
   -v "$ARENA_DIR/arena/entrypoint.sh":/usr/local/bin/arena-entrypoint:ro \
@@ -292,6 +301,8 @@ launch_arm() {  # arm rep immutable-image-id — one container runs all tasks
     -e PIXEL_ARENA_PREP_GRAPH="$PREPARE_PIXEL_GRAPH" \
     -e PIXEL_ARENA_REUSE_INDEX="${PIXEL_ARENA_REUSE_INDEX:-1}" \
     -e ARENA_SKILL_PILOT="$SKILL_PILOT" \
+    -v "$ARENA_DIR/arena/prompt_delivery.py":/usr/local/lib/arena-prompt-delivery.py:ro \
+    -e ARENA_PIXEL_BRIEF="${ARENA_PIXEL_BRIEF:-1}" -e ARENA_AUDIT_ARMS="$ARMS" \
     -e ARENA_REVIEWED_PIXEL_HOOKS="$REVIEWED_PIXEL_HOOKS" \
     -e CODEX_MODEL="${CODEX_MODEL:-}" -e CODEX_EFFORT="${CODEX_EFFORT:-}" \
     "$image_id" >/dev/null; then
@@ -403,28 +414,8 @@ for arm in $ARMS; do
   CODEX_VERSION="$image_codex_version"
 done
 
-# --review-pixel-hooks requires the pixel image's install to write the full
-# audited 11-command Codex hook set. Pixel main's native-default install
-# writes task-event hooks only (no `run-hook prompt-submit`, no metrics), which
-# the paired audit rejects after containers have already spent minutes on
-# preparation. Probe the image once here, so the failure is immediate.
-if [ "$REVIEWED_PIXEL_HOOKS" = "1" ]; then
-  case " $ARMS " in *" pixel "*) ;;
-    *) echo "--review-pixel-hooks needs a pixel arm" >&2; exit 2 ;;
-  esac
-  pixel_image="${PIXEL_IMAGE_ID:-${PIXEL_IMAGE_REF:-pixel-arena:pixel}}"
-  if ! "$DOCKER_BIN" run --rm \
-      -v "$ARENA_DIR/arena/hook_audit.py":/usr/local/lib/arena-hook-audit.py:ro \
-      --entrypoint sh "$pixel_image" -c '
-        pixel setup >/dev/null 2>&1 || exit 1
-        python3 /usr/local/lib/arena-hook-audit.py audit \
-          --arm pixel --codex-home "$HOME/.codex" \
-          --repo /tmp/preflight-repo --receipt /tmp/preflight.json
-      ' >/dev/null 2>&1; then
-    echo "ERROR: --review-pixel-hooks: the pixel image writes the native-default hook set (task-event only), which the paired audit rejects; this mode needs a pixel setup that also writes the Codex prompt-submit and metrics hooks" >&2
-    exit 2
-  fi
-fi
+# Audit the installed registry and its Codex trust in the actual scored container.
+
 
 # --watch: open one Herdr pane per still-running container (inside Herdr,
 # splitting the current pane right — side by side). Must happen before `docker

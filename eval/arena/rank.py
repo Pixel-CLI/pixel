@@ -508,7 +508,7 @@ def main():
                         help="scenario IDs to compare; only these tasks are scored")
     parser.add_argument("--reps", type=int, required=True,
                         help="expected numbered repetitions, starting at 1")
-    parser.add_argument("--baseline-arm", default="raw")
+    parser.add_argument("--baseline-arm")
     parser.add_argument("--run-id")
     parser.add_argument("--model")
     parser.add_argument("--effort")
@@ -525,7 +525,7 @@ def main():
     args = parser.parse_args()
     try:
         report = rank_results(args.results, args.scenarios_dir, args.arms,
-                              args.tasks, args.reps, args.baseline_arm,
+                              args.tasks, args.reps, args.baseline_arm or ("raw" if "raw" in args.arms else args.arms[0]),
                               {
                                   "run_id": args.run_id,
                                   "model": args.model,

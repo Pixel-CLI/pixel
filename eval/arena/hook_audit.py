@@ -5,10 +5,10 @@
 
 from __future__ import annotations
 
+from collections import Counter
 import hashlib
 import json
 import os
-import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -23,15 +23,6 @@ ALLOWED = {
     (PIXEL, "run-hook", "metrics", "--provider", "codex"),
     *((PIXEL, "run-hook", "task-event", "--provider", "codex", "--event", event)
       for event in EVENTS),
-}
-PROMPT_SHAPES = {
-    (PIXEL, "run-hook", "prompt-submit", "--provider", "codex"),
-    (PIXEL, "run-hook", "task-event", "--provider", "codex", "--event", "prompt-submit"),
-}
-REQUIRED_NON_PROMPT = {
-    (PIXEL, "run-hook", "metrics", "--provider", "codex"),
-    *((PIXEL, "run-hook", "task-event", "--provider", "codex", "--event", event)
-      for event in EVENTS if event != "prompt-submit"),
 }
 SOURCE_NAMES = {"hooks.json", "config.toml", "requirements.toml", "plugin.json", "installed_plugins.json"}
 
@@ -89,81 +80,89 @@ def parse(path: Path):
     return tomllib.loads(text)
 
 
-def replace_prompt(value: object, old: str, new: str) -> int:
-    count = 0
-    if isinstance(value, dict):
-        if value.get("command") == old:
-            value["command"] = new
-            count += 1
-        for key, child in value.items():
-            if key != "command":
-                count += replace_prompt(child, old, new)
-    elif isinstance(value, list):
-        count = sum(replace_prompt(child, old, new) for child in value)
-    return count
+def installed_commands() -> dict[str, list[str]]:
+    """Compare the literal shell strings; quoted operators are not a shell parser."""
+    groups = {}
+    for event in EVENTS:
+        name = "".join(word.title() for word in event.split("-"))
+        name = "UserPromptSubmit" if event == "prompt-submit" else name
+        command = f"'{PIXEL}' run-hook task-event --provider codex --event {event}"
+        groups[name] = (
+            [f"{command} --part {part}/3 || true" for part in range(1, 4)]
+            if event == "prompt-submit" else [f"{command} || true"]
+        )
+    groups["PostToolUse"].append(f"'{PIXEL}' run-hook metrics --provider codex || true")
+    return groups
+
+
+def check_trust(repo: Path, expected: list[str], hook_file: Path) -> None:
+    """Ask the same Codex binary that will run the task; never create trust."""
+    with subprocess.Popen(["codex", "app-server"], cwd=repo, stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE, text=True) as server:
+        def send(message):
+            server.stdin.write(json.dumps(message) + "\n")
+            server.stdin.flush()
+
+        def request(number, method, params):
+            send({"id": number, "method": method, "params": params})
+            for line in server.stdout:
+                response = json.loads(line)
+                if response.get("id") == number:
+                    if "result" not in response:
+                        raise RuntimeError(f"Codex rejected {method}")
+                    return response["result"]
+            raise RuntimeError(f"Codex closed before answering {method}")
+
+        try:
+            request(1, "initialize", {"clientInfo": {"name": "pixel-arena", "version": "1"},
+                                     "capabilities": {"experimentalApi": True}})
+            send({"method": "initialized"})
+            entries = request(2, "hooks/list", {"cwds": [str(repo)]})["data"]
+            if len(entries) != 1 or entries[0].get("errors"):
+                raise RuntimeError("Codex could not enumerate the arena hooks")
+            actual = entries[0]["hooks"]
+            if Counter(h.get("command") for h in actual) != Counter(expected):
+                raise RuntimeError("effective Codex commands differ from the audited registry")
+            if any(not h["enabled"] or h["trustStatus"] != "trusted"
+                   or h["sourcePath"] != str(hook_file) for h in actual):
+                raise RuntimeError("review the installed hooks in Codex /hooks before running the arena")
+        finally:
+            server.terminate()
 
 
 def audit(
     arm: str, codex_home: Path, repo: Path, receipt: Path, rep: str,
-    system_codex: Path = Path("/etc/codex"),
+    system_codex: Path = Path("/etc/codex"), require_trust: bool = False,
 ) -> None:
     if not receipt.is_absolute():
         raise RuntimeError("audit receipt path must be absolute")
+    hook_file = codex_home / "hooks.json"
     files = source_files([codex_home, repo / ".codex", system_codex])
-    found: list[tuple[Path, str, tuple[str, ...]]] = []
+    found = {}
     for path in files:
         value = parse(path)
-        if path.name == "plugin.json" and isinstance(value, dict) and value.get("hooks"):
-            raise RuntimeError(f"plugin hook declarations are present in {path}")
-        if path.name == "installed_plugins.json" and (
-            value.get("plugins") if isinstance(value, dict) else value
-        ):
-            raise RuntimeError(f"installed Codex plugins are present in {path}")
-        if path.name in {"config.toml", "requirements.toml"} and isinstance(value, dict) and value.get("plugins"):
-            raise RuntimeError(f"Codex plugin registry is configured in {path}")
-        tree = value.get("hooks") if isinstance(value, dict) else None
-        for command in commands(tree):
-            try:
-                argv = tuple(shlex.split(command))
-            except ValueError as exc:
-                raise RuntimeError(f"unparseable hook command in {path}") from exc
-            if argv not in ALLOWED:
-                raise RuntimeError(f"foreign or unrecognized hook command in {path}")
-            found.append((path, command, argv))
-
-    if arm == "raw" and found:
-        raise RuntimeError("raw arm must have no hook commands")
-    if arm == "pixel":
-        prompt = [item for item in found if item[2] in PROMPT_SHAPES]
-        non_prompt = [item[2] for item in found if item[2] not in PROMPT_SHAPES]
-        if len(prompt) != 1 or set(non_prompt) != REQUIRED_NON_PROMPT or \
-                len(non_prompt) != len(REQUIRED_NON_PROMPT):
-            raise RuntimeError("Pixel hook set is missing or duplicating required hooks")
-        if any(item[0] != codex_home / "hooks.json" for item in found):
-            raise RuntimeError("Pixel hooks must all be in the disposable user-level hooks.json")
-        if prompt[0][0] != codex_home / "hooks.json":
-            raise RuntimeError("expected one user-level Pixel prompt-submit hook")
-        path, old, _ = prompt[0]
-        receipt_path = Path(f"/out/pixel-hook-{rep}.jsonl")
-        if not receipt_path.is_absolute():
-            raise RuntimeError("hook receipt path must be absolute")
-        wrapper = "python3 /usr/local/lib/arena-hook-audit.py --receipt " + shlex.quote(str(receipt_path))
-        wrapper += " -- " + old
-        value = json.loads(path.read_text())
-        changed = replace_prompt(value.get("hooks", {}), old, wrapper)
-        if changed != 1:
-            raise RuntimeError(f"expected to wrap one prompt-submit command, found {changed}")
-        path.write_text(json.dumps(value, indent=2) + "\n")
-
+        if not isinstance(value, dict):
+            raise RuntimeError(f"invalid Codex configuration in {path}")
+        if path.name in {"config.toml", "requirements.toml", "installed_plugins.json"} and value.get("plugins"):
+            raise RuntimeError(f"plugin registry present in {path}")
+        tree = value.get("hooks", {})
+        if path.suffix == ".toml" and isinstance(tree, dict):
+            tree = {key: item for key, item in tree.items() if key != "state"}
+        if not tree:
+            continue
+        if path != hook_file or arm == "raw":
+            raise RuntimeError(f"unexpected hook source in {path}")
+        if not isinstance(tree, dict):
+            raise RuntimeError(f"invalid hook registry in {path}")
+        found = {event: list(commands(groups)) for event, groups in tree.items()}
+    if arm == "pixel" and found != installed_commands():
+        raise RuntimeError("installed Pixel event commands differ from the arena allowlist")
+    expected = [command for group in found.values() for command in group]
+    if require_trust:
+        check_trust(repo, expected, hook_file)
     receipt.parent.mkdir(parents=True, exist_ok=True)
-    receipt.write_text(json.dumps({
-        "arm": arm,
-        "hook_sources": [str(path) for path in files],
-        "commands": [list(item[2]) for item in found],
-        "foreign_commands": 0,
-        "trust_bypass_safe": True,
-        "prompt_hook_wrapped": arm == "pixel",
-    }, indent=2) + "\n")
+    receipt.write_text(json.dumps({"arm": arm, "rep": rep, "hook_sources": list(map(str, files)),
+                                   "commands": expected, "trust_checked": require_trust}, indent=2) + "\n")
 
 
 def run_hook(receipt: Path, argv: list[str]) -> int:
@@ -226,9 +225,10 @@ def main() -> int:
         parser.add_argument("--repo", type=Path, required=True)
         parser.add_argument("--receipt", type=Path, required=True)
         parser.add_argument("--rep", default="1")
+        parser.add_argument("--require-trust", action="store_true")
         parser.add_argument("--system-codex", type=Path, default=Path("/etc/codex"))
         options = parser.parse_args(args)
-        audit(options.arm, options.codex_home, options.repo, options.receipt, options.rep, options.system_codex)
+        audit(options.arm, options.codex_home, options.repo, options.receipt, options.rep, options.system_codex, options.require_trust)
         return 0
     if len(args) >= 3 and args[0] == "--receipt" and "--" in args:
         split = args.index("--")

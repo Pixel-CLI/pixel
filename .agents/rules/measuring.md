@@ -53,3 +53,8 @@ seconds and would have caught the case beside it.
   can still execute older probes. Freeze the bundled manifests and programs
   from that commit in a separate home, record their hashes, and use it for
   every arm. Verified 2026-10-17: two installed probes differed from main.
+
+- **Docker brief delivery (verified 2026-12).** A direct hook preflight can pass
+  with every installed Codex hook untrusted. For a live claim, use
+  `--review-pixel-hooks` and check each scored thread’s prompt-specific
+  delivery receipt, including the empty hook cache for a brief-off control.
