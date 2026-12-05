@@ -55,6 +55,12 @@ class DeclarationIdentity(unittest.TestCase):
                               capture_output=True, timeout=5, check=True)
         return proc.stdout
 
+    def test_named_tool_quotes_the_profile_and_its_inherited_default(self):
+        root = self.repo({'.config/nextest.toml': '[profile.default]\nretries = 2\n[profile.ci]\nretries = 5 # private note\n'})
+        self.assertEqual(self.emit(root, 'How often can nextest retry in CI?'),
+                         '### .config/nextest.toml:4-4 — [profile.ci]\n4| retries = 5\n'
+                         '### .config/nextest.toml:2-2 — [profile.default]\n2| retries = 2\n')
+
     def test_beta_keeps_its_declaration_instead_of_inheriting_alpha_default(self):
         root = self.repo({
             'a.js': 'export const DEFAULT_TIMEOUT = 1101;\nexport function alpha() { return DEFAULT_TIMEOUT; }\n',

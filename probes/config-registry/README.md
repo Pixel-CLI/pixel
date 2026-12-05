@@ -58,3 +58,9 @@ This follows explicit AST argument forwarding and same-class helper candidates,
 not the rejected `config-sites` token-matched enclosing-body rule. It makes no
 zero-tool-call claim. See `docs/bench/config-precedence-1233/` for the frozen
 comparison and the discarded dotenv-only hypothesis.
+
+For nextest timeout, retry and profile questions, cite the matching named
+profiles, their ancestors and the default in tracked `.config/nextest.toml`.
+For cargo-deny dependency-ban questions, cite `[bans]` in tracked `deny.toml`.
+Each declaration keeps its source line and table, including an override
+that differs from the default.

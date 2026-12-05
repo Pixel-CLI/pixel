@@ -992,3 +992,26 @@ fn loader_candidate_cap_reports_unresolved_omissions() {
         &["Additional loader candidates omitted: 1; no unique loader established."],
     );
 }
+
+#[test]
+fn named_test_policy_cites_the_override_and_its_ancestor_without_other_profiles() {
+    let dir = repo(&[(".config/nextest.toml", "[profile.default]\nretries = 1\n[profile.team]\nretries = 2\n[profile.ci]\ninherits = \"team\"\nretries = 4 # private annotation\n[profile.local]\nretries = 7\n")]);
+    let text = run_kind(&STEP, dir.path(), "How often will nextest retry in CI?", "", None);
+    assert_eq!(text, "### .config/nextest.toml:6-7 — [profile.ci]\n6| inherits = \"team\"\n7| retries = 4\n### .config/nextest.toml:4-4 — [profile.team]\n4| retries = 2\n### .config/nextest.toml:2-2 — [profile.default]\n2| retries = 1\n");
+}
+
+#[test]
+fn dependency_policy_reads_only_tracked_declarations_from_the_bans_table() {
+    let files = [("deny.toml", "[bans]\nmultiple-versions = \"warn\"\nwildcards = \"deny\"\npassword = \"hidden\"\n[other]\nwildcards = \"allow\"\n"), ("src.rs", "")];
+    let question = "Which rules does cargo-deny apply to duplicates and wildcard versions?";
+    assert_eq!(ask(&files, question), "### deny.toml:2-3 — [bans]\n2| multiple-versions = \"warn\"\n3| wildcards = \"deny\"\n");
+    assert_eq!(ask_tracked(&files, &["src.rs"], question), "");
+    assert_eq!(ask(&files, "Where is cargo-deny installed?"), "");
+}
+
+#[test]
+fn conditional_overrides_are_flagged_without_mistaking_them_for_the_profile_default() {
+    let dir = repo(&[(".config/nextest.toml", "[profile.default]\nretries = 2\n[[profile.default.overrides]]\nfilter = 'test(slow)'\nretries = 5\n")]);
+    let text = run_kind(&STEP, dir.path(), "Can nextest retry?", "", None);
+    assert_eq!(text, "### .config/nextest.toml:2-2 — [profile.default]\n2| retries = 2\n### .config/nextest.toml:3 — [profile.default.overrides]\nConditional settings apply to matching tests.\n");
+}
