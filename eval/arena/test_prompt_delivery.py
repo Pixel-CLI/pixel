@@ -34,13 +34,22 @@ class DeliveryTest(unittest.TestCase):
         return verify(self.scenario, self.output, self.root, self.root, enabled)["verified"]
 
     def test_only_complete_pre_answer_developer_delivery_passes(self):
-        head, tail = "[PIXEL:BRIEF]\n", "a caller"
+        head, tail = "[PIXEL:BRIEF]\n" + "x" * 9770 + "\n", "a caller" * 20
         prefix = [("user", "question"), ("developer", head)]
         self.assertTrue(self.check(head + tail, prefix + [("developer", tail)], True))
         for messages in (prefix, prefix + [("assistant", tail)],
                          [("user", "other"), ("developer", head + tail)],
                          [("developer", head + tail), ("user", "question")]):
             self.assertFalse(self.check(head + tail, messages, True))
+
+    def test_the_installed_three_parts_can_leave_a_cached_suffix(self):
+        head = "[PIXEL:BRIEF]\n" + "x" * 9770 + "\n"
+        part = "é" * 4890 + "\n"
+        cache = head + part * 2 + "a final line too long to fit"
+        messages = [("user", "question")] + [("developer", text) for text in (head, part, part)]
+        self.assertTrue(self.check(cache, messages, True))
+        self.assertFalse(self.check(cache, messages[:-1], True))
+        self.assertFalse(self.check(cache, messages[:-1] + [("developer", "wrong")], True))
 
     def test_off_requires_the_hook_to_have_run_and_returned_empty(self):
         messages = [("user", "question")]

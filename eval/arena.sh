@@ -269,10 +269,9 @@ launch_arm() {  # arm rep immutable-image-id — one container runs all tasks
         return 1
       fi
     fi
-    if [ "$arm" = "pixel" ]; then
-      # Reviewed hook experiments must not inherit a repo-local Codex hook
-      # file from the source checkout; the disposable user-level registry is
-      # the only hook surface under audit.
+    if [ "$arm" = "pixel" ] && [ "$REVIEWED_PIXEL_HOOKS" != "1" ]; then
+      # The ordinary snapshot uses the installed user-level hook file.
+      # Reviewed mode must see and reject any foreign source during audit.
       rm -f "$snap/.codex/hooks.json" "$snap/.codex/pixel-composed-guard-backup.json"
     fi
   fi

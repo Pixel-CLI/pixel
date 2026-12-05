@@ -19,6 +19,23 @@ def records(path):
             yield json.loads(line)
 
 
+def served_parts(text):
+    """Codex's three 9,800-byte parts prefer whole LF-terminated lines (brief_parts.rs)."""
+    remaining = text.encode()
+    parts = []
+    for _ in range(3):
+        if not remaining:
+            break
+        end = len(remaining)
+        if end > 9800:
+            end = remaining.rfind(b"\n", 0, 9800) + 1
+            if end == 0:
+                end = len(remaining[:9800].decode(errors="ignore").encode())
+        parts.append(remaining[:end].decode())
+        remaining = remaining[end:]
+    return parts
+
+
 def verify(scenario, transcript, home, repo, enabled):
     prompt = json.loads(scenario.read_text())["prompt"]
     threads = [row["thread_id"] for row in records(transcript) if row["type"] == "thread.started"]
@@ -48,19 +65,20 @@ def verify(scenario, transcript, home, repo, enabled):
             if item.get("role") == "developer" and seen_prompt:
                 texts.append(text)
     heads = [i for i, t in enumerate(texts) if t.startswith("[PIXEL:BRIEF]")]
-    matched = ""
-    if len(heads) == 1:
-        for part in texts[heads[0]:]:
-            if not part or not expected.startswith(matched + part):
-                break
-            matched += part
+    parts = served_parts(expected)
+    actual = texts[heads[0]:heads[0] + len(parts)] if len(heads) == 1 else []
+    matched = [want for want, got in zip(parts, actual) if want == got]
     ok = seen_prompt == 1 and (
-        (len(heads) == 1 and bool(expected) and matched == expected)
+        (len(heads) == 1 and bool(expected) and actual == parts)
         if enabled else (not expected and not heads)
     )
+    served = sum(len(part.encode()) for part in parts)
     return {"thread_id": thread, "prompt_sha256": digest(prompt), "brief_enabled": enabled,
             "cache_bytes": len(expected.encode()), "cache_sha256": digest(expected),
-            "delivered_bytes": len(matched.encode()), "brief_heads": len(heads), "verified": ok}
+            "servable_bytes": served, "omitted_bytes": len(expected.encode()) - served,
+            "delivered_bytes": sum(len(part.encode()) for part in matched),
+            "part_sha256": [digest(part) for part in matched],
+            "brief_heads": len(heads), "verified": ok}
 
 
 if __name__ == "__main__":

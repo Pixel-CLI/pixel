@@ -109,10 +109,11 @@ done
 ```
 
 Each `pixel-<task>-<rep>-delivery.json` identifies the scored thread and hashes
-the exact user prompt. ON requires its complete cached brief in developer
+the exact user prompt. ON requires every part the installed hooks can serve in developer
 messages after the prompt and before any model answer or tool call. OFF
 requires an empty prompt-specific cache from the installed hook and zero
-delivered brief heads. A failed delivery invalidates the run. The receipt
+delivered brief heads. The receipt reports cached bytes beyond the three-part
+limit separately. A failed delivery invalidates the trial. The receipt
 contains hashes and counts; the model-facing text stays in the rollout.
 The ordinary raw-versus-Pixel comparison also accepts `--review-pixel-hooks`.
 

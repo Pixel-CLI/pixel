@@ -80,11 +80,20 @@ class HookAuditTest(unittest.TestCase):
     def test_valid_static_registry_is_insufficient_without_live_codex_trust(self):
         (self.home / "hooks.json").write_text(json.dumps(pixel_hooks()))
         receipt = self.root / "receipt"
-        with patch("hook_audit.check_trust", side_effect=RuntimeError("untrusted")) as trust:
-            with self.assertRaisesRegex(RuntimeError, "untrusted"):
+        registry = pixel_hooks()["hooks"]
+        hooks = [{"command": item["hooks"][0]["command"], "enabled": True,
+                  "trustStatus": "trusted", "sourcePath": str(self.home / "hooks.json")}
+                 for group in registry.values() for item in group]
+        hooks[0]["trustStatus"] = "untrusted"
+        replies = ({"id": 1, "result": {}},
+                   {"id": 2, "result": {"data": [{"errors": [], "hooks": hooks}]}})
+        with patch("hook_audit.subprocess.Popen") as popen:
+            server = popen.return_value.__enter__.return_value
+            server.stdout = iter(json.dumps(x) for x in replies)
+            with self.assertRaisesRegex(RuntimeError, "/hooks"):
                 audit("pixel", self.home, self.repo, receipt, "1",
                       self.root / "no-system-config", require_trust=True)
-        self.assertEqual(len(trust.call_args.args[1]), 12)
+        server.terminate.assert_called_once()
         self.assertFalse(receipt.exists())
 
     def test_raw_rejects_foreign_hook_and_pixel_rejects_plugin_hook(self):
