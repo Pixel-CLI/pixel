@@ -2,11 +2,14 @@
 # SPDX-FileCopyrightText: The Pixel contributors
 # SPDX-License-Identifier: MIT
 
-"""Keep real PR security scans while moving Rust feedback off the merge path."""
+"""Keep real PR security scans and select Rust from the change being merged."""
 
 import json
 from pathlib import Path
-import re
+import os
+import subprocess
+import tempfile
+import textwrap
 import unittest
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -18,15 +21,43 @@ def step(name):
 
 
 class CodeQLPolicy(unittest.TestCase):
-    def test_pr_scans_real_fast_languages_and_other_events_keep_rust(self):
-        # Read the actual event expression, so changing its condition, either
-        # branch or a language fails the contract, rather than testing a copy.
-        matrix = re.search(
-            r"language: \$\{\{ fromJSON\(github.event_name == 'pull_request' "
-            r"&& '([^']+)' \|\| '([^']+)'\) \}\}", WORKFLOW)
-        self.assertIsNotNone(matrix)
-        self.assertCountEqual(json.loads(matrix[1]), ["actions", "python", "javascript-typescript"])
-        self.assertCountEqual(json.loads(matrix[2]), ["rust", "actions", "python", "javascript-typescript"])
+    def test_matrix_scans_rust_inputs_in_the_pr_diff(self):
+        selector = textwrap.dedent(step("Select analysis languages").split("        run: |\n")[1]
+                                   .split("\n  analyze:")[0])
+        self.assertIn("matrix: ${{ steps.select.outputs.matrix }}", WORKFLOW)
+        self.assertIn("language: ${{ fromJSON(needs.languages.outputs.matrix) }}", WORKFLOW)
+        fast = ["actions", "python", "javascript-typescript"]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            def git(*args):
+                subprocess.run(["git", "-c", "user.name=test", "-c", "user.email=t@example.org",
+                                "-c", "commit.gpgsign=false", *args], cwd=root, check=True,
+                               stdout=subprocess.DEVNULL)
+            def select(event):
+                output = root / ".git/output"
+                output.write_text("")
+                subprocess.run(["bash", "-eu", "-o", "pipefail", "-c", selector], cwd=root,
+                               env=dict(os.environ, GITHUB_EVENT_NAME=event, GITHUB_OUTPUT=str(output)),
+                               check=True)
+                return json.loads(output.read_text().removeprefix("matrix="))
+            git("init", "-q")
+            git("commit", "--allow-empty", "-qm", "base")
+            for path, want in [("README.md", fast), ("src/a.rs", ["rust", *fast]),
+                               ("nested/Cargo.toml", ["rust", *fast]), ("Cargo.lock", ["rust", *fast]),
+                               (".github/workflows/codeql.yml", ["rust", *fast])]:
+                with self.subTest(path=path):
+                    file = root / path
+                    file.parent.mkdir(parents=True, exist_ok=True)
+                    file.write_text("changed")
+                    git("add", path)
+                    git("commit", "-qm", path)
+                    self.assertCountEqual(select("pull_request"), want)
+            git("mv", "src/a.rs", "notes.txt")
+            git("commit", "-qm", "rename away from Rust")
+            self.assertCountEqual(select("pull_request"), ["rust", *fast])
+            git("commit", "--allow-empty", "-qm", "no changes")
+            for event in ("push", "schedule", "workflow_dispatch"):
+                self.assertCountEqual(select(event), ["rust", *fast])
 
     def test_security_feedback_runs_after_every_merge_and_every_night(self):
         self.assertIn("  push:\n    branches: [main]\n", WORKFLOW)
