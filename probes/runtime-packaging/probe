@@ -40,16 +40,20 @@ def main():
             break
     if not paths:
         return
-    rules = [(i, s) for i, s in enumerate(manifest.read_text().splitlines(), 1) if s.strip() and not s.lstrip().startswith("#")]
+    rules = [(i, s) for i, s in enumerate(manifest.read_text(errors="replace").splitlines(), 1) if s.strip() and not s.lstrip().startswith("#")]
     if not rules:
         return
     def priority(row):
         rule = row[1].strip().lstrip("!").strip("/")
-        return not any(path == rule or path.startswith(rule + "/") or (rule.startswith("*.") and path.rpartition(".")[1:] == (".", rule[2:])) for path in paths)
+        return not any(
+            path == rule or path.startswith(rule + "/")
+            or (rule.startswith("*.") and path.rpartition(".")[1:] == (".", rule[2:]))
+            for path in paths
+        )
+
     shown = sorted(sorted(rules, key=priority)[:6])
-    print(f"### {MANIFEST}:{shown[0][0]}-{shown[-1][0]} — packaging rules for {', '.join(paths)} ({len(shown)} of {len(rules)} rules)")
-    for i, s in shown:
-        print(f"{i}| {s}")
+    heading = f"### {MANIFEST}:{shown[0][0]}-{shown[-1][0]} — packaging rules for {', '.join(paths)} ({len(shown)} of {len(rules)} rules)"
+    sys.stdout.write("\n".join([heading, *(f"{i}| {s}" for i, s in shown)]))
 
 
 if __name__ == "__main__":
