@@ -456,3 +456,53 @@ fn a_stale_ok_read_after_an_edit_should_be_answered_during_the_batch_and_say_so(
     gated.daemon.join().unwrap().unwrap();
     let _ = std::fs::remove_dir_all(&gated.dir);
 }
+
+/// Keep the writer busy and queue more writer-only requests than fit in the
+/// FIFO. The watcher must retain an edit delivered during backpressure and
+/// the first fresh graph lookup after the edit must observe the replacement.
+#[test]
+fn fresh_symbol_after_writer_pressure_sees_the_replacement() {
+    let gated = Gated::start("writer-pressure");
+    let mut held = gated.hold();
+    let mut waiting: Vec<_> = (0..12)
+        .map(|_| {
+            let mut client = Client::connect(&gated.sock);
+            client.send(&Request::Status {});
+            client
+        })
+        .collect();
+    std::fs::write(
+        gated.dir.join("src/util.ts"),
+        "export function after_pressure(): number { return 42 }\n",
+    )
+    .unwrap();
+    std::thread::sleep(WATCHER_SETTLE);
+    let ping = Client::connect(&gated.sock)
+        .within(Duration::from_secs(2))
+        .request(&Request::Ping);
+    assert!(ping.ok, "{ping:?}");
+    let symbol = |name: &str| Request::Symbol {
+        name: name.into(),
+        stale_ok: false,
+    };
+    let mut probe = Client::connect(&gated.sock);
+    probe.send(&symbol("after_pressure"));
+    for _ in 0..=waiting.len() {
+        gated.release.send(()).unwrap();
+    }
+    assert!(held.receive().ok);
+    for client in &mut waiting {
+        assert!(client.receive().ok);
+    }
+    let fresh = probe.receive();
+    assert!(fresh.ok, "{fresh:?}");
+    assert!(
+        !fresh.data()["symbols"].as_array().unwrap().is_empty(),
+        "{fresh:?}"
+    );
+    let old = probe.request(&symbol("helper"));
+    assert!(old.ok, "{old:?}");
+    assert_eq!(old.data()["symbols"], serde_json::json!([]));
+    assert!(probe.request(&Request::Shutdown).ok);
+    gated.daemon.join().unwrap().unwrap();
+}
