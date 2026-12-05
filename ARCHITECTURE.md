@@ -1861,6 +1861,8 @@ and the Rust test both run. Each run (name, milliseconds, bytes, outcome) is a `
 `.pixel/brief-decisions.jsonl`. `scripts/bench/probe-equivalence.py` checks the native brief against the reference chain
 `scripts/bench/probe-chain.py` on the census questions.
 
+For deployment questions, the runtime-packaging step pairs literal paths in retrieved code with numbered rules from a tracked root `.slugignore`. It quotes the manifest so the agent can check what survives packaging.
+
 A probe can also be a *step*: the same rule written in Rust in `crates/pixel/src/execution_brief/steps/<name>.rs` and
 listed by name in the `register!` call of `steps.rs` (`steps::ALL`). `probes::apply_staged` runs the due steps in the
 brief's own process, beside the due scripts and in the same scoped threads, under the `when_kinds` / `skip_kinds` /

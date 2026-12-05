@@ -1,0 +1,56 @@
+#!/usr/bin/env python3
+# SPDX-FileCopyrightText: The Pixel contributors
+# SPDX-License-Identifier: MIT
+
+"""Show the packaging manifest beside a repository path used by retrieved code."""
+import json
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+MANIFEST = ".slugignore"
+READ = re.compile(r"""\b(?:File\.(?:binread|read)|Rails\.root\.join|readFile(?:Sync)?|fs::read(?:_to_string)?)\(\s*(?:"([\w./ -]+)"|'([\w./ -]+)')\s*[,)]""", re.ASCII)
+
+
+def main():
+    request = json.load(sys.stdin)
+    root = Path(request["repo_root"])
+    manifest = root / MANIFEST
+    if manifest.is_symlink() or not manifest.is_file() or manifest.stat().st_size > 16384:
+        return
+    tracked = set(subprocess.check_output(["git", "ls-files", "-z"], cwd=root).decode(errors="replace").split("\0"))
+    if MANIFEST not in tracked:
+        return
+    paths = []
+    code = False
+    for line in request["brief"].splitlines():
+        if line.startswith("### "):
+            code = bool(re.search(r"\.(?:rb|js|ts|mjs|cjs|tsx|jsx|rs):\d+", line))
+        if code and re.match(r"^\d+\|", line):
+            for hit in READ.finditer(line):
+                path = (hit[1] or hit[2]).removeprefix("./")
+                if any(part in ("", ".", "..") for part in path.split("/")) or path in paths:
+                    continue
+                if path in tracked or any(f.startswith(path + "/") for f in tracked):
+                    paths.append(path)
+                    if len(paths) == 3:
+                        break
+        if len(paths) == 3:
+            break
+    if not paths:
+        return
+    rules = [(i, s) for i, s in enumerate(manifest.read_text().splitlines(), 1) if s.strip() and not s.lstrip().startswith("#")]
+    if not rules:
+        return
+    def priority(row):
+        rule = row[1].strip().lstrip("!").strip("/")
+        return not any(path == rule or path.startswith(rule + "/") or (rule.startswith("*.") and path.rpartition(".")[1:] == (".", rule[2:])) for path in paths)
+    shown = sorted(sorted(rules, key=priority)[:6])
+    print(f"### {MANIFEST}:{shown[0][0]}-{shown[-1][0]} — packaging rules for {', '.join(paths)} ({len(shown)} of {len(rules)} rules)")
+    for i, s in shown:
+        print(f"{i}| {s}")
+
+
+if __name__ == "__main__":
+    main()
