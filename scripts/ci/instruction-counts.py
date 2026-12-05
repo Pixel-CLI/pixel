@@ -11,6 +11,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import tomllib
 
 CASES = {
     "wire_read/short", "wire_read/long", "wire_write/short", "wire_write/long",
@@ -81,10 +82,23 @@ def command(args, cwd, log, env=None):
     return log.read_text()
 
 
+def runner_version(root):
+    with (root / "Cargo.lock").open("rb") as lock:
+        version, = (p["version"] for p in tomllib.load(lock)["package"] if p["name"] == "gungraun")
+    return version
+
+
 def build(root, out, label):
+    version = runner_version(root)
+    prefix = out / "runners" / version
+    runner = prefix / "bin/gungraun-runner"
+    if not runner.exists():
+        command(["cargo", "install", "--locked", "--version", version, "--root", str(prefix),
+                 "gungraun-runner"], root, out / f"install-runner-{label}.log")
     # Separate targets prevent cross-checkout timestamp/cache contamination.
     env = {
         **os.environ,
+        "GUNGRAUN_RUNNER": str(runner),
         "CARGO_TARGET_DIR": str(out / f"target-{label}"),
         # Callgrind toggles collection at a named benchmark function. Stripping
         # that symbol yields a successful Valgrind process with zero counts.
@@ -147,7 +161,8 @@ def run(base, head, out):
         "profile": "bench (release inheritance), strip=none, debug=line-tables-only",
         "rustflags": os.environ.get("RUSTFLAGS", ""),
         "limit_percent": LIMIT,
-        "gungraun": "0.20.0",
+        "gungraun": runner_version(head),
+        "base_gungraun": runner_version(base) if (base / harness).exists() else None,
         "harness_sha256": hashlib.sha256((head / harness).read_bytes()).hexdigest(),
         "bootstrap": not (base / harness).exists(),
     }
