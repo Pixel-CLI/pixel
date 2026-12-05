@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.12.1] - 2026-11-29
+## [0.12.1] - 2026-12-05
 
 Pixel 0.12.1 brings the code graph to the searches agents already run, resolves Go calls through package names, and stops the metrics from claiming savings a plain `rg` would have given. Graphs with Go sources are rebuilt once.
 
@@ -26,6 +26,7 @@ Pixel 0.12.1 brings the code graph to the searches agents already run, resolves 
 - **metrics:** the live `🟩` block keeps its estimate rows only on a terminal; an agent's shell tool, a pipe or a file gets the identity header alone (`PIXEL_METRICS=full` restores the rows), so a model no longer reads them after every call: 396 → 67 bytes of stderr for a one-line `search-content`. The metrics relay answers with the user-visible `systemMessage` only, and the skill no longer asks the model to repeat the line. ([#1414](https://github.com/Pixel-CLI/pixel/pull/1414))
 
 ### Fixed
+- **graph:** After a watcher overflow, the daemon reuses unchanged graph rows and refreshes callers whose import target moved. This avoids staging an entire unchanged repository in a single transaction. ([#1490](https://github.com/Pixel-CLI/pixel/pull/1490))
 - **brief:** Skip repository retrieval and multipart injection when Codex asks for an automatic next-message suggestion. ([#1450](https://github.com/Pixel-CLI/pixel/pull/1450))
 - **brief:** the Claude desktop app's `<ci-monitor-event>` and `<create-pr-command>` messages no longer get a brief: they are harness envelopes, not prompts, and drew 72 unrelated briefs in two months of Omni sessions. ([#1455](https://github.com/Pixel-CLI/pixel/pull/1455))
 - **doctor:** `install.leftovers` also names the instruction block earlier releases left in `~/CLAUDE.md`, `~/AGENTS.md`, `~/.claude/CLAUDE.md`, `~/.claude/AGENTS.md` and zcode's and Pi's `AGENTS.md` (0.1.0), and in OpenCode's `AGENTS.md` (through 0.7.1). Before, only Codex's `developer_instructions` and Pi's `APPEND_SYSTEM.md` were checked, so those blocks stayed unnoticed. ([#1480](https://github.com/Pixel-CLI/pixel/pull/1480))
