@@ -40,6 +40,7 @@ mod registry;
 mod repo;
 mod scan;
 mod scopes;
+mod tool_policy;
 mod search;
 mod words;
 
@@ -58,7 +59,7 @@ pub(super) const STEP: Step = Step {
     when_kinds: &["config"],
     skip_kinds: &[],
     when_prompt: Some(
-        r"(?i)\b(config\w*|settings?|env(ironment)?|variables?|flags?|options?|defaults?|ports?|overrid\w+|max(?:imum)?|min(?:imum)?|bounds?)\b",
+        r"(?i)\b(nextest|cargo[- ]deny|config\w*|settings?|env(ironment)?|variables?|flags?|options?|defaults?|ports?|overrid\w+|max(?:imum)?|min(?:imum)?|bounds?)\b",
     ),
     when_gate_closed: false,
     budget_ms: 2000,
@@ -95,6 +96,9 @@ fn run(ctx: &Ctx) -> String {
 }
 
 fn emit(repo: &Repo, prompt: &str) -> String {
+    if let Some(policy) = tool_policy::evidence(repo, prompt) {
+        return policy;
+    }
     if !INTENT.is_match(prompt) {
         return String::new();
     }

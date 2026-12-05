@@ -998,7 +998,90 @@ def loader_evidence(root, prompt):
 INTENT = re.compile(r"\b(config\w*|settings?|env(ironment)?(\s+var\w*)?|variables?|flags?|options?|defaults?|ports?|overrid\w+|where do i set|set (that|this|it)|max(?:imum)?|min(?:imum)?|bounds?)\b", re.I)
 
 
+def tool_policy(clone, prompt):
+    """Quote bounded, tracked policy declarations, labelling the declaring table."""
+    tool = re.search(r"\b(nextest|cargo[- ]deny)\b", prompt, re.I)
+    if not tool:
+        return ""
+    nextest = tool[0].lower() == "nextest"
+    path = ".config/nextest.toml" if nextest else "deny.toml"
+    intent = (r"\b(slow\w*|time.?outs?|kill\w*|terminat\w*|retr\w+|flak\w+|fail\w*|profile\w*)\b"
+              if nextest else r"\b(duplicate\w*|versions?|wildcards?|bans?|features?)\b")
+    if not re.search(intent, prompt, re.I) or not tracked(clone, path):
+        return ""
+    source = Path(clone) / path
+    if source.is_symlink() or not source.resolve().is_relative_to(Path(clone).resolve()) or not source.is_file() or source.stat().st_size > SCAN_MAX_FILE_BYTES:
+        return ""
+    try:
+        import tomllib
+        text = source.read_text()
+        data = tomllib.loads(text)
+    except (ImportError, OSError, UnicodeError, ValueError):
+        return ""
+    # Locate ordinary table declarations in the script oracle; the native
+    # reader uses spans from its TOML parser for quoted or dotted keys too.
+    rows = {}
+    lines = text.splitlines()
+    section = ""
+    for line, raw in enumerate(lines, 1):
+        header = re.fullmatch(r'\s*\[([^\[\]]+)\]\s*(?:#.*)?', raw)
+        if raw.lstrip().startswith("["):
+            section = header[1] if header else ""
+        assignment = re.match(r'^\s*([\w-]+)\s*=\s*(.+)', raw)
+        if section and assignment:
+            rows[(section, assignment[1])] = (line, assignment[2].split("#", 1)[0].strip())
+    keys = ("inherits", "slow-timeout", "retries", "flaky-result", "fail-fast") if nextest else (
+        "multiple-versions", "wildcards", "workspace-default-features", "external-default-features")
+    sections = []
+    if nextest:
+        profiles = data.get("profile", {})
+        if not isinstance(profiles, dict):
+            return ""
+        words = re.findall(r'[\w-]+', prompt.lower())
+        for name in [n for n in profiles if n.lower() in words] + ["default"]:
+            while isinstance(name, str) and isinstance(profiles.get(name), dict) and 'profile.' + name not in sections:
+                sections.append('profile.' + name)
+                name = profiles[name].get('inherits')
+    else:
+        sections.append("bans")
+    out = []
+    for section in sections:
+        table = profiles[section[8:]] if nextest else data.get("bans")
+        if not isinstance(table, dict):
+            continue
+        excerpt = {}
+        for key in keys:
+            if key not in table or (section, key) not in rows:
+                continue
+            line, value = rows[section, key]
+            # Require a complete one-line TOML value, including any table. A
+            # textual match inside a different declaration cannot own this key.
+            try:
+                if tomllib.loads("v = " + value)["v"] != table[key] or len(value.encode()) > 160:
+                    continue
+            except (ValueError, KeyError):
+                continue
+            excerpt[line] = f"{key} = {value}"
+            for idx in range(line - 2, max(-1, line - 5), -1):
+                comment = lines[idx].strip()
+                if not comment.startswith("#") or len(comment.encode()) > 160 or SECRETISH.search(comment):
+                    break
+                excerpt[idx + 1] = comment
+        if excerpt:
+            out.append(f"### {path}:{min(excerpt)}-{max(excerpt)} — [{section}]")
+            out.extend(f"{n}| {excerpt[n]}" for n in sorted(excerpt))
+        overrides = table.get("overrides")
+        if nextest and isinstance(overrides, list) and any(isinstance(entry, dict) and any(k in entry for k in keys) for entry in overrides):
+            number = next((i for i, raw in enumerate(text.splitlines(), 1) if raw.strip() == f"[[{section}.overrides]]"), 1)
+            out.append(f"### {path}:{number} — [{section}.overrides]\nConditional settings apply to matching tests.")
+    body = "".join(s + "\n" for s in out)
+    return body if 0 < len(body.encode()) <= 2400 else ""
+
+
 def emit(clone, prompt, brief):
+    policy = tool_policy(clone, prompt)
+    if policy:
+        return policy
     if not Path(clone).exists() or not INTENT.search(prompt): return ""
     global IDS_WORDS
     IDS_WORDS = words_of(prompt)
