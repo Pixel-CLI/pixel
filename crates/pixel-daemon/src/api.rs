@@ -7001,8 +7001,23 @@ mod tests {
             let _ = release_rx.recv_timeout(Duration::from_secs(5));
         }));
         std::fs::write(root.join("login.rs"), "pub fn login_v2() {}\n").unwrap();
+        let mut paths = vec!["login.rs".to_string()];
+        for n in 0..96 {
+            let path = format!("part{n}.ts");
+            std::fs::write(root.join(&path), "export function batch_marker() {}\n").unwrap();
+            paths.push(path);
+        }
+        let db = writer.graph_db_path();
+        let marker_count = || {
+            GraphStore::open_read_only(&db)
+                .unwrap()
+                .symbols_named("batch_marker", None, 100)
+                .unwrap()
+                .len()
+        };
         let batch = std::thread::spawn(move || {
-            writer.refresh_file("login.rs");
+            let changes: Vec<_> = paths.iter().map(|p| (p.as_str(), false)).collect();
+            writer.refresh_files(&changes);
             writer
         });
         held.recv_timeout(Duration::from_secs(10))
@@ -7025,6 +7040,7 @@ mod tests {
             .read_answer(&resolve, &|| None)
             .expect("the replica answers during the batch");
         let elapsed = started.elapsed();
+        let before_commit = marker_count();
         release.send(()).unwrap();
         let mut writer = batch.join().unwrap();
 
@@ -7048,6 +7064,15 @@ mod tests {
             symbol.data()["confidence"],
             json!("resolved"),
             "uncommitted rows leaked before the swap: {symbol:?}"
+        );
+        assert_eq!(
+            before_commit, 0,
+            "another connection saw uncommitted file rows"
+        );
+        assert_eq!(
+            marker_count(),
+            96,
+            "every file becomes visible at the same commit"
         );
         assert_eq!(writer.publication_generation(), generation + 1);
         assert!(writer.handle(search_request("login_v2")).ok);

@@ -407,7 +407,11 @@ Normal batches debounce and refresh the index and graph for changed files
 (`Service::refresh_files`) without stopping the replicas: it stages the
 index batch under the index's read lock (`IndexSet::stage_refresh`: the
 policy verdict and the disk reads) and writes the graph rows in their open
-transaction, which SQLite readers do not see. Only `Swap::open`, run by
+transaction. Incremental graph updates write one extraction at a time and
+stage call and reference sites in SQLite until all target symbols exist.
+The text index retains up to 1,048,576 gram-table slots per batch. Admitted
+text beyond that budget, or evicted from the live gram cache, remains a
+candidate for content verification. Only `Swap::open`, run by
 `pixel_graph::build::update_files_gated` right before the `COMMIT`, takes
 the publication's write lock: it applies the staged index
 (`IndexSet::apply_refresh`, in memory), then the graph commits and the
@@ -800,8 +804,8 @@ envelope talks to the daemon socket directly.
   chained RHS references, computed accesses and nonfunction reassignments.
   Contexts describe containment, not binding resolution or runtime receivers;
   imports and other declaration forms are outside this partial inventory.
-  Invalid parses and depth cuts are explicit. Full and incremental `store_batch`
-  share the writer; file replacement/removal clears old facts. The resolver,
+  Invalid parses and depth cuts are explicit. Full and incremental builds
+  share `stage_extraction`; file replacement/removal clears old facts. The resolver,
   symbol lookup, rename and brief packs do not consume these rows: an assigned
   method name creates no new symbol or edge. Facts refer to `files.blob_oid`'s
   bytes, and the extractor-version change rebuilds older graphs.

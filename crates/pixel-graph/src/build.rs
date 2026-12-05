@@ -18,7 +18,7 @@ use rayon::prelude::*;
 use xxhash_rust::xxh3::xxh3_64;
 
 use crate::extract::{
-    FileExtraction, RawMixin, RawSymbol, extract_file, is_binstub_candidate, lang_of, lang_of_file,
+    FileExtraction, RawSymbol, extract_file, is_binstub_candidate, lang_of, lang_of_file,
 };
 use crate::imports::{PathSet, resolve_import_in, ruby as ruby_projects};
 
@@ -26,9 +26,8 @@ mod staging;
 use crate::mvp_adapter::ruby_switch::{self, RubySource};
 use crate::mvp_adapter::{self, RustSource};
 use crate::resolve::{
-    Affected, Definition, FileCalls, FileReferences, PendingCall, PendingReference, ResolveIndex,
-    reconsider_resolved_calls, resolve_affected_in, resolve_calls_in, resolve_references_in,
-    shelve_unnamed_calls,
+    Affected, Definition, PendingCall, PendingReference, ResolveIndex, reconsider_resolved_calls,
+    resolve_affected_in, shelve_unnamed_calls,
 };
 use crate::store::{ExecCached, GraphStore, StoreError, extract_crux};
 
@@ -214,25 +213,6 @@ pub fn extractor_is_current(store: &GraphStore) -> Result<bool, BoxErr> {
                 RubySource::from_env(),
             ),
     )
-}
-
-/// The ids of the graph's Rust files.
-fn rust_file_ids(store: &GraphStore) -> Result<HashSet<i64>, StoreError> {
-    Ok(store
-        .files()?
-        .into_iter()
-        .filter(|f| f.lang == "rust")
-        .map(|f| f.id)
-        .collect())
-}
-
-/// `stored` without the calls and references of Rust files: when the
-/// graph's Rust edges are pixel-mvp's, this graph's resolver decides none.
-fn without_rust_sites(store: &GraphStore, stored: &mut StoredBatch) -> Result<(), StoreError> {
-    let rust = rust_file_ids(store)?;
-    stored.calls.retain(|fc| !rust.contains(&fc.file_id));
-    stored.references.retain(|fr| !rust.contains(&fr.file_id));
-    Ok(())
 }
 
 #[derive(Debug, Clone)]
@@ -965,23 +945,7 @@ fn write_walked(
     for walked in batch {
         match walked {
             Walked::Source(mut e, snapshot) => {
-                let (file_id, symbol_ids) = store_file_rows(store, &mut e, concepts)?;
-                for imp in &e.fx.imports {
-                    store.insert_import_at(
-                        file_id,
-                        &imp.spec,
-                        &imp.path,
-                        None,
-                        &imp.bindings,
-                        &imp.scope,
-                    )?;
-                }
-                for call in pending_calls_of(&mut e.fx, &symbol_ids) {
-                    staging::stage_call(store, file_id, &call)?;
-                }
-                for reference in pending_references_of(&mut e.fx, &symbol_ids) {
-                    staging::stage_reference(store, file_id, &reference)?;
-                }
+                stage_extraction(store, &mut e, concepts)?;
                 staging::record_snapshot(store, &e.rel, &snapshot)?;
             }
             Walked::Dropped(rel, snapshot) => {
@@ -1070,13 +1034,6 @@ pub fn symbol_uids(rel: &str, symbols: &[RawSymbol]) -> Vec<String> {
             }
         })
         .collect()
-}
-
-/// What [`store_batch`] leaves to its caller: the calls and references of
-/// every stored file, waiting for resolution, and the time each pass took.
-struct StoredBatch {
-    calls: Vec<FileCalls>,
-    references: Vec<FileReferences>,
 }
 
 /// Pass 1 of storing one extracted file, for the full build and the
@@ -1184,57 +1141,31 @@ fn pending_references_of(fx: &mut FileExtraction, symbol_ids: &[i64]) -> Vec<Pen
         .collect()
 }
 
-/// Stores a batch of extracted files, for the full build and the
-/// incremental update alike, so both write the same rows for the same file.
-///
-/// Pass 1 writes each file's row, symbols, crux lines, concepts and JSX
-/// elements, then frees its bytes. Pass 2 runs once every file of the batch
-/// has a row, because an import may target a file stored later in the same
-/// batch: it writes the imports and collects the calls and references left
-/// to resolve.
-///
-/// `all_paths` is every file the graph holds once the batch is stored, in
-/// the order import resolution scans them: a Go package import resolves to
-/// the first of the package's files in that order.
-fn store_batch(
+/// Store one extraction in the current transaction. Imports and call sites
+/// resolve after all the files and symbols in the batch are present.
+fn stage_extraction(
     store: &mut GraphStore,
-    mut files: Vec<Extracted>,
-    all_paths: &PathSet<'_>,
-    projects: &ruby_projects::Projects,
-) -> Result<StoredBatch, BoxErr> {
-    let mut concepts = Duration::ZERO;
-    let mut stored_ids: Vec<(i64, Vec<i64>)> = Vec::with_capacity(files.len());
-    for e in &mut files {
-        stored_ids.push(store_file_rows(store, e, &mut concepts)?);
-    }
-    let path_to_id: HashMap<String, i64> =
-        store.files()?.into_iter().map(|f| (f.path, f.id)).collect();
-    let mut calls: Vec<FileCalls> = Vec::with_capacity(files.len());
-    let mut references: Vec<FileReferences> = Vec::with_capacity(files.len());
-    for (e, (file_id, symbol_ids)) in files.iter_mut().zip(&stored_ids) {
-        let file_id = *file_id;
-        for imp in &e.fx.imports {
-            let resolved = resolve_import_in(&imp.path, &e.rel, all_paths, projects)
-                .and_then(|p| path_to_id.get(&p).copied());
-            store.insert_import_at(
-                file_id,
-                &imp.spec,
-                &imp.path,
-                resolved,
-                &imp.bindings,
-                &imp.scope,
-            )?;
-        }
-        calls.push(FileCalls {
+    e: &mut Extracted,
+    concepts: &mut Duration,
+) -> Result<i64, BoxErr> {
+    let (file_id, symbol_ids) = store_file_rows(store, e, concepts)?;
+    for imp in &e.fx.imports {
+        store.insert_import_at(
             file_id,
-            calls: pending_calls_of(&mut e.fx, symbol_ids),
-        });
-        references.push(FileReferences {
-            file_id,
-            references: pending_references_of(&mut e.fx, symbol_ids),
-        });
+            &imp.spec,
+            &imp.path,
+            None,
+            &imp.bindings,
+            &imp.scope,
+        )?;
     }
-    Ok(StoredBatch { calls, references })
+    for call in pending_calls_of(&mut e.fx, &symbol_ids) {
+        staging::stage_call(store, file_id, &call)?;
+    }
+    for reference in pending_references_of(&mut e.fx, &symbol_ids) {
+        staging::stage_reference(store, file_id, &reference)?;
+    }
+    Ok(file_id)
 }
 
 /// `(repo-relative path, xxh3 content hash)` of every supported source file
@@ -1955,7 +1886,7 @@ fn write_rows_in(
         (ruby_switch::Undo::default(), ruby_switch::Prints::default())
     };
     // What the batch changed, before and after, for the re-resolution below.
-    let known_before: HashSet<String> = store.files()?.into_iter().map(|f| f.path).collect();
+    staging::clear_pending(store)?;
     let mut st = Staging::default();
     for &(rel, removed) in files {
         stage_file(root, store, rel, removed, &mut st)?;
@@ -1966,12 +1897,7 @@ fn write_rows_in(
     // its calls are decided as a full build decides them.
     let staged: HashSet<&str> = files.iter().map(|&(rel, _)| rel).collect();
     let mut callers: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-    for name in st
-        .after
-        .iter()
-        .map(|d| d.name.as_str())
-        .collect::<HashSet<_>>()
-    {
+    for name in &st.defined_names {
         callers.extend(
             store
                 .files_calling_unnamed(name)?
@@ -1983,20 +1909,12 @@ fn write_rows_in(
     // precedence over target.js even if the importer and its old target
     // are byte-identical. Stage only importers whose binding changed so
     // their call and reference sites are decided with the new binding.
-    let extracted_paths: HashSet<&str> = st.extracted.iter().map(|e| e.rel.as_str()).collect();
-    let paths_changed = files
-        .iter()
-        .any(|&(rel, _)| known_before.contains(rel) != extracted_paths.contains(rel));
+    let paths_changed = st.paths_changed;
     let ruby_inputs = files.iter().any(|&(rel, _)| {
         ruby_projects::is_manifest(rel) || lang_of(rel) == Some("ruby") || is_binstub_candidate(rel)
     });
     if paths_changed || ruby_inputs {
-        let paths: Vec<String> = known_before
-            .iter()
-            .filter(|path| !staged.contains(path.as_str()))
-            .cloned()
-            .chain(st.extracted.iter().map(|e| e.rel.clone()))
-            .collect();
+        let paths: Vec<String> = store.files()?.into_iter().map(|f| f.path).collect();
         let projects = ruby_projects::Projects::load(root, &paths);
         let lookup = PathSet::new(&paths);
         let mut stmt = store.conn().prepare(
@@ -2030,34 +1948,16 @@ fn write_rows_in(
     let mut files: Vec<(&str, bool)> = files.to_vec();
     files.extend(callers.iter().map(|rel| (rel.as_str(), false)));
     let files = files.as_slice();
-    let Staging {
-        mut affected,
-        before,
-        after,
-        mixins_before,
-        mixins_after,
-        extracted,
-    } = st;
-
-    // The file list as it stands once the batch is stored, in the order the
-    // store lists it: kept files, then the batch's new ones as they are
-    // inserted.
-    let mut all_paths: Vec<String> = store.files()?.into_iter().map(|f| f.path).collect();
-    let present: HashSet<String> = all_paths.iter().cloned().collect();
-    all_paths.extend(
-        extracted
-            .iter()
-            .filter(|e| !present.contains(&e.rel))
-            .map(|e| e.rel.clone()),
-    );
-    let projects = ruby_projects::Projects::load(root, &all_paths);
-    let lookup = PathSet::new(&all_paths);
-    let mut stored = store_batch(store, extracted, &lookup, &projects)?;
+    let mut affected = st.affected;
+    // Every target now has its final file ID. Resolve just the imports
+    // inserted by this update, including any re-extracted callers.
+    resolve_changed_imports(root, store, &st.importers)?;
     if walled {
-        without_rust_sites(store, &mut stored)?;
+        staging::unstage_lang(store, "rust")?;
     }
-    affected.record_changed_definitions(&before, &after);
-    affected.record_changed_mixins(store, &mixins_before, &mixins_after)?;
+    staging::resolve_staged(store, staging::RESOLVE_LIMITS)?;
+    staging::clear_pending(store)?;
+    affected.record_changed_mixins(store, &[], &[])?;
     // Include the stored file and the importers of its current ID.
     for &(rel, _) in files {
         if let Some(file) = store.file_by_path(rel)? {
@@ -2068,17 +1968,7 @@ fn write_rows_in(
         }
     }
 
-    // Every symbol and import of the batch is stored by now, and the passes
-    // below write edges and unresolved rows only: one index serves all three
-    // (it loads every symbol and resolved import of the graph).
     let idx = ResolveIndex::build(store)?;
-    if !stored.calls.is_empty() {
-        resolve_calls_in(store, &idx, &stored.calls)?;
-    }
-    if !stored.references.is_empty() {
-        resolve_references_in(store, &idx, &stored.references)?;
-    }
-
     // Any changed definition can invalidate a previously unique target.
     reconsider_resolved_calls(store, &mut affected)?;
     // Retry what the batch can have changed against the new candidate set.
@@ -2122,23 +2012,54 @@ fn write_rows_in(
     Ok(())
 }
 
+fn resolve_changed_imports(
+    root: &Path,
+    store: &GraphStore,
+    importers: &[(String, i64)],
+) -> Result<(), BoxErr> {
+    if importers.is_empty() {
+        return Ok(());
+    }
+    let all_paths: Vec<String> = store.files()?.into_iter().map(|f| f.path).collect();
+    let projects = ruby_projects::Projects::load(root, &all_paths);
+    let lookup = PathSet::new(&all_paths);
+    {
+        let mut imports = store
+            .conn()
+            .prepare_cached("SELECT id, path FROM imports WHERE file_id = ?1")?;
+        for (rel, id) in importers {
+            let rows =
+                imports.query_map([id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+            for row in rows {
+                let (import_id, spec) = row?;
+                if let Some(path) = resolve_import_in(&spec, rel, &lookup, &projects)
+                    && let Some(target) = store.file_by_path(&path)?
+                {
+                    store.conn().exec_cached(
+                        "UPDATE imports SET resolved_file_id = ?2 WHERE id = ?1",
+                        rusqlite::params![import_id, target.id],
+                    )?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// What staging the files of one update gathers ([`stage_file`]): the
-/// definitions and Ruby ancestor declarations before and after, what the
-/// demotions moved, and the extracted sources to store.
+/// affected sites, names to revisit and files with imports awaiting their targets.
 #[derive(Default)]
 struct Staging {
     affected: Affected,
-    before: Vec<Definition>,
-    after: Vec<Definition>,
-    mixins_before: Vec<(String, usize, RawMixin)>,
-    mixins_after: Vec<(String, usize, RawMixin)>,
-    extracted: Vec<Extracted>,
+    defined_names: HashSet<String>,
+    importers: Vec<(String, i64)>,
+    paths_changed: bool,
 }
 
 /// Stages one file of an update (`removed`, or read from `root`): demotes
 /// the edges other files had into it, records what it defined before,
 /// removes it when it is gone, unreadable or no source, and otherwise
-/// extracts it into `st`.
+/// writes its rows in the still-private transaction.
 fn stage_file(
     root: &Path,
     store: &mut GraphStore,
@@ -2152,15 +2073,13 @@ fn stage_file(
     // unresolved rows so they can re-link after the rebuild instead of
     // being silently dropped. The receiver and kind are preserved so
     // re-resolution produces the correct edge type (Calls vs References).
-    if let Some(old) = store.file_by_path(rel)? {
-        st.before.extend(stored_definitions(store, old.id, rel)?);
-        st.mixins_before.extend(
-            store
-                .ruby_mixins_in_file(old.id)?
-                .into_iter()
-                .enumerate()
-                .map(|(i, mixin)| (rel.to_string(), i, mixin)),
-        );
+    let mut before = Vec::new();
+    let mut mixins_before = Vec::new();
+    let old = store.file_by_path(rel)?;
+    let was_present = old.is_some();
+    if let Some(old) = old {
+        before = stored_definitions(store, old.id, rel)?;
+        mixins_before = store.ruby_mixins_in_file(old.id)?;
         st.affected.files.insert(old.id);
         for import in store.imports_to_file(old.id)? {
             st.affected.files.insert(import.file_id);
@@ -2207,45 +2126,57 @@ fn stage_file(
         }
     }
 
-    if removed {
+    let content = if removed {
+        None
+    } else {
+        read_source_file(&abs)
+    };
+    let Some(content) = content else {
         store.remove_file(rel)?;
-        return Ok(());
-    }
-
-    let Some(content) = read_source_file(&abs) else {
-        store.remove_file(rel)?;
+        st.paths_changed |= was_present;
+        st.affected.record_changed_definitions(&before, &[]);
+        st.affected.ruby_ancestors |= !mixins_before.is_empty();
         return Ok(());
     };
-
     let Some(fx) = extract_file(rel, &content) else {
         store.remove_file(rel)?;
-        // The walks hash it as they hash the build's inputs (binaries
-        // excluded), so its hash is what the freshness checks compare.
         if is_graph_candidate(rel) && !is_binary(&content) {
             store.record_walked_file(rel, &content_oid(&content))?;
         }
+        st.paths_changed |= was_present;
+        st.affected.record_changed_definitions(&before, &[]);
+        st.affected.ruby_ancestors |= !mixins_before.is_empty();
         return Ok(());
     };
 
-    st.mixins_after.extend(
-        fx.mixins
-            .iter()
-            .enumerate()
-            .map(|(i, mixin)| (rel.to_string(), i, mixin.clone())),
-    );
-    st.after.extend(fx.symbols.iter().map(|s| Definition {
-        path: rel.to_string(),
-        name: s.name.clone(),
-        qualified: s.qualified.clone(),
-        kind: s.kind.as_str().to_string(),
-        trait_impl: s.trait_impl,
-    }));
-    st.extracted.push(Extracted {
+    let after: Vec<_> = fx
+        .symbols
+        .iter()
+        .map(|s| Definition {
+            path: rel.to_string(),
+            name: s.name.clone(),
+            qualified: s.qualified.clone(),
+            kind: s.kind.as_str().to_string(),
+            trait_impl: s.trait_impl,
+        })
+        .collect();
+    // Definitions include their path, so their multisets can be compared a
+    // file at a time even when a name moves between files.
+    st.affected.record_changed_definitions(&before, &after);
+    st.affected.ruby_ancestors |= mixins_before != fx.mixins;
+    st.defined_names.extend(after.into_iter().map(|d| d.name));
+    let mut e = Extracted {
         rel: rel.to_string(),
         blob_oid: content_oid(&content),
         content,
         fx,
-    });
+    };
+    st.paths_changed |= !was_present;
+    let mut concepts = Duration::ZERO;
+    let id = stage_extraction(store, &mut e, &mut concepts)?;
+    if !e.fx.imports.is_empty() {
+        st.importers.push((e.rel, id));
+    }
     Ok(())
 }
 

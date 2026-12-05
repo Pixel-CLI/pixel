@@ -167,6 +167,8 @@ enum StagedChange {
     /// Admitted: tombstoned in base/delta, with the grams read from disk
     /// (`None` for a file that turned out missing, binary or a link).
     Indexed(Option<HashSet<u64>>),
+    /// Readable text whose grams exceeded the staging budget.
+    VerifyContent,
 }
 
 impl StagedRefresh {
@@ -178,7 +180,9 @@ impl StagedRefresh {
             .map(|(path, change)| {
                 let outcome = match change {
                     StagedChange::Excluded => RefreshOutcome::Excluded,
-                    StagedChange::Indexed(_) => RefreshOutcome::Indexed,
+                    StagedChange::Indexed(_) | StagedChange::VerifyContent => {
+                        RefreshOutcome::Indexed
+                    }
                 };
                 (path.clone(), outcome)
             })
@@ -931,6 +935,7 @@ impl IndexSet {
         self.overlay
             .files
             .keys()
+            .chain(&self.overlay.uncached)
             .chain(&self.overlay.tombstones)
             .cloned()
             .collect()
@@ -1030,6 +1035,13 @@ impl IndexSet {
     /// cache moves. The batch must be applied before another one is staged:
     /// the next batch is judged against the cache this one updated.
     pub fn stage_refresh(&self, files: &[(&str, bool)]) -> StagedRefresh {
+        // Count distinct gram table slots across the batch. Path metadata
+        // and the temporary extraction of an individual file are separate.
+        const MAX_STAGED_GRAM_SLOTS: usize = 1024 * 1024;
+        self.stage_refresh_with_budget(files, MAX_STAGED_GRAM_SLOTS)
+    }
+
+    fn stage_refresh_with_budget(&self, files: &[(&str, bool)], mut slots: usize) -> StagedRefresh {
         let policy_changed = files.iter().any(|(path, _)| is_ignore_control_path(path));
         let mut changes = BTreeMap::new();
         let mut cache = self.admitted.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1047,7 +1059,7 @@ impl IndexSet {
                 let change = if removed || !admitted.admits(&self.root, path) {
                     StagedChange::Excluded
                 } else {
-                    self.staged_read(path)
+                    self.staged_read(path, &mut slots)
                 };
                 changes.insert(path.to_string(), change);
             }
@@ -1065,7 +1077,7 @@ impl IndexSet {
             let change = if removed || !admitted.contains(path) {
                 StagedChange::Excluded
             } else {
-                self.staged_read(path)
+                self.staged_read(path, &mut slots)
             };
             changes.insert(path.to_string(), change);
         }
@@ -1074,15 +1086,29 @@ impl IndexSet {
         }
         for path in admitted.difference(&before) {
             if !changes.contains_key(path) {
-                changes.insert(path.clone(), self.staged_read(path));
+                changes.insert(path.clone(), self.staged_read(path, &mut slots));
             }
         }
         StagedRefresh { changes }
     }
 
-    /// An admitted path's grams, read from the working tree.
-    fn staged_read(&self, path: &str) -> StagedChange {
-        StagedChange::Indexed(Overlay::extract(&self.root, path, self.extractor.as_ref()))
+    /// The budget covers grams retained until publication. The per-file read
+    /// limit still applies while extracting the next candidate.
+    fn staged_read(&self, path: &str, slots: &mut usize) -> StagedChange {
+        let Some(content) = Overlay::text(&self.root, path) else {
+            return StagedChange::Indexed(None);
+        };
+        if *slots == 0 {
+            return StagedChange::VerifyContent;
+        }
+        let hashes = Overlay::hashes(&content, self.extractor.as_ref());
+        if let Some(left) = slots.checked_sub(hashes.capacity()) {
+            *slots = left;
+            StagedChange::Indexed(Some(hashes))
+        } else {
+            *slots = 0;
+            StagedChange::VerifyContent
+        }
     }
 
     /// The fast half of [`IndexSet::refresh_files`]: store a staged batch in
@@ -1093,6 +1119,7 @@ impl IndexSet {
             match change {
                 StagedChange::Excluded => self.overlay.remove_file(&path),
                 StagedChange::Indexed(grams) => self.overlay.insert_extracted(&path, grams),
+                StagedChange::VerifyContent => self.overlay.verify_content(&path),
             }
         }
     }
@@ -1303,7 +1330,7 @@ impl IndexSet {
                 }
             }
         }
-        for p in self.overlay.files.keys() {
+        for p in self.overlay.files.keys().chain(&self.overlay.uncached) {
             paths.insert(p.clone());
         }
         paths.into_iter().collect()
@@ -1315,7 +1342,7 @@ impl IndexSet {
             covered_head: self.covered.clone(),
             base_files: self.base.file_count(),
             delta_files: self.delta.as_ref().map_or(0, Shard::file_count),
-            overlay_files: self.overlay.files.len(),
+            overlay_files: self.overlay.files.len() + self.overlay.uncached.len(),
             tombstones: self.delta_tombstones.len() + self.overlay.tombstones.len(),
         }
     }
@@ -2908,6 +2935,34 @@ mod tests {
         git(&dir, &["add", "."]);
         git(&dir, &["commit", "-qm", "one"]);
         guard
+    }
+
+    #[test]
+    fn over_budget_text_is_searchable_only_after_publication() {
+        let _cache = IsolatedCache::new("over_budget_text_is_searchable_only_after_publication");
+        let dir = ruled_repo("gram-budget");
+        let mut set = IndexSet::open_or_build(dir.path(), ex()).unwrap();
+        let path = "src/new.rs";
+        std::fs::write(dir.path().join(path), "fn added_after_refresh() {}\n").unwrap();
+        let staged = set.stage_refresh_with_budget(&[(path, false)], 1);
+        assert!(matches!(staged.changes[path], StagedChange::VerifyContent));
+        assert!(
+            set.search("added_after_refresh", None)
+                .unwrap()
+                .0
+                .is_empty()
+        );
+        set.apply_refresh(staged);
+        assert_eq!(set.search("added_after_refresh", None).unwrap().0.len(), 1);
+        assert!(set.paths().contains(&path.to_owned()));
+        assert!(set.overlay_paths().contains(path));
+        set.remove_file(path);
+        assert!(
+            set.search("added_after_refresh", None)
+                .unwrap()
+                .0
+                .is_empty()
+        );
     }
 
     /// The editing rhythm: one walk for the first batch, then batches of
