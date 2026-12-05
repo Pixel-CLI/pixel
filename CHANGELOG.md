@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.2] - 2026-12-05
+
+Pixel briefs now show the repository rules that determine how CI tests run and which files a deployment includes.
+
+### Highlights
+
+- For questions about test timeouts, retries, or dependency bans, the brief cites the settings in nextest or cargo-deny that answer the question.
+- For deployment questions, the brief shows tracked `.slugignore` rules alongside the paths the application reads at runtime. This makes it easier to spot a file that exists in Git but is missing from the deployed app.
+
+### Fixed
+- **arena:** Verify Codex's review of the installed Pixel hooks and compare each scored prompt's delivered brief with the multipart cache. The Docker arena can now run a brief-off control with Pixel installed. ([#1502](https://github.com/Pixel-CLI/pixel/pull/1502))
+- **daemon:** Stream graph extractions and bound text-index gram staging during large watcher updates. Readers see the batch in one publication, and edited files remain searchable after their gram sets leave the cache. ([#1499](https://github.com/Pixel-CLI/pixel/pull/1499))
+- **eval:** score the CI policy in nextest answers out of ten. Accept common retry and failure wording and omit the two points previously awarded for naming the configuration file and option. ([#1506](https://github.com/Pixel-CLI/pixel/pull/1506))
+- **daemon:** Keep byte-identical watcher updates out of the dirty text index so searches stay selective after an overflow. ([#1500](https://github.com/Pixel-CLI/pixel/pull/1500))
+- **brief:** Show the tracked `.slugignore` rules alongside runtime paths in deployment questions. ([#1508](https://github.com/Pixel-CLI/pixel/pull/1508))
+- **brief:** cite the tracked nextest profile settings for timeout and retry questions and cargo-deny's dependency bans for questions about duplicate versions or wildcards. ([#1504](https://github.com/Pixel-CLI/pixel/pull/1504))
+- **daemon:** Bound the writer backlog to eight waiting jobs during sustained filesystem churn. Fresh requests keep their place behind pending edits, and liveness probes can still answer while the queue is full. ([#1498](https://github.com/Pixel-CLI/pixel/pull/1498))
+
 ## [0.12.1] - 2026-12-05
 
 Pixel 0.12.1 brings the code graph to the searches agents already run, resolves Go calls through package names, and stops the metrics from claiming savings a plain `rg` would have given. Graphs with Go sources are rebuilt once.
