@@ -98,7 +98,7 @@ if [ "$REVIEWED_PIXEL_HOOKS" = "1" ] && [ -n "${ARENA_HOOK_REVIEW_CONFIG:-}" ]; 
 fi
 
 if [ "$REVIEWED_PIXEL_HOOKS" != "1" ] && [ " $ARMS " = " raw pixel " ]; then
-  echo "WARNING: live Pixel brief evidence is disabled; rerun with --review-pixel-hooks and a reviewed hook image" >&2
+  echo "WARNING: Pixel preflight only; use --review-pixel-hooks to verify live prompt delivery" >&2
 fi
 SKILL_PILOT=0
 if [ -n "$SKILL_CANDIDATE_DIR" ]; then
