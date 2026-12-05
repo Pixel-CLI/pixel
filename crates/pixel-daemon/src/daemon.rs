@@ -32,6 +32,8 @@ use crate::wire::{
 };
 
 mod readers;
+#[cfg(test)]
+mod writer_churn;
 
 pub use readers::ReadReplica;
 use readers::{Busy, READERS, Readers};
@@ -45,6 +47,13 @@ const TEMP_IDLE_TIMEOUT: Duration = Duration::from_secs(2 * 60);
 /// Maximum distinct paths retained between watcher drains. Beyond this, a
 /// full filesystem reconciliation is smaller and safer than keeping events.
 const MAX_WATCHER_PATHS: usize = 4096;
+/// At most eight waiting batches (32,768 paths), plus one being applied
+/// and one held by the dispatcher while it waits for a slot.
+const WRITER_QUEUE_CAPACITY: usize = 8;
+
+fn writer_channel() -> (mpsc::SyncSender<Job>, mpsc::Receiver<Job>) {
+    mpsc::sync_channel(WRITER_QUEUE_CAPACITY)
+}
 
 fn idle_timeout_for(root: &Path, configured: Duration, temp_dir: Option<&Path>) -> Duration {
     match temp_dir {
@@ -610,7 +619,7 @@ pub trait Corpus {
         self.handle(req)
     }
     /// The answer to `ping`, when it is the same for the whole life of the
-    /// corpus: the loop then answers `ping` itself, ahead of the writer's
+    /// corpus: the connection then answers `ping` itself, ahead of the writer's
     /// queue, so a liveness probe never waits behind a long request
     /// (default: `None`, the writer answers it).
     fn pong(&self) -> Option<Response> {
@@ -1143,7 +1152,7 @@ fn run_corpus_with(mut service: impl Corpus, register: Registrar) -> Result<(), 
 
     let (tx, rx) = mpsc::channel::<Msg>();
     let ingress = WatchIngress::new(root.clone(), tx.clone());
-    let (jobs_tx, jobs_rx) = mpsc::channel::<Job>();
+    let (jobs_tx, jobs_rx) = writer_channel();
     let busy = Arc::new(Busy::default());
     let replicas: Option<Vec<Box<dyn ReadReplica>>> =
         (0..READERS).map(|_| service.read_replica()).collect();
@@ -1184,7 +1193,7 @@ struct Lane {
     register: Registrar,
     watch_paths: Vec<PathBuf>,
     sweep_every: Option<Duration>,
-    /// The corpus's constant `ping` answer, given by the loop itself.
+    /// The corpus's constant `ping` answer for connection threads.
     pong: Option<Response>,
     tx: mpsc::Sender<Msg>,
     rx: mpsc::Receiver<Msg>,
@@ -1234,7 +1243,7 @@ impl Drop for WakeOnDrop {
 /// becomes a job in the writer's queue, in the order the loop makes it.
 struct Queued {
     root: PathBuf,
-    jobs: mpsc::Sender<Job>,
+    jobs: mpsc::SyncSender<Job>,
     /// What the writer holds, so the loop knows when a read may skip it.
     busy: Arc<Busy>,
     /// A send failed: the writer is gone and nothing will answer.
@@ -1242,7 +1251,7 @@ struct Queued {
 }
 
 impl Queued {
-    fn new(root: PathBuf, jobs: mpsc::Sender<Job>, busy: Arc<Busy>) -> Self {
+    fn new(root: PathBuf, jobs: mpsc::SyncSender<Job>, busy: Arc<Busy>) -> Self {
         Queued {
             root,
             jobs,
@@ -1272,7 +1281,7 @@ impl Queued {
         }
     }
 
-    /// Queue `req` without waiting: the writer sends the answer to `reply`.
+    /// Admit `req` in order. The writer sends the answer to `reply`.
     fn serve(&mut self, req: Request, reply: Reply) {
         self.send(Job::Serve(req, reply));
     }
@@ -1344,7 +1353,20 @@ fn run_loop(lane: Lane) {
     } = lane;
     let bound = socket_identity(&sock);
     let stop = Arc::new(AtomicBool::new(false));
-    let acceptor = spawn_acceptor(listener, tx.clone(), Arc::clone(&stop), root.clone());
+    let last_activity = Arc::new(Mutex::new(Instant::now()));
+    let ping = pong.map(|answer| {
+        Arc::new(FastPing {
+            answer,
+            last_activity: Arc::clone(&last_activity),
+        })
+    });
+    let acceptor = spawn_acceptor(
+        listener,
+        tx.clone(),
+        Arc::clone(&stop),
+        root.clone(),
+        ping.as_ref().map(Arc::downgrade),
+    );
 
     // Watcher: raw notify events into the channel; debounced below. It is
     // registered on its own thread so the loop answers from the first
@@ -1374,7 +1396,6 @@ fn run_loop(lane: Lane) {
     }
     drop(tx);
 
-    let mut last_activity = Instant::now();
     let mut shutdown = false;
     let mut next_sweep = sweep_every.map(|every| Instant::now() + every);
 
@@ -1389,7 +1410,9 @@ fn run_loop(lane: Lane) {
     while !shutdown && !service.gone {
         let now = Instant::now();
         let idle_left = idle_timeout
-            .checked_sub(now.duration_since(last_activity))
+            .checked_sub(now.saturating_duration_since(
+                *last_activity.lock().unwrap_or_else(PoisonError::into_inner),
+            ))
             .unwrap_or(Duration::ZERO);
         let timeout = match changes.flush_at {
             Some(at) => at.saturating_duration_since(now).min(idle_left),
@@ -1402,14 +1425,8 @@ fn run_loop(lane: Lane) {
         };
 
         match rx.recv_timeout(timeout.max(Duration::from_millis(1))) {
-            Ok(Msg::Request(Request::Ping, reply)) if pong.is_some() => {
-                // A liveness probe: answered here, never queued behind the
-                // writer, and it neither drains nor flushes the watcher.
-                last_activity = Instant::now();
-                let _ = reply.send(pong.clone().expect("guarded by is_some"));
-            }
             Ok(Msg::Request(req, reply)) => {
-                last_activity = Instant::now();
+                *last_activity.lock().unwrap_or_else(PoisonError::into_inner) = Instant::now();
                 // The watcher may have queued a mutation just before this
                 // request. Drain those events before the request so the
                 // first post-mutation read never sees the preceding
@@ -1461,15 +1478,8 @@ fn run_loop(lane: Lane) {
                     if shutdown {
                         continue;
                     }
-                    match (&req, &pong) {
-                        (Request::Ping, Some(pong)) => {
-                            let _ = reply.send(pong.clone());
-                        }
-                        _ => {
-                            shutdown = matches!(req, Request::Shutdown);
-                            service.route(&readers, req, reply);
-                        }
-                    }
+                    shutdown = matches!(req, Request::Shutdown);
+                    service.route(&readers, req, reply);
                 }
                 if failed {
                     break;
@@ -1524,7 +1534,12 @@ fn run_loop(lane: Lane) {
             next_sweep = Some(Instant::now() + every);
         }
 
-        if last_activity.elapsed() >= idle_timeout {
+        if last_activity
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .elapsed()
+            >= idle_timeout
+        {
             eprintln!("pixel daemon: idle timeout, exiting");
             break;
         }
@@ -1540,6 +1555,7 @@ fn run_loop(lane: Lane) {
     // Closing the queue lets the writer finish the jobs already in it, the
     // request in flight included, then return. Requests still in `rx` are
     // dropped with it: their connections learn nothing will answer.
+    drop(ping);
     drop(service);
     drop(readers);
     drop(rx);
@@ -1604,6 +1620,7 @@ fn spawn_acceptor(
     tx: mpsc::Sender<Msg>,
     stop: Arc<AtomicBool>,
     root: PathBuf,
+    ping: Option<std::sync::Weak<FastPing>>,
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         let slots = Arc::new(Slots::new(MAX_CONN_THREADS));
@@ -1619,6 +1636,7 @@ fn spawn_acceptor(
             let mut forward = Forward {
                 root: root.clone(),
                 tx: tx.clone(),
+                ping: ping.clone(),
             };
             // The service call happens on the loop, not here: this thread
             // only frames a request and waits, so its stack stays shallow.
@@ -1674,9 +1692,16 @@ impl Drop for Slot {
     }
 }
 
+/// Liveness remains independent of writer admission even when the FIFO is full.
+struct FastPing {
+    answer: Response,
+    last_activity: Arc<Mutex<Instant>>,
+}
+
 /// A connection thread's corpus: each request goes to the loop, which queues
 /// it for the writer, and the answer comes back on its own channel.
 struct Forward {
+    ping: Option<std::sync::Weak<FastPing>>,
     root: PathBuf,
     tx: mpsc::Sender<Msg>,
 }
@@ -1691,6 +1716,15 @@ impl Corpus for Forward {
     }
 
     fn handle_by(&mut self, req: Request, deadline_unix_ms: Option<u64>) -> Response {
+        if matches!(req, Request::Ping)
+            && let Some(ping) = self.ping.as_ref().and_then(std::sync::Weak::upgrade)
+        {
+            *ping
+                .last_activity
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Instant::now();
+            return ping.answer.clone();
+        }
         let op = req.op_name();
         let (reply, answer) = mpsc::channel();
         let reply = Reply::new(reply, deadline_unix_ms);
@@ -2325,7 +2359,7 @@ mod tests {
         let listener = UnixListener::bind(&sock).unwrap();
         let (tx, rx) = mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
-        let acceptor = spawn_acceptor(listener, tx, Arc::clone(&stop), root.clone());
+        let acceptor = spawn_acceptor(listener, tx, Arc::clone(&stop), root.clone(), None);
 
         let mut client = UnixStream::connect(&sock).unwrap();
         writeln!(client, "{}", serde_json::to_string(&Request::Ping).unwrap()).unwrap();
@@ -2750,7 +2784,7 @@ mod tests {
         let listener = UnixListener::bind(&sock).unwrap();
         let (tx, _rx) = mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
-        let acceptor = spawn_acceptor(listener, tx, Arc::clone(&stop), root.clone());
+        let acceptor = spawn_acceptor(listener, tx, Arc::clone(&stop), root.clone(), None);
         let bound = socket_identity(&sock);
         std::fs::remove_file(&sock).unwrap();
 
@@ -2770,7 +2804,7 @@ mod tests {
         let listener = UnixListener::bind(&sock).unwrap();
         let (tx, _rx) = mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
-        let acceptor = spawn_acceptor(listener, tx, Arc::clone(&stop), root.clone());
+        let acceptor = spawn_acceptor(listener, tx, Arc::clone(&stop), root.clone(), None);
         let bound = socket_identity(&sock);
         std::fs::remove_file(&sock).unwrap();
         let _other_daemon = UnixListener::bind(&sock).unwrap();
@@ -4461,12 +4495,38 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// Full admission leaves the next request behind all previously accepted
+    /// watcher updates. Freeing a slot must admit it without losing a batch.
+    #[test]
+    fn full_writer_fifo_preserves_the_request_barrier() {
+        let (tx, rx) = writer_channel();
+        let busy = Arc::new(Busy::default());
+        let mut queued = Queued::new("/repo".into(), tx, Arc::clone(&busy));
+        for n in 0..WRITER_QUEUE_CAPACITY {
+            queued.apply_change(&PathBuf::from(format!("/repo/{n}.rs")), false);
+        }
+        assert!(matches!(
+            queued.jobs.try_send(Job::Sweep),
+            Err(mpsc::TrySendError::Full(Job::Sweep))
+        ));
+        let client = std::thread::spawn(move || queued.handle(Request::Status {}));
+        let log = Arc::new(Mutex::new(Vec::new()));
+        run_writer(&mut LogCorpus(Arc::clone(&log)), &rx, &busy);
+        assert!(client.join().unwrap().ok);
+        let mut expected: Vec<_> = (0..WRITER_QUEUE_CAPACITY)
+            .map(|n| format!("apply /repo/{n}.rs false"))
+            .collect();
+        expected.push("handle status".into());
+        assert_eq!(*log.lock().unwrap(), expected);
+        assert!(busy.behind().is_none());
+    }
+
     /// Every callback the loop makes reaches the writer as a job, in the
     /// order it was made, and the writer runs them in that order: a watcher
     /// batch queued before a request is applied before it is answered.
     #[test]
     fn queued_callbacks_should_reach_the_writer_in_order() {
-        let (jobs_tx, jobs_rx) = mpsc::channel();
+        let (jobs_tx, jobs_rx) = writer_channel();
         let mut queued = Queued::new(PathBuf::from("/repo"), jobs_tx, Arc::default());
         let (reply, answer) = mpsc::channel();
         queued.git_moved();
@@ -4540,7 +4600,7 @@ mod tests {
     /// and a waiting `handle` answers with a failure instead of hanging.
     #[test]
     fn queued_should_notice_a_writer_that_is_gone() {
-        let (jobs_tx, jobs_rx) = mpsc::channel();
+        let (jobs_tx, jobs_rx) = writer_channel();
         let mut queued = Queued::new(PathBuf::from("/repo"), jobs_tx, Arc::default());
         queued.sweep();
         assert!(!queued.gone, "a live writer is not gone");
@@ -4561,6 +4621,7 @@ mod tests {
     fn forward_should_answer_shutting_down_when_the_loop_is_gone() {
         let (tx, rx) = mpsc::channel();
         let mut forward = Forward {
+            ping: None,
             root: PathBuf::from("/repo"),
             tx,
         };

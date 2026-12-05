@@ -342,7 +342,7 @@ the debounced batch ahead of the requests that follow it, so the writer
 still serves everything in arrival order. Shutdown and idle exit close the
 queue and wait for the writer to finish what it holds. A corpus whose `ping`
 answer never changes gives it through `Corpus::pong` (the repository and
-recall services do): the loop answers `ping` itself, so a liveness probe
+recall services do): the connection thread answers `ping` directly, so a liveness probe
 never waits behind a long request. While the writer is busy, a read-plane
 request (`plane::plane`: `search`, `targets`, `resolve`, `impact`, `meaning`)
 goes to one of `READERS` (2) reader threads, each holding a
@@ -383,9 +383,11 @@ retained paths and the loop's debounce buffer at `MAX_WATCHER_PATHS` (4,096);
 the ingress sends one loop wake while a batch is pending. A backend rescan
 signal or overflow at either buffer discards pending deltas, reconciles the
 corpus from its authoritative sources, and repairs pruned directory watches;
-events arriving during the rescan form the next batch. These caps cover the
-pre-writer path buffers; the shared ordered writer-job queue remains a separate
-queue with its existing semantics.
+events arriving during the rescan form the next batch. The ordered writer FIFO holds up to eight waiting jobs, plus
+one running and one awaiting admission on the loop. At capacity the loop
+waits for a slot. Watcher ingress continues coalescing during that wait.
+Fresh reads stay behind preceding batches. Replica admission can also wait
+for a slot in this case, while constant ping replies bypass the loop.
 
 The `meaning` resident index considers at most `RESIDENT_MAX_FILES` files
 and admits them in deterministic path order under `RESIDENT_MAX_BYTES`
