@@ -64,43 +64,57 @@ hooks untrusted: static context parity alone cannot establish hook delivery.
 `--assert-context-parity` additionally expects no Pixel calls and is intended
 for generic-question abstention controls.
 
-Every Pixel arm now runs a deterministic preflight after setup. It sends a
-fixed Codex `UserPromptSubmit` payload through `pixel run-hook prompt-submit`
-and requires a non-empty valid response. The result is saved as
-`pixel-brief-hook-<rep>.json`; `response_valid` is the pass/fail check and the
-receipt stores only context type, size, and hash, not the prompt. A valid
-prompt hook can return either `[PIXEL:BRIEF]` or `[PIXEL:EXECUTION_ROUTE]`;
-those are distinct context shapes and neither is inferred from a scenario name.
-The runner also prints the full returned context between explicit begin/end
-markers during preflight and after a live watched submission.
-Native-default installs intentionally do not register this retrieval hook.
-Use `--review-pixel-hooks` with a reviewed hook image to require the live
-Codex `UserPromptSubmit` wrapper receipt (`pixel-hook-<rep>.jsonl`) with a
-valid, forwarded, non-empty context.
-The default setup runs `pixel prepare-repo --no-daemon` so the brief gate sees
-the repository's Pixel shard before Codex starts.
+Every Pixel arm preflights a fixed question directly through
+`pixel run-hook task-event --provider codex --event prompt-submit` after
+preparing the graph. The `pixel-brief-hook-<rep>.json` receipt describes this
+command's response. Only the reviewed experiment verifies what a scored
+`codex exec` session receives.
 
-### Explicit reviewed-hook experiment
+### Reviewed prompt hooks in Docker
 
-The default run keeps Pixel retrieval routing native and does not bypass Codex
-hook trust. For a disposable raw/Pixel pair that intentionally exercises
-Pixel's Codex prompt hook, add `--review-pixel-hooks`. This flag only audits and
-records delivery; it does not enable experimental caller facts. Both containers
-must finish the audit before either model starts: raw must have no hooks; Pixel
-must have exactly the 11 known Pixel Codex commands under
-`/root/.codex/hooks.json`; project/global foreign hooks and plugin hook
-declarations stop the pair. Only after both audits pass does the visible Pixel
-Codex session answer the normal hook-review dialog with `Trust all and
-continue`, confirms that the dialog disappeared, and only then submits the
-scenario prompt. The runner never passes Codex's hook-trust bypass flag. The
-Pixel prompt-hook wrapper records its validated `UserPromptSubmit`
-response, emitted context status and hook stderr in
-`pixel-hook-<rep>.jsonl`; task stderr is retained as
-`<arm>-<task>-<rep>.stderr`. Neither receipt stores prompt input or auth. A
-receipt proves only that context text was returned and forwarded by the hook;
-it does not prove the model used it. Reviewed-hook mode is limited to one task
-per run so the receipt corresponds to the selected scenario; the harness marks
-the Pixel result failed if that task produces no valid hook response.
+Review the hooks once using the same immutable Pixel image that will run the
+experiment. Use an empty, dedicated review home and the snapshot's normal
+container path. From Codex, open `/hooks`, inspect the installed Pixel hooks,
+approve them and exit. The config must come from this Docker installation:
+Codex binds review to the hook source and command. A changed installation
+needs a fresh review.
+
+```bash
+review_home=$(mktemp -d "$HOME/pixel-arena-review.XXXXXXXX")
+docker run --rm -it --entrypoint sh -w /repo \
+  -v "$REPO_SNAPSHOT:/repo:ro" -v "$review_home:/root/.codex" \
+  -v "$HOME/.codex/auth.json:/root/.codex/auth.json:ro" "$PIXEL_ARENA_IMAGE" \
+  -c 'pixel setup && exec codex'
+export ARENA_HOOK_REVIEW_CONFIG="$review_home/config.toml"
+```
+
+The runner mounts that operator-created config read-only in the scored Pixel
+container. An image already reviewed at the same path can omit the mount.
+The audit checks the installed event names and literal commands, including
+the three ordered prompt parts and the metrics hook. It then asks the
+container's Codex `hooks/list` for the effective commands and their enabled
+and trusted state. Scored executions use the original installed hook file.
+
+To compare the brief alone, keep the same Pixel image, snapshot, tasks, model
+and effort in both runs. The OFF control uses Pixel's `PIXEL_BRIEF=0` switch
+during the scored turns. All other installed hooks remain enabled.
+
+```bash
+export PIXEL_IMAGE_SOURCE=existing CODEX_MODEL=gpt-5.6-terra CODEX_EFFORT=medium
+tasks="ab-concept-graph-freshness ab-concept-output-cap ab-explain-daemon-route ab-config-nextest"
+for brief in 0 1; do
+  ARENA_PIXEL_BRIEF=$brief bash eval/arena.sh --arms pixel --review-pixel-hooks \
+    --tasks "$tasks" --reps 2 --results-dir "$HOME/arena-brief-$brief"
+done
+```
+
+Each `pixel-<task>-<rep>-delivery.json` identifies the scored thread and hashes
+the exact user prompt. ON requires its complete cached brief in developer
+messages after the prompt and before any model answer or tool call. OFF
+requires an empty prompt-specific cache from the installed hook and zero
+delivered brief heads. A failed delivery invalidates the run. The receipt
+contains hashes and counts; the model-facing text stays in the rollout.
+The ordinary raw-versus-Pixel comparison also accepts `--review-pixel-hooks`.
 
 ### Skill-only pilot
 

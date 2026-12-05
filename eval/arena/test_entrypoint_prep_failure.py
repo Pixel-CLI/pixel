@@ -58,7 +58,7 @@ class PrepFailureStopsCodexTest(unittest.TestCase):
             self.assertFalse(codex_called.exists())
 
     def test_failed_pixel_setup_stops_before_codex(self):
-        self.assert_prep_failure_stops_codex(fail_command="install", expected_rc=41)
+        self.assert_prep_failure_stops_codex(fail_command="setup", expected_rc=41)
 
     def test_failed_pixel_index_stops_before_codex(self):
         self.assert_prep_failure_stops_codex(

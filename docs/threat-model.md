@@ -465,6 +465,13 @@ sandbox.
 The selected endpoint receives the benchmark's source context. CLI-reported
 model names do not attest the gateway's underlying implementation.
 
+The reviewed Docker Codex arena mounts a dedicated, operator-reviewed
+`config.toml` read-only. The scored container checks its effective hooks with
+Codex before executing a task. The allowlist binds each event to the literal
+installed command. Reviewed mode leaves the commands untouched so a prior
+approval cannot be reused for a different wrapper. Its per-prompt receipt
+retains a thread ID, hashes and byte counts.
+
 ### 3.12 Plugins (B1, B2)
 
 `pixel <name> [args…]`, for a name the core binary does not have, runs a

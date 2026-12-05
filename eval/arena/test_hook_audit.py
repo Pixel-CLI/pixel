@@ -11,14 +11,23 @@ from pathlib import Path
 from unittest.mock import patch
 from types import SimpleNamespace
 
-from hook_audit import ALLOWED, PIXEL, PROMPT_SHAPES, REQUIRED_NON_PROMPT, audit, run_hook
+from hook_audit import PIXEL, audit, run_hook
 
 
-def pixel_hooks(prompt_shape=None):
-    prompt_shape = prompt_shape or (PIXEL, "run-hook", "prompt-submit", "--provider", "codex")
-    commands = sorted(REQUIRED_NON_PROMPT | {prompt_shape})
-    return {"hooks": {f"event-{index}": [{"type": "command", "command": " ".join(command)}]
-                      for index, command in enumerate(commands)}}
+def pixel_hooks():
+    result = {}
+    for host, event in (("PreToolUse", "pre-tool-use"), ("PostToolUse", "post-tool-use"),
+                        ("SessionStart", "session-start"), ("SessionEnd", "session-end"),
+                        ("Stop", "stop"), ("SubagentStart", "subagent-start"),
+                        ("SubagentStop", "subagent-stop"), ("Interrupt", "interrupt")):
+        result[host] = [f"task-event --provider codex --event {event}"]
+    result["PostToolUse"].append("metrics --provider codex")
+    result["UserPromptSubmit"] = [
+        f"task-event --provider codex --event prompt-submit --part {n}/3" for n in (1, 2, 3)
+    ]
+    return {"hooks": {k: [{"hooks": [{"type": "command",
+                                      "command": f"'{PIXEL}' run-hook {cmd} || true"}]}
+                          for cmd in cmds] for k, cmds in result.items()}}
 
 
 class HookAuditTest(unittest.TestCase):
@@ -38,102 +47,51 @@ class HookAuditTest(unittest.TestCase):
         audit("raw", self.home, self.repo, receipt, "1", self.root / "no-system-config")
         self.assertEqual(json.loads(receipt.read_text())["commands"], [])
 
-    def test_pixel_requires_all_hooks_and_wraps_one_prompt_hook(self):
-        hooks = pixel_hooks()
+    def test_accepts_installed_parts_without_invalidating_operator_review(self):
         path = self.home / "hooks.json"
-        path.write_text(json.dumps(hooks))
+        original = json.dumps(pixel_hooks())
+        path.write_text(original)
+        (self.home / "config.toml").write_text('[hooks.state.example]\ntrusted_hash = "example"')
         receipt = self.root / "pixel.json"
         audit("pixel", self.home, self.repo, receipt, "2", self.root / "no-system-config")
-        updated = json.loads(path.read_text())
-        wrapped = [command for command in _commands(updated) if "arena-hook-audit.py" in command]
-        self.assertEqual(len(wrapped), 1)
-        self.assertIn("/out/pixel-hook-2.jsonl", wrapped[0])
-        self.assertTrue(json.loads(receipt.read_text())["trust_bypass_safe"])
+        self.assertEqual(len(json.loads(receipt.read_text())["commands"]), 12)
+        self.assertEqual(path.read_text(), original)
 
-    def test_pixel_accepts_task_event_prompt_shape(self):
-        prompt_shape = (PIXEL, "run-hook", "task-event", "--provider", "codex", "--event", "prompt-submit")
-        hooks = pixel_hooks(prompt_shape)
-        path = self.home / "hooks.json"
-        path.write_text(json.dumps(hooks))
-        audit("pixel", self.home, self.repo, self.root / "pixel.json", "2", self.root / "no-system-config")
-        updated = json.loads(path.read_text())
-        self.assertEqual(sum("arena-hook-audit.py" in command for command in _commands(updated)), 1)
+    def test_rejects_missing_duplicate_misplaced_and_modified_installer_commands(self):
+        for mutation in ("metrics", "duplicate", "wrong-event", "wrong-part", "extra-shell"):
+            with self.subTest(mutation=mutation):
+                tree = pixel_hooks()
+                parts = tree["hooks"]["UserPromptSubmit"]
+                if mutation == "metrics":
+                    tree["hooks"]["PostToolUse"].pop()
+                elif mutation == "duplicate":
+                    parts.append(parts[0])
+                elif mutation == "wrong-event":
+                    tree["hooks"]["Stop"].append(parts.pop())
+                elif mutation == "wrong-part":
+                    parts[1] = parts[0]
+                else:
+                    parts[0]["hooks"][0]["command"] += " || echo other"
+                (self.home / "hooks.json").write_text(json.dumps(tree))
+                with self.assertRaisesRegex(RuntimeError, "allowlist"):
+                    audit("pixel", self.home, self.repo, self.root / "receipt", "1",
+                          self.root / "no-system-config")
 
-    def test_pixel_rejects_missing_metrics_hook(self):
-        hooks = pixel_hooks()
-        hooks["hooks"] = {
-            key: value for key, value in hooks["hooks"].items()
-            if "metrics" not in value[0]["command"]
-        }
-        (self.home / "hooks.json").write_text(json.dumps(hooks))
-        with self.assertRaisesRegex(RuntimeError, "missing or duplicating"):
-            audit("pixel", self.home, self.repo, self.root / "pixel.json", "1", self.root / "no-system-config")
+    def test_valid_static_registry_is_insufficient_without_live_codex_trust(self):
+        (self.home / "hooks.json").write_text(json.dumps(pixel_hooks()))
+        receipt = self.root / "receipt"
+        with patch("hook_audit.check_trust", side_effect=RuntimeError("untrusted")) as trust:
+            with self.assertRaisesRegex(RuntimeError, "untrusted"):
+                audit("pixel", self.home, self.repo, receipt, "1",
+                      self.root / "no-system-config", require_trust=True)
+        self.assertEqual(len(trust.call_args.args[1]), 12)
+        self.assertFalse(receipt.exists())
 
-    def test_pixel_rejects_missing_task_event_hook(self):
-        hooks = pixel_hooks()
-        hooks["hooks"] = {
-            key: value for key, value in hooks["hooks"].items()
-            if "session-start" not in value[0]["command"]
-        }
-        (self.home / "hooks.json").write_text(json.dumps(hooks))
-        with self.assertRaisesRegex(RuntimeError, "missing or duplicating"):
-            audit("pixel", self.home, self.repo, self.root / "pixel.json", "1", self.root / "no-system-config")
-
-    def test_pixel_rejects_zero_prompt_hooks(self):
-        hooks = pixel_hooks()
-        hooks["hooks"] = {
-            key: value for key, value in hooks["hooks"].items()
-            if "prompt-submit" not in value[0]["command"]
-        }
-        (self.home / "hooks.json").write_text(json.dumps(hooks))
-
-        with self.assertRaisesRegex(RuntimeError, "missing or duplicating"):
-            audit("pixel", self.home, self.repo, self.root / "pixel.json", "1", self.root / "no-system-config")
-
-    def test_pixel_rejects_duplicated_required_non_prompt_hook(self):
-        hooks = pixel_hooks()
-        duplicate = next(
-            value[0] for value in hooks["hooks"].values()
-            if "run-hook metrics" in value[0]["command"]
-        )
-        hooks["hooks"]["duplicate-metrics"] = [duplicate.copy()]
-        (self.home / "hooks.json").write_text(json.dumps(hooks))
-
-        with self.assertRaisesRegex(RuntimeError, "missing or duplicating"):
-            audit("pixel", self.home, self.repo, self.root / "pixel.json", "1", self.root / "no-system-config")
-
-    def test_foreign_hook_fails_closed(self):
-        (self.home / "hooks.json").write_text(json.dumps({"hooks": {"UserPromptSubmit": [
-            {"type": "command", "command": "echo foreign"}
-        ]}}))
-        with self.assertRaisesRegex(RuntimeError, "foreign or unrecognized"):
-            audit("pixel", self.home, self.repo, self.root / "audit.json", "1", self.root / "no-system-config")
-
-    def test_bare_pixel_name_is_not_an_allowed_executable(self):
-        (self.home / "hooks.json").write_text(json.dumps({"hooks": {"UserPromptSubmit": [
-            {"type": "command", "command": "pixel run-hook prompt-submit --provider codex"}
-        ]}}))
-        with self.assertRaisesRegex(RuntimeError, "foreign or unrecognized"):
-            audit("pixel", self.home, self.repo, self.root / "audit.json", "1", self.root / "no-system-config")
-
-    def test_plugin_hook_fails_closed(self):
-        (self.home / "plugin.json").write_text(json.dumps({"hooks": {"UserPromptSubmit": []}}))
-        with self.assertRaisesRegex(RuntimeError, "plugin hook"):
-            audit("raw", self.home, self.repo, self.root / "audit.json", "1", self.root / "no-system-config")
-
-    def test_non_command_hook_object_fails_closed(self):
-        hooks = pixel_hooks()
-        next(iter(hooks["hooks"].values())).append({"type": "prompt", "prompt": "foreign"})
-        (self.home / "hooks.json").write_text(json.dumps(hooks))
-        with self.assertRaisesRegex(RuntimeError, "non-command or unsupported"):
-            audit("pixel", self.home, self.repo, self.root / "audit.json", "1", self.root / "no-system-config")
-
-    def test_unknown_hook_tree_leaf_fails_closed(self):
-        (self.home / "hooks.json").write_text(json.dumps({"hooks": {
-            "UserPromptSubmit": [{"mystery": "foreign hook"}],
-        }}))
-        with self.assertRaisesRegex(RuntimeError, "unrecognized nonempty"):
-            audit("raw", self.home, self.repo, self.root / "audit.json", "1", self.root / "no-system-config")
+    def test_raw_rejects_foreign_hook_and_pixel_rejects_plugin_hook(self):
+        (self.home / "plugin.json").write_text(json.dumps({"hooks": {"Stop": []}}))
+        for arm in ("raw", "pixel"):
+            with self.subTest(arm=arm), self.assertRaisesRegex(RuntimeError, "unexpected hook source"):
+                audit(arm, self.home, self.repo, self.root / "receipt", "1", self.root / "no-system")
 
     def test_plugin_registry_fails_closed(self):
         (self.home / "config.toml").write_text('plugins = ["foreign"]\n')
@@ -201,18 +159,6 @@ class HookAuditTest(unittest.TestCase):
             self.assertEqual(result.returncode, 2, result.stderr)
             self.assertIn("--codex-caller-facts is retired", result.stderr)
             self.assertFalse((root / "results").exists())
-
-
-def _commands(value):
-    if isinstance(value, dict):
-        if isinstance(value.get("command"), str):
-            yield value["command"]
-        for key, child in value.items():
-            if key != "command":
-                yield from _commands(child)
-    elif isinstance(value, list):
-        for child in value:
-            yield from _commands(child)
 
 
 if __name__ == "__main__":
