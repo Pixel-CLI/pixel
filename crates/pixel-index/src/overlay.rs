@@ -22,6 +22,8 @@ pub const MAX_TOMBSTONES: usize = 5000;
 pub struct Overlay {
     /// rel path -> deduped gram hash set (from the working-tree content).
     pub files: HashMap<String, HashSet<u64>>,
+    /// Dirty paths displaced from the gram cache still need content verification.
+    pub(crate) uncached: HashSet<String>,
     /// rel paths whose base/delta entries are stale (modified or deleted).
     pub tombstones: HashSet<String>,
 }
@@ -47,14 +49,28 @@ impl Overlay {
         rel_path: &str,
         extractor: &dyn GramExtractor,
     ) -> Option<HashSet<u64>> {
+        Self::text(root, rel_path).map(|content| Self::hashes(&content, extractor))
+    }
+
+    pub(crate) fn text(root: &Path, rel_path: &str) -> Option<Vec<u8>> {
         let content = read_regular_bounded(&root.join(rel_path), MAX_FILE_BYTES).ok()?;
         // Binary sniff: NUL in the first 8KiB (same policy as the builder).
         if content[..content.len().min(8192)].contains(&0) {
             return None;
         }
+        Some(content)
+    }
+
+    pub(crate) fn hashes(content: &[u8], extractor: &dyn GramExtractor) -> HashSet<u64> {
         let mut hits = Vec::new();
-        extractor.grams(&content, &mut hits);
-        Some(hits.iter().map(|h| h.hash).collect())
+        extractor.grams(content, &mut hits);
+        // Reserve for distinct grams as they arrive. A repeated gram can occur
+        // thousands of times in one source.
+        let mut hashes = HashSet::new();
+        for hit in hits {
+            hashes.insert(hit.hash);
+        }
+        hashes
     }
 
     /// Store what [`Overlay::extract`] read for `rel_path`: tombstone its
@@ -64,6 +80,7 @@ impl Overlay {
             self.tombstones.clear();
         }
         self.tombstones.insert(rel_path.to_string());
+        self.uncached.remove(rel_path);
         let Some(hashes) = grams else {
             self.files.remove(rel_path);
             return;
@@ -73,12 +90,20 @@ impl Overlay {
             && let Some(old_key) = self.files.keys().next().cloned()
         {
             self.files.remove(&old_key);
+            self.uncached.insert(old_key);
         }
         self.files.insert(rel_path.to_string(), hashes);
     }
 
+    /// Keep a live, admitted path as a search candidate without caching grams.
+    pub(crate) fn verify_content(&mut self, rel_path: &str) {
+        self.insert_extracted(rel_path, None);
+        self.uncached.insert(rel_path.to_string());
+    }
+
     /// Tombstone a deleted file everywhere.
     pub fn remove_file(&mut self, rel_path: &str) {
+        self.uncached.remove(rel_path);
         self.files.remove(rel_path);
         self.tombstones.insert(rel_path.to_string());
     }
@@ -89,6 +114,7 @@ impl Overlay {
             .iter()
             .filter(|(_, set)| eval(query, set))
             .map(|(path, _)| path.as_str())
+            .chain(self.uncached.iter().map(String::as_str))
             .collect()
     }
 }
