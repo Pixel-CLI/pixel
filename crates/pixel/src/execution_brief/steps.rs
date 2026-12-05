@@ -72,6 +72,7 @@ register!(
     cand_k_commit_patch,
     rank_blocks,
     config_registry,
+    runtime_packaging,
     cand_j_callers,
     cand_k_code_sites,
     error_origin,
