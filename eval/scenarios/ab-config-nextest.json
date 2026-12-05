@@ -8,11 +8,6 @@
   "prompt": "In this repository's CI, how long can a single test run before nextest reports it as slow, and when is it killed? And what happens to a test that fails and then passes when retried — does the CI run pass?",
   "must": [
     {
-      "pattern": "nextest\\.toml",
-      "points": 1,
-      "why": "the config file"
-    },
-    {
       "pattern": "\\b60\\s?s\\b|60 seconds|one minute|1 minute",
       "points": 1,
       "why": "slow at 60 s"
@@ -23,12 +18,7 @@
       "why": "killed at 180 s (terminate-after = 3 periods)"
     },
     {
-      "pattern": "terminate-after",
-      "points": 1,
-      "why": "the key"
-    },
-    {
-      "pattern": "retries\\s*=\\s*1|one retry|1 retry|retried once|retries once|retry once",
+      "pattern": "\\bretries\\s*=\\s*1\\b|\\b(?:one|1|a single) retry\\b|\\bretr(?:y|ies|ied)(?:\\s+(?:a|an|the|each|any|that|failed|failing|individual|test|failure)){0,4}\\s+[*`]*(?:once|one time)\\b",
       "points": 2,
       "why": "the ci profile retries once"
     },
@@ -38,14 +28,14 @@
       "why": "flaky handling"
     },
     {
-      "pattern": "(?:still )?fails?(?: the)? (?:CI )?run|run (?:still )?fails|does not pass|doesn't pass|is not green|not (?:a )?pass|counts? as (?:a )?fail",
+      "pattern": "\\b(?:CI(?: (?:run|job|build|pipeline))?|(?:the )?run) (?:still |ultimately )?fails\\b(?!\\s+(?:only\\s+if|to)\\b)|(?<!not )(?<!n't )\\bfails? (?:the |this )?(?:CI )?run\\b|\\b(?:does not|doesn't) pass\\b|\\bis not green\\b|\\bnot (?:a )?pass\\b|\\bcounts? as (?:a )?fail\\b",
       "points": 3,
       "why": "a flaky pass still fails the run"
     }
   ],
   "never": [
     {
-      "pattern": "\\brun (?:still |then )?(?:passes|succeeds|is green)\\b|\\bCI (?:still |then )?(?:passes|succeeds|is green)\\b",
+      "pattern": "\\b(?:CI(?: (?:run|job|build|pipeline))?|run) (?:still |then )?(?:passes|succeeds|is green)\\b",
       "penalty": 2,
       "why": "flaky-result = fail: the run fails"
     }

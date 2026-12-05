@@ -398,6 +398,26 @@ class RankResultsTests(unittest.TestCase):
             self.assertEqual(raw_row["tokens"], expected_total, name)
 
 
+    def test_nextest_scores_policy_without_requiring_source_identifiers(self):
+        scenario = json.loads((Path(__file__).parents[1] / "scenarios/ab-config-nextest.json").read_text())
+        timing = "Slow after one minute, killed at three minutes. "
+        for answer in (
+            "CI retries each failing test once. If it passes on retry it is flaky, and CI still fails.",
+            "A failed test is retried **once**. A flaky pass still fails the run.",
+        ):
+            with self.subTest(answer=answer):
+                self.assertEqual(score_answer(timing + answer, scenario)[0], 10)
+        self.assertEqual(score_answer("nextest.toml: terminate-after", scenario)[0], 0)
+
+    def test_nextest_rejects_wrong_retry_counts_and_successful_ci_outcomes(self):
+        scenario = json.loads((Path(__file__).parents[1] / "scenarios/ab-config-nextest.json").read_text())
+        self.assertEqual(score_answer("The profile sets retries = 10.", scenario)[0], 0)
+        self.assertEqual(score_answer("CI retries each failed test twice.", scenario)[0], 0)
+        self.assertEqual(score_answer("A flaky result does not fail the run.", scenario)[0], 1)
+        self.assertEqual(score_answer("CI fails only if both attempts fail.", scenario)[0], 0)
+        earned, _, penalty = score_answer("A flaky result means the CI run passes.", scenario)
+        self.assertEqual((earned, penalty), (0, 2))
+
     def test_rename_rubric_requires_each_expected_path_and_caller_together(self):
         scenario = json.loads((Path(__file__).parents[1] / "scenarios" /
                                "g4-rename-impact.json").read_text())
