@@ -12,6 +12,9 @@ seconds and would have caught the case beside it.
   quoted as "my branch merged with #207" while it belonged to an unrelated
   pull request — one adding a `classify` command, still in review — and the
   conclusion drawn from it ("the gate passes now, nothing to do") was false.
+- **Check a rubric miss against the answer before tuning the brief.** Replay
+  saved ON and OFF answers with both rubrics to isolate a grader change.
+  Verified 2026-12: nextest's 5/12 answer gave the correct CI policy.
 - **Report the number, never the colour.** "Mutants is green" is not a
   result; "107 tested, 79 caught, 28 unviable, 0 missed, verdict `tested`"
   is. A gate can pass having tested nothing at all — `scripts/ci/mutants-gate.py`

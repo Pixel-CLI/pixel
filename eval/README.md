@@ -30,6 +30,10 @@ with no pixel guidance at all.
 - `fixtures/` — offline stand-ins for `claude`, `codex` and `pixel`;
   `scripts/test-agent-ab-harness.py` drives the whole pipeline with them.
 
+The nextest question awards 10 points for the policy in the answer. Older
+runs used 12 points, including two for source identifiers. To compare runs
+across this change, score their saved answers with the same rubric.
+
 ## Arms
 
 | arm | hooks | AGENTS.md block | session-start payload | pixel binary + `.pixel` index |
