@@ -1899,6 +1899,12 @@ fn write_rows_with(
 ) -> Result<(), BoxErr> {
     let walled = mvp_adapter::rust_is_walled(store)?;
     let hybrid = ruby_switch::is_hybrid(store)?;
+    // A native graph with no changed inputs keeps its symbol IDs and
+    // cached analyses. The caller still checks and publishes freshness.
+    // The Rust and Ruby sidecar merges have independent inputs to refresh.
+    if files.is_empty() && !walled && !hybrid {
+        return Ok(());
+    }
     std::thread::scope(|scope| {
         let mut pending = (walled || hybrid).then(|| scope.spawn(move || refresh(root, walled)));
         let mut refreshed = || {
@@ -1973,6 +1979,46 @@ fn write_rows_in(
                 .filter(|path| !staged.contains(path.as_str())),
         );
     }
+    // Imports depend on the whole path set: a new target.ts can take
+    // precedence over target.js even if the importer and its old target
+    // are byte-identical. Stage only importers whose binding changed so
+    // their call and reference sites are decided with the new binding.
+    let extracted_paths: HashSet<&str> = st.extracted.iter().map(|e| e.rel.as_str()).collect();
+    let paths_changed = files
+        .iter()
+        .any(|&(rel, _)| known_before.contains(rel) != extracted_paths.contains(rel));
+    let ruby_inputs = files.iter().any(|&(rel, _)| {
+        ruby_projects::is_manifest(rel) || lang_of(rel) == Some("ruby") || is_binstub_candidate(rel)
+    });
+    if paths_changed || ruby_inputs {
+        let paths: Vec<String> = known_before
+            .iter()
+            .filter(|path| !staged.contains(path.as_str()))
+            .cloned()
+            .chain(st.extracted.iter().map(|e| e.rel.clone()))
+            .collect();
+        let projects = ruby_projects::Projects::load(root, &paths);
+        let lookup = PathSet::new(&paths);
+        let mut stmt = store.conn().prepare(
+            "SELECT f.path, i.path, t.path, i.resolved_file_id FROM imports i
+             JOIN files f ON f.id = i.file_id LEFT JOIN files t ON t.id = i.resolved_file_id
+             WHERE ?1 OR f.lang = 'ruby'",
+        )?;
+        let mut rows = stmt.query([paths_changed])?;
+        while let Some(row) = rows.next()? {
+            let importer: String = row.get(0)?;
+            if staged.contains(importer.as_str()) || callers.contains(&importer) {
+                continue;
+            }
+            let spec: String = row.get(1)?;
+            let previous: Option<String> = row.get(2)?;
+            let previous_id: Option<i64> = row.get(3)?;
+            let target = resolve_import_in(&spec, &importer, &lookup, &projects);
+            if previous != target || (previous.is_none() && previous_id.is_some()) {
+                callers.insert(importer);
+            }
+        }
+    }
     if walled {
         for (name, n) in mvp_adapter::names_in(store, callers.iter().map(String::as_str))? {
             *names_before.entry(name).or_default() += n;
@@ -2004,7 +2050,6 @@ fn write_rows_in(
             .filter(|e| !present.contains(&e.rel))
             .map(|e| e.rel.clone()),
     );
-    let added_any = extracted.iter().any(|e| !known_before.contains(&e.rel));
     let projects = ruby_projects::Projects::load(root, &all_paths);
     let lookup = PathSet::new(&all_paths);
     let mut stored = store_batch(store, extracted, &lookup, &projects)?;
@@ -2013,8 +2058,7 @@ fn write_rows_in(
     }
     affected.record_changed_definitions(&before, &after);
     affected.record_changed_mixins(store, &mixins_before, &mixins_after)?;
-    // A file new to the graph gets its id here; its importers are any file
-    // whose import already resolved to it, and the dangling ones below.
+    // Include the stored file and the importers of its current ID.
     for &(rel, _) in files {
         if let Some(file) = store.file_by_path(rel)? {
             affected.files.insert(file.id);
@@ -2022,46 +2066,6 @@ fn write_rows_in(
                 affected.files.insert(import.file_id);
             }
         }
-    }
-
-    // A file that appeared in this batch may be the target of imports that
-    // UNCHANGED files could never resolve before (`import x from "./new"`
-    // written ahead of the file). Re-resolve every dangling import against
-    // the new file list so the resolver's import tier sees them.
-    if added_any {
-        let path_to_id: HashMap<String, i64> =
-            store.files()?.into_iter().map(|f| (f.path, f.id)).collect();
-        let dangling: Vec<(i64, i64, String, String)> = {
-            let mut stmt = store.conn().prepare(
-                "SELECT i.id, i.file_id, i.path, f.path FROM imports i
-                   JOIN files f ON f.id = i.file_id
-                  WHERE i.resolved_file_id IS NULL",
-            )?;
-            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
-            rows.collect::<std::result::Result<_, _>>()?
-        };
-        for (import_id, importer_id, import_path, importer) in dangling {
-            if let Some(target) = resolve_import_in(&import_path, &importer, &lookup, &projects)
-                .and_then(|p| path_to_id.get(&p).copied())
-            {
-                affected.files.insert(importer_id);
-                affected.rows_moved.insert(importer_id);
-                store.conn().exec_cached(
-                    "UPDATE imports SET resolved_file_id = ?2 WHERE id = ?1",
-                    rusqlite::params![import_id, target],
-                )?;
-            }
-        }
-    }
-
-    // A Ruby require resolves against the project's manifests and load
-    // roots, which any Ruby file or manifest of the batch can move: a path
-    // gem declared, a second file on another load root, a gem added to the
-    // Gemfile. Re-resolve every Ruby import, resolved or not.
-    if files.iter().any(|(rel, _)| {
-        ruby_projects::is_manifest(rel) || lang_of(rel) == Some("ruby") || is_binstub_candidate(rel)
-    }) {
-        re_resolve_ruby_imports(store, &lookup, &projects, &mut affected)?;
     }
 
     // Every symbol and import of the batch is stored by now, and the passes
@@ -2242,43 +2246,6 @@ fn stage_file(
         content,
         fx,
     });
-    Ok(())
-}
-
-/// Resolve every stored import of a Ruby file again against `projects`,
-/// updating the rows whose target moved and recording their importers in
-/// `affected`.
-fn re_resolve_ruby_imports(
-    store: &GraphStore,
-    all_paths: &PathSet<'_>,
-    projects: &ruby_projects::Projects,
-    affected: &mut Affected,
-) -> Result<(), BoxErr> {
-    let path_to_id: HashMap<String, i64> =
-        store.files()?.into_iter().map(|f| (f.path, f.id)).collect();
-    let rows: Vec<(i64, i64, String, String, Option<i64>)> = {
-        let mut stmt = store.conn().prepare(
-            "SELECT i.id, i.file_id, i.path, f.path, i.resolved_file_id FROM imports i
-               JOIN files f ON f.id = i.file_id
-              WHERE f.lang = 'ruby'",
-        )?;
-        let rows = stmt.query_map([], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
-        })?;
-        rows.collect::<std::result::Result<_, _>>()?
-    };
-    for (import_id, importer_id, import_path, importer, before) in rows {
-        let after = resolve_import_in(&import_path, &importer, all_paths, projects)
-            .and_then(|p| path_to_id.get(&p).copied());
-        if after != before {
-            affected.files.insert(importer_id);
-            affected.rows_moved.insert(importer_id);
-            store.conn().exec_cached(
-                "UPDATE imports SET resolved_file_id = ?2 WHERE id = ?1",
-                rusqlite::params![import_id, after],
-            )?;
-        }
-    }
     Ok(())
 }
 
@@ -3092,6 +3059,18 @@ mod tests {
             .unwrap();
         drop(store);
 
+        let unchanged = update_files(root, &db, &[("a.ts", false)]).unwrap();
+        assert_eq!(unchanged, Publication::Signed);
+        let store = GraphStore::open(&db).unwrap();
+        for table in ["processes", "process_steps", "clusters", "cluster_members"] {
+            let count: i64 = store
+                .conn()
+                .query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(count, 1, "an unchanged rescan must preserve {table}");
+        }
+        drop(store);
+
         std::fs::write(root.join("a.ts"), "export function alpha() { return 2 }\n").unwrap();
         let delta = tree_delta(root, &db).unwrap().unwrap();
         apply_tree_delta(root, &db, &delta).unwrap();
@@ -3338,6 +3317,16 @@ mod tests {
         );
         let db = root.join(".pixel").join("graph.db");
         build_graph(root, &db).unwrap();
+        // A rebuild would give the same graph rows. Reject any rewrite to
+        // prove the public watcher entry point actually skips unchanged files.
+        GraphStore::open(&db)
+            .unwrap()
+            .conn()
+            .execute_batch(
+                "CREATE TRIGGER keep_unchanged BEFORE UPDATE ON files WHEN OLD.path = 'a.ts'
+             BEGIN SELECT RAISE(ABORT, 'unchanged file was rewritten'); END;",
+            )
+            .unwrap();
         write_tree(
             root,
             &[(
@@ -3353,6 +3342,56 @@ mod tests {
         build_graph(root, &fresh).unwrap();
         assert_eq!(graph_rows(&db), graph_rows(&fresh));
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn rescan_retargets_an_unchanged_import_when_a_preferred_file_appears() {
+        let root_dir = tmpdir("rescan-import-priority");
+        let root = root_dir.path();
+        write_tree(
+            root,
+            &[
+                ("target.js", "export function hit() { return 1 }"),
+                (
+                    "caller.ts",
+                    "import { hit } from './target';\nexport function run() { return hit() }",
+                ),
+            ],
+        );
+        let db = root.join(".pixel/graph.db");
+        build_graph(root, &db).unwrap();
+        write_tree(root, &[("target.ts", "export function hit() { return 2 }")]);
+
+        let published = update_files(
+            root,
+            &db,
+            &[
+                ("caller.ts", false),
+                ("target.js", false),
+                ("target.ts", false),
+            ],
+        )
+        .unwrap();
+        assert_eq!(published, Publication::Signed);
+        let fresh = root.join("fresh.db");
+        build_graph(root, &fresh).unwrap();
+        assert_same_graph(
+            "preferred import target appeared",
+            &graph_rows(&db),
+            &graph_rows(&fresh),
+        );
+
+        std::fs::remove_file(root.join("target.ts")).unwrap();
+        assert_eq!(
+            update_files(root, &db, &[("target.ts", true)]).unwrap(),
+            Publication::Signed
+        );
+        build_graph(root, &fresh).unwrap();
+        assert_same_graph(
+            "preferred target removed",
+            &graph_rows(&db),
+            &graph_rows(&fresh),
+        );
     }
 
     /// The watcher path signs with the tree it walks after writing the rows.
