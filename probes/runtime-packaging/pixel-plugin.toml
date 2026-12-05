@@ -8,6 +8,5 @@ capabilities = ["brief-probe"]
 [brief-probe]
 owner = "pixel"
 when_prompt = "(?i)\\b(deploy(?:ed|ment|ing)?|packag(?:e|ed|ing)|production|slug)\\b"
-# The reference process starts Python and Git. The in-process Rust step has a 250 ms ceiling.
-budget_ms = 1000
+budget_ms = 250
 mode = "lead"
