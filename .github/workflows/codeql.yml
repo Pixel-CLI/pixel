@@ -9,8 +9,8 @@
 # OpenSSF Scorecard's SAST check reads both halves: a workflow that uses
 # `github/codeql-action/analyze`, and the code-scanning check run on each
 # recently merged pull request. Actions/Python/JavaScript scan every PR;
-# Rust runs after merge, nightly and on manual dispatch (select a branch
-# to scan it before merge). No top-level path filter or source exclusion.
+# Rust also scans PRs that change Rust sources, Cargo inputs or this workflow.
+# Pushes to main, nightly runs and manual runs always include Rust.
 #
 # Every language runs with `build-mode: none`. It is the only mode CodeQL
 # supports for Rust: rust-analyzer runs the build scripts and expands the
@@ -38,7 +38,36 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  languages:
+    runs-on: ubuntu-26.04
+    outputs:
+      matrix: ${{ steps.select.outputs.matrix }}
+    steps:
+      # The synthetic PR merge and its first parent give the change this PR
+      # would introduce on its base, including deletions and both sides of renames.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        if: github.event_name == 'pull_request'
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Select analysis languages
+        id: select
+        shell: bash
+        run: |
+          matrix='["rust","actions","python","javascript-typescript"]'
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            if git diff --quiet --no-renames HEAD^1 HEAD -- '*.rs' Cargo.toml '*/Cargo.toml' Cargo.lock '*/Cargo.lock' .github/workflows/codeql.yml; then
+              matrix='["actions","python","javascript-typescript"]'
+            else
+              status=$?
+              [[ $status == 1 ]] || exit "$status"
+            fi
+          fi
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+
   analyze:
+    needs: languages
     name: Analyze (${{ matrix.language }})
     runs-on: ubuntu-26.04
     timeout-minutes: 45
@@ -50,8 +79,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Keep Rust off the PR critical path, including Rust-changing PRs.
-        language: ${{ fromJSON(github.event_name == 'pull_request' && '["actions","python","javascript-typescript"]' || '["rust","actions","python","javascript-typescript"]') }}
+        language: ${{ fromJSON(needs.languages.outputs.matrix) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:

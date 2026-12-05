@@ -31,7 +31,8 @@ Always loaded: the only sanctioned release path.
 
 A PR can remain `BLOCKED` with green required jobs when the aggregate
 `CodeQL` check reports a missing `/language:rust` configuration: `codeql.yml`
-excludes Rust from `pull_request` runs but includes it on manual dispatch.
+selects Rust on PRs changing Rust sources, Cargo manifests or lockfiles, or
+the CodeQL workflow. Manual dispatch always includes Rust.
 Before proposing an admin bypass, run `gh workflow run codeql.yml --ref
 <branch>` for the recorded PR head and watch that run in the background.
 Confirm its `headSha` still equals the PR head, then recheck the aggregate
