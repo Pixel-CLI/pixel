@@ -32,8 +32,6 @@ use crate::wire::{
 };
 
 mod readers;
-#[cfg(test)]
-mod writer_churn;
 
 pub use readers::ReadReplica;
 use readers::{Busy, READERS, Readers};
@@ -4800,3 +4798,6 @@ mod tests {
 
 #[cfg(test)]
 mod contract_tests;
+
+#[cfg(test)]
+mod writer_churn;
