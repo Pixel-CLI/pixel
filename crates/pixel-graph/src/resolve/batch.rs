@@ -234,6 +234,7 @@ impl BatchResolver {
         let mut idx = ResolveIndex {
             by_name: HashMap::default(),
             ruby_files: HashSet::default(),
+            script_files: HashSet::default(),
             ruby_constants: Arc::clone(&self.ruby_constants),
             containers: HashSet::default(),
             qualified_of: HashMap::default(),
@@ -257,6 +258,10 @@ impl BatchResolver {
             let Some((lang, path)) = file else {
                 continue;
             };
+            // Only a caller's language is read (`decide_from`).
+            if matches!(lang.as_str(), "ts" | "tsx" | "js") {
+                idx.script_files.insert(file_id);
+            }
             let facts = FileFacts::of(&lang, &path);
             if facts.ruby {
                 idx.ruby_files.insert(file_id);

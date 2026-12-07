@@ -276,9 +276,14 @@ pub(super) fn resolve_staged(
         let idx = resolver.index_for(
             store,
             &files,
-            batch
-                .iter()
-                .flat_map(|f| f.calls.iter().map(|c| c.callee_name.as_str())),
+            // A typed receiver (`.UserService`) is a name the decision
+            // resolves too (`typed_member_match`).
+            batch.iter().flat_map(|f| {
+                f.calls.iter().flat_map(|c| {
+                    std::iter::once(c.callee_name.as_str())
+                        .chain(c.receiver.as_deref().and_then(|r| r.strip_prefix('.')))
+                })
+            }),
         )?;
         resolve_calls_in(store, &idx, &batch)?;
     }
