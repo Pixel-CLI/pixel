@@ -1,0 +1,1 @@
+**graph:** a TS/JS import through the nearest `tsconfig.json`'s `paths` alias or `baseUrl` (`@/lib/x`), `extends` followed, now resolves to its file, so calls through it link exactly instead of staying unresolved when the name exists in several files.
