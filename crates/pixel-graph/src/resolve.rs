@@ -54,6 +54,16 @@
 //!
 //! Ruby constant receivers use lexical class/module scopes instead of name tiers.
 //! Their unique methods are Exact; Rails dispatch conventions remain Probable.
+//!
+//! A TypeScript or JavaScript call without receiver never names a method.
+//! A bare identifier resolves through the lexical environment (ECMA-262,
+//! `ResolveBinding`), and a class or object-literal method is a property of
+//! its object, bound in no environment: inside `markYearly() { return
+//! markYearly(this.model); }` the call is the imported function, and only
+//! `this.markYearly()` reaches the method. No tier offers a TypeScript or
+//! JavaScript method to such a call (#1511). A method of another language
+//! keeps the cross-language T2 guess it had before (a JavaScript `compute()`
+//! to the sole Ruby `Card#compute`).
 
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
@@ -176,6 +186,9 @@ fn scope_width(scope: &[(u32, u32)], site_line: Option<u32>) -> u32 {
 pub struct ResolveIndex {
     by_name: HashMap<String, Vec<Candidate>>,
     ruby_files: HashSet<i64>,
+    /// TypeScript and JavaScript files: their bare calls never name one of
+    /// their methods.
+    script_files: HashSet<i64>,
     ruby_constants: std::sync::Arc<ruby::Index>,
     /// Class/module symbols supply the owner of a Ruby class-body reference.
     containers: HashSet<i64>,
@@ -205,6 +218,11 @@ pub struct ResolveIndex {
     /// (file_id, local name) of every import binding, resolved or not: a
     /// call through one names its source, not itself.
     bound: HashSet<(i64, String)>,
+}
+
+/// True iff `lang`, a `files.lang` tag, is TypeScript or JavaScript.
+fn is_script(lang: &str) -> bool {
+    matches!(lang, "ts" | "tsx" | "js")
 }
 
 fn callable(kind: SymbolKind) -> bool {
@@ -242,6 +260,20 @@ impl ResolveIndex {
             let mut stmt = conn.prepare("SELECT id FROM files WHERE lang = 'ruby'")?;
             let rows = stmt.query_map([], |row| row.get::<_, i64>(0))?;
             rows.collect::<Result<HashSet<_>, _>>()?
+        };
+        let script_files = {
+            let mut stmt = conn.prepare("SELECT id, lang FROM files")?;
+            let rows = stmt.query_map([], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            })?;
+            let mut ids = HashSet::default();
+            for row in rows {
+                let (id, lang) = row?;
+                if is_script(&lang) {
+                    ids.insert(id);
+                }
+            }
+            ids
         };
         let rust_modules = {
             let mut stmt = conn.prepare("SELECT id, path FROM files WHERE lang = 'rust'")?;
@@ -359,6 +391,7 @@ impl ResolveIndex {
         Ok(Self {
             by_name,
             ruby_files,
+            script_files,
             ruby_constants: std::sync::Arc::new(ruby::Index::build(store)?),
             containers,
             qualified_of,
@@ -705,7 +738,8 @@ impl ResolveIndex {
             }
             return Decision::Unresolved;
         }
-        let raw = self.decide_raw(caller_file_id, name, site_line);
+        let lexical = receiver.is_none() && self.script_files.contains(&caller_file_id);
+        let raw = self.decide_raw(caller_file_id, name, site_line, lexical);
         if has_real_receiver(receiver) {
             if let Decision::Exact(id) = raw {
                 // Downgrade: a non-self receiver means we cannot confirm the
@@ -950,8 +984,28 @@ impl ResolveIndex {
     }
 
     /// Tier decision ignoring receiver type (the original name-only logic).
-    fn decide_raw(&self, caller_file_id: i64, name: &str, site_line: Option<u32>) -> Decision {
-        let cands = self.by_name.get(name).map_or(&[][..], Vec::as_slice);
+    /// `lexical`: the call can only name a binding of its lexical
+    /// environment (a TypeScript or JavaScript call without receiver), so no
+    /// TypeScript or JavaScript method is a candidate of T0 or T2. T1 needs no
+    /// filter: an import binds an export, never a method.
+    fn decide_raw(
+        &self,
+        caller_file_id: i64,
+        name: &str,
+        site_line: Option<u32>,
+        lexical: bool,
+    ) -> Decision {
+        let all = self.by_name.get(name).map_or(&[][..], Vec::as_slice);
+        // What the call may reach. The methods left out still make the name
+        // ambiguous for T2 below: a bare `set()` beside a method `set` may be
+        // a destructured local, not the one function `set` elsewhere.
+        let cands: Vec<Candidate> = all
+            .iter()
+            .copied()
+            .filter(|c| {
+                !(lexical && c.kind == SymbolKind::Method && self.script_files.contains(&c.file_id))
+            })
+            .collect();
         // T0: same file.
         let same_file: Vec<Candidate> = cands
             .iter()
@@ -970,10 +1024,10 @@ impl ResolveIndex {
         if self.binds_an_alias(caller_file_id, name, site_line) {
             return Decision::Unresolved;
         }
-        // T2: unique definition file repo-wide.
-        let files: HashSet<i64> = cands.iter().map(|c| c.file_id).collect();
+        // T2: unique definition file repo-wide, counting every definition.
+        let files: HashSet<i64> = all.iter().map(|c| c.file_id).collect();
         if files.len() == 1
-            && let Some(id) = best(cands)
+            && let Some(id) = best(&cands)
         {
             return Decision::Probable(id);
         }
