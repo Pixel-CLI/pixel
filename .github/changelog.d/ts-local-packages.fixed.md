@@ -1,0 +1,1 @@
+**graph:** a TS/JS import of a package the repository holds (a `package.json` with that `name`) now resolves through its `exports`, else its `types`, `module` or `main` entry (`@acme/shared/server`), so calls through it link exactly; an unexported subpath stays unresolved, as in Node.

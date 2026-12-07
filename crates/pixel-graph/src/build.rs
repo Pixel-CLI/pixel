@@ -198,7 +198,10 @@ pub const EXTRACTOR_VERSION_KEY: &str = "extractor_version";
 ///    calls and member arguments of 32 and 33 (#1476).
 /// 35: a bare TS/JS import resolves through the nearest `tsconfig.json`'s
 ///    `paths` and `baseUrl` (`@/lib/x`), so its names bind at T1 (#1513).
-pub const EXTRACTOR_VERSION: &str = "35";
+/// 36: a bare TS/JS import resolves through a local package's `exports`,
+///    else its `types`, `module` or `main` entry (`@acme/shared/server`)
+///    (#1514).
+pub const EXTRACTOR_VERSION: &str = "36";
 
 /// True iff the graph's rows were written by the current extractor, from
 /// the Rust and Ruby sources the switches ask for now

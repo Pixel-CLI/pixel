@@ -2,9 +2,9 @@
 // SPDX-License-Identifier: MIT
 
 //! A TS/JS import through a `tsconfig.json` `paths` alias (`@/lib/backend`)
-//! binds its names like a relative import: the call reaches the imported
-//! file's function, not a same-name function of another app. A package
-//! import (`@acme/shared/server`) stays unresolved.
+//! or a local package's `exports` (`@acme/shared/server`) binds its names
+//! like a relative import: the call reaches the imported file's function,
+//! not a same-name function of another app.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -100,16 +100,20 @@ fn expected() -> Vec<(String, String, Tier)> {
             "apps/web/src/app/page.ts#Page#function",
             "apps/web/src/lib/backend.ts#me#function",
         ),
+        edge(
+            "apps/web/src/lib/backend.ts#me#function",
+            "packages/shared/src/server/index.ts#callBackend#function",
+        ),
     ]
 }
 
 #[test]
-fn an_alias_should_bind_like_a_relative_import() {
+fn an_alias_and_a_package_export_should_bind_like_a_relative_import() {
     let root = tempfile::tempdir().unwrap();
     let db = fixture(root.path());
 
-    // Before: only the admin app's same-file edge; `me` is defined in two
-    // files, so the page's call stayed unresolved.
+    // Before: only the admin app's same-file edge; both names are defined
+    // in two files, so the web calls stayed unresolved.
     assert_eq!(call_edges(&db), expected());
 }
 
