@@ -442,6 +442,7 @@ fn extract_inner(lang: &'static str, content: &[u8]) -> Option<FileExtraction> {
         use_scopes: rustc_hash::FxHashMap::default(),
         generated: Vec::new(),
         mixins: Vec::new(),
+        script: matches!(lang, "ts" | "tsx" | "js"),
     };
     let root = tree.root_node();
     match lang {
@@ -526,6 +527,9 @@ struct Walker<'a> {
     generated: Vec<usize>,
     /// Ruby ancestors declared so far (`ruby_mixins`).
     mixins: Vec<RawMixin>,
+    /// A TypeScript or JavaScript file: a member passed as a value records
+    /// its object ([`MEMBER_REFERENCE`]).
+    script: bool,
 }
 
 impl<'a> Walker<'a> {
@@ -730,18 +734,27 @@ fn walk_call_arguments(w: &mut Walker, call: Node, arg_of: Option<String>) {
             w.push_reference(name, call, Some(format!("{GO_PACKAGE_REFERENCE}{package}")));
             continue;
         }
-        let name = match arg.kind() {
-            "identifier" | "simple_identifier" | "variable" => Some(w.text(arg)),
-            "scoped_identifier" => field_text(w, arg, "name"),
+        let (name, object) = match arg.kind() {
+            "identifier" | "simple_identifier" | "variable" => (Some(w.text(arg)), None),
+            "scoped_identifier" => (field_text(w, arg, "name"), None),
             "member_expression" | "field_expression" | "attribute" | "member_access_expression" => {
-                self_member_name(w, arg)
+                match member_parts(w, arg) {
+                    Some((object, property)) if SELF_RECEIVERS.contains(&object.as_str()) => {
+                        (Some(property), Some(object))
+                    }
+                    _ => (None, None),
+                }
             }
-            _ => None,
+            _ => (None, None),
         };
         if let Some(name) = name
             && !NON_REFERENCE_WORDS.contains(&name.as_str())
         {
-            w.push_reference(name, call, arg_of.clone());
+            let arg_of = match object {
+                Some(object) if w.script => Some(member_reference(&object, arg_of.as_deref())),
+                _ => arg_of.clone(),
+            };
+            w.push_reference(name, call, arg_of);
         }
     }
 }
@@ -750,6 +763,23 @@ fn walk_call_arguments(w: &mut Walker, call: Node, arg_of: Option<String>) {
 /// package name follows (`:go-package start` for `run(start.Run)`). The
 /// resolver reads the package from it (`ResolveIndex::decide_reference`).
 pub(crate) const GO_PACKAGE_REFERENCE: &str = ":go-package ";
+
+/// `arg_of` prefix of a TypeScript or JavaScript member passed as a value
+/// (`run(this.format)`, `onClick={store.save}`): the member's object, its
+/// whitespace removed, then a space and the receiving callee
+/// (`:member this run`, `:member store button.onClick`). A property is
+/// reached through its object, never through the lexical environment, so
+/// the resolver decides it as the call `object.name()`
+/// (`ResolveIndex::decide_reference`); a bare `run(format)` keeps the plain
+/// callee.
+pub(crate) const MEMBER_REFERENCE: &str = ":member ";
+
+/// The `arg_of` of a member `object.name` passed to `arg_of`
+/// ([`MEMBER_REFERENCE`]).
+fn member_reference(object: &str, arg_of: Option<&str>) -> String {
+    let object: String = object.split_whitespace().collect();
+    format!("{MEMBER_REFERENCE}{object} {}", arg_of.unwrap_or_default())
+}
 
 /// The `(package, member)` of a Go selector `start.Run` whose operand is a
 /// plain identifier naming an import this file has stated so far (imports
@@ -818,20 +848,18 @@ fn walk_callee_fallbacks(w: &mut Walker, callee: Node, call: Node) {
     }
 }
 
-/// The property of a member access whose receiver is `this`/`self`/`Self`,
-/// or `None` for a member of any other value.
-fn self_member_name(w: &Walker, member: Node) -> Option<String> {
-    let receiver = ["object", "value", "expression"]
+/// The `(object, property)` texts of a member access (`this.onClick`,
+/// `store.save`).
+fn member_parts(w: &Walker, member: Node) -> Option<(String, String)> {
+    let object = ["object", "value", "expression"]
         .iter()
         .find_map(|f| member.child_by_field_name(f))
         .map(|c| w.text(c))?;
-    if !SELF_RECEIVERS.contains(&receiver.as_str()) {
-        return None;
-    }
-    ["property", "field", "attribute", "name"]
+    let property = ["property", "field", "attribute", "name"]
         .iter()
         .find_map(|f| member.child_by_field_name(f))
-        .map(|c| w.text(c))
+        .map(|c| w.text(c))?;
+    Some((object, property))
 }
 
 // --- TypeScript / TSX / JavaScript ---------------------------------------
@@ -1162,9 +1190,9 @@ fn jsx_handler_refs(w: &mut Walker, element: Node, tag: &str) {
                         w.push_reference(name, child, arg_of.clone());
                     }
                     "member_expression" => {
-                        if let Some(prop) = expr.child_by_field_name("property") {
-                            let name = w.text(prop);
-                            w.push_reference(name, child, arg_of.clone());
+                        if let Some((object, name)) = member_parts(w, expr) {
+                            let arg_of = member_reference(&object, arg_of.as_deref());
+                            w.push_reference(name, child, Some(arg_of));
                         }
                     }
                     _ => {}

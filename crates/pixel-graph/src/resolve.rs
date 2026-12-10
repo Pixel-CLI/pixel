@@ -69,9 +69,9 @@ use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use rusqlite::params;
 
-use crate::extract::GO_PACKAGE_REFERENCE;
 use crate::extract::ruby_associations::ASSOCIATION_REFERENCE;
 use crate::extract::ruby_callbacks::{ROUTE_REFERENCE, ReferenceKind, reference_kind};
+use crate::extract::{GO_PACKAGE_REFERENCE, MEMBER_REFERENCE};
 use crate::store::{
     EdgeKind, EdgeRow, ExecCached, GraphStore, StoreError, SymbolKind, Tier, decode_bindings,
     decode_scope,
@@ -564,6 +564,11 @@ impl ResolveIndex {
     /// [`GO_PACKAGE_REFERENCE`]) is the function of that package
     /// ([`Self::go_package_match`]) or nothing: the name tiers would link a
     /// same-name function of a package the argument does not name.
+    ///
+    /// A TypeScript or JavaScript member passed as a value (`run(this.format)`,
+    /// `onClick={store.save}`, `arg_of` carrying [`MEMBER_REFERENCE`]) is
+    /// decided as the call `object.name()`; only a bare name is a lexical
+    /// binding that no method answers.
     pub fn decide_reference(
         &self,
         file_id: i64,
@@ -576,6 +581,12 @@ impl ResolveIndex {
             return self
                 .go_package_match(file_id, package, name)
                 .map_or(Decision::Unresolved, Decision::Probable);
+        }
+        if let Some((object, _)) = arg_of
+            .and_then(|arg_of| arg_of.strip_prefix(MEMBER_REFERENCE))
+            .and_then(|member| member.split_once(' '))
+        {
+            return self.decide_at(file_id, name, Some(object), site_line);
         }
         let Some(kind) = self.ruby_reference_kind(file_id, arg_of) else {
             return self.decide_at(file_id, name, None, site_line);

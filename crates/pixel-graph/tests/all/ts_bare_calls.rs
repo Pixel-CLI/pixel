@@ -197,3 +197,117 @@ fn a_method_of_the_name_should_keep_a_bare_call_ambiguous() {
 
     assert_eq!(call_edges(&db), vec![]);
 }
+
+/// A React class component: its handlers are passed through `this`, as a
+/// JSX attribute and as a callback, and through another object; one method
+/// is also passed by its bare name, which no lexical binding answers.
+const PANEL: &str = "\
+import { register } from './registry';
+import { store } from './store';
+
+export class Panel {
+  handleClick = () => {};
+
+  save(): void {}
+
+  format(row: unknown): string {
+    return String(row);
+  }
+
+  render() {
+    return <form onSubmit={this.save}><button onClick={this.handleClick} /></form>;
+  }
+
+  rows(items: unknown[]): string[] {
+    return items.map(this.format);
+  }
+
+  wire(): void {
+    register(save);
+  }
+
+  footer() {
+    return <button onClick={store.persist} />;
+  }
+}
+";
+const REGISTRY: &str = "export function register(handler: unknown): void {}\n";
+const STORE: &str = "\
+export class Store {
+  persist(): void {}
+}
+export const store = new Store();
+";
+
+/// `(caller, target)` of every references edge of the store.
+fn reference_edges(db: &Path) -> Vec<(String, String)> {
+    let store = GraphStore::open(db).unwrap();
+    let mut edges = Vec::new();
+    for file in store.files().unwrap() {
+        for symbol in store.symbols_in_file(file.id).unwrap() {
+            for edge in store
+                .edges_from(symbol.id, Some(EdgeKind::References))
+                .unwrap()
+            {
+                let target = store.symbol_by_id(edge.dst_id).unwrap().unwrap();
+                edges.push((symbol.uid.clone(), target.uid));
+            }
+        }
+    }
+    edges.sort();
+    edges
+}
+
+/// `this.save`, `this.handleClick` and `this.format` keep their edge to the
+/// method of their own class, and `store.persist` reaches the one `persist`
+/// through its object; the bare `save` passed by `wire` reaches nothing.
+fn expected_references() -> Vec<(String, String)> {
+    let edge = |caller: &str, target: &str| (caller.to_string(), target.to_string());
+    vec![
+        edge(
+            "panel.tsx#Panel.footer#method",
+            "store.ts#Store.persist#method",
+        ),
+        edge(
+            "panel.tsx#Panel.render#method",
+            "panel.tsx#Panel.handleClick#method",
+        ),
+        edge(
+            "panel.tsx#Panel.render#method",
+            "panel.tsx#Panel.save#method",
+        ),
+        edge(
+            "panel.tsx#Panel.rows#method",
+            "panel.tsx#Panel.format#method",
+        ),
+    ]
+}
+
+#[test]
+fn a_member_passed_as_a_value_should_keep_its_reference_but_a_bare_name_should_not() {
+    let root = tempfile::tempdir().unwrap();
+    write(root.path(), "registry.ts", REGISTRY);
+    write(root.path(), "store.ts", STORE);
+    write(root.path(), "panel.tsx", PANEL);
+    let db = root.path().join(".pixel/graph.db");
+    fs::create_dir_all(db.parent().unwrap()).unwrap();
+    build_graph(root.path(), &db).unwrap();
+    assert_eq!(reference_edges(&db), expected_references(), "full build");
+
+    // The incremental route re-decides the stored rows from their `arg_of`.
+    write(root.path(), "panel.tsx", &format!("// panel\n{PANEL}"));
+    update_file(root.path(), &db, "panel.tsx").unwrap();
+    assert_eq!(
+        reference_edges(&db),
+        expected_references(),
+        "caller rewritten"
+    );
+
+    write(root.path(), "store.ts", &format!("// store\n{STORE}"));
+    update_file(root.path(), &db, "store.ts").unwrap();
+    assert_eq!(
+        reference_edges(&db),
+        expected_references(),
+        "target rewritten"
+    );
+}
