@@ -23,9 +23,19 @@
 //!
 //! Anything else (a registry package under `node_modules`, a config extended
 //! from a package, an `exports` condition the repository has no file for)
-//! stays unresolved. The manifests are read as data from the working tree;
-//! the graph stores no JSON, so an edit to one takes effect at the next full
-//! build, as a `Gemfile.lock` edit does.
+//! stays unresolved, and so does every specifier of an importer whose nearest
+//! `tsconfig.json` exists but cannot be read (a symlink, invalid JSON): an
+//! ancestor's config may map the same alias to another app. Not read
+//! either: `jsconfig.json`, and TypeScript 5.5's `${configDir}` in an
+//! inherited target, which is joined as a literal path segment; both leave
+//! the import unresolved, never bound to another file.
+//!
+//! The configs are read as data from the working tree. Like a
+//! `Gemfile.lock`, every `tsconfig*.json` ([`is_manifest`]) is hashed into
+//! the graph's freshness signature, and an update that carries one
+//! re-resolves every TS/JS import (`write_rows_in`). A config named
+//! otherwise and reached through `extends` is read, but its edit takes
+//! effect at the next full build.
 
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use serde_json::{Map, Value};
@@ -68,10 +78,18 @@ struct Package {
 /// packages.
 #[derive(Debug, Default)]
 pub struct Projects {
-    /// Directory (`""` for the root) → the config of its `tsconfig.json`.
-    configs: HashMap<String, Config>,
+    /// Directory (`""` for the root) → the config of its `tsconfig.json`,
+    /// `None` when the file exists but cannot be read.
+    configs: HashMap<String, Option<Config>>,
     /// Package name → every local package of that name.
     packages: HashMap<String, Vec<Package>>,
+}
+
+/// True iff a change to `path` can change how TS/JS bare specifiers
+/// resolve: a `tsconfig*.json` (`tsconfig.json`, `tsconfig.base.json`, …).
+pub fn is_manifest(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    name.starts_with("tsconfig") && name.ends_with(".json")
 }
 
 fn dir_of(path: &str) -> &str {
@@ -96,12 +114,21 @@ impl Projects {
     /// The projects of the TS/JS files among `files`, reading every
     /// `tsconfig.json` and `package.json` in their directories and the
     /// directories above them, under `root`. A manifest that is a symlink,
-    /// not a regular file, or over the source size cap is read as absent.
+    /// not a regular file, or over the source size cap cannot be read: a
+    /// `package.json` is then absent, a `tsconfig.json` answers nothing.
     pub fn load(root: &Path, files: &[String]) -> Self {
-        Self::build(files, |rel| crate::build::read_source_file(&root.join(rel)))
+        Self::build(
+            files,
+            |rel| crate::build::read_source_file(&root.join(rel)),
+            |rel| root.join(rel).symlink_metadata().is_ok(),
+        )
     }
 
-    fn build(files: &[String], read: impl Fn(&str) -> Option<Vec<u8>>) -> Self {
+    fn build(
+        files: &[String],
+        read: impl Fn(&str) -> Option<Vec<u8>>,
+        exists: impl Fn(&str) -> bool,
+    ) -> Self {
         let mut dirs: HashSet<&str> = HashSet::default();
         for file in files {
             if matches!(lang_of(file), Some("ts" | "tsx" | "js")) {
@@ -116,8 +143,10 @@ impl Projects {
         dirs.sort_unstable();
         let mut projects = Self::default();
         for dir in dirs {
-            if let Some(config) = read_config(&join(dir, "tsconfig.json"), &read, 0) {
-                projects.configs.insert(dir.to_string(), config.finish());
+            let rel = join(dir, "tsconfig.json");
+            if exists(&rel) {
+                let config = read_config(&rel, &read, 0).map(Partial::finish);
+                projects.configs.insert(dir.to_string(), config);
             }
             if let Some(manifest) = read_json(&join(dir, "package.json"), &read)
                 && let Some(name) = manifest.get("name").and_then(Value::as_str)
@@ -142,17 +171,23 @@ impl Projects {
     }
 
     /// The repository file the bare `spec`, written in `importer`, names,
-    /// or `None`.
+    /// or `None`. Only the nearest `tsconfig.json` answers: when it cannot be
+    /// read, no ancestor's does in its place.
     pub fn resolve_in(
         &self,
         spec: &str,
         importer: &str,
         files: &(impl PathLookup + ?Sized),
     ) -> Option<String> {
-        if let Some(config) = ancestors(dir_of(importer)).find_map(|d| self.configs.get(d))
-            && let Some(hit) = config.resolve(spec, files)
-        {
-            return Some(hit);
+        match ancestors(dir_of(importer)).find_map(|d| self.configs.get(d)) {
+            // An unreadable nearest config may map `spec` anywhere.
+            Some(None) => return None,
+            Some(Some(config)) => {
+                if let Some(hit) = config.resolve(spec, files) {
+                    return Some(hit);
+                }
+            }
+            None => {}
         }
         self.resolve_package(spec, files)
     }
@@ -364,7 +399,9 @@ fn targets(value: &Value) -> Vec<&str> {
 fn read_json(rel: &str, read: &impl Fn(&str) -> Option<Vec<u8>>) -> Option<Value> {
     let bytes = read(rel)?;
     let text = String::from_utf8_lossy(&bytes);
-    serde_json::from_str(&strip_jsonc(&text)).ok()
+    // `tsc` accepts the UTF-8 BOM Windows editors write; `serde_json` does not.
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    serde_json::from_str(&strip_jsonc(text)).ok()
 }
 
 /// `text` without the comments and trailing commas `tsconfig.json` allows
@@ -414,15 +451,26 @@ mod tests {
     use super::*;
     use crate::imports::PathSet;
 
+    /// A manifest that exists but cannot be read (a symlink, a file over
+    /// the cap).
+    const UNREADABLE: &str = "<unreadable>";
+
     fn tree(manifests: &[(&str, &str)], sources: &[&str]) -> (Projects, Vec<String>) {
         let files: Vec<String> = sources.iter().map(ToString::to_string).collect();
         let manifests: HashMap<String, String> = manifests
             .iter()
             .map(|(p, c)| (p.to_string(), c.to_string()))
             .collect();
-        let projects = Projects::build(&files, |rel| {
-            manifests.get(rel).map(|c| c.clone().into_bytes())
-        });
+        let projects = Projects::build(
+            &files,
+            |rel| {
+                manifests
+                    .get(rel)
+                    .filter(|c| c.as_str() != UNREADABLE)
+                    .map(|c| c.clone().into_bytes())
+            },
+            |rel| manifests.contains_key(rel),
+        );
         (projects, files)
     }
 
@@ -587,5 +635,176 @@ mod tests {
             resolve(&projects, &files, "a", "m.ts").as_deref(),
             Some("src/a.ts")
         );
+    }
+
+    #[test]
+    fn an_unreadable_nearest_config_should_stop_the_walk() {
+        let root = (
+            "tsconfig.json",
+            r#"{"compilerOptions": {"paths": {"@/*": ["./admin/src/*"]}}}"#,
+        );
+        let sources = [
+            "admin/src/lib/x.ts",
+            "apps/web/src/page.ts",
+            "apps/api/m.ts",
+        ];
+        for web in [UNREADABLE, "{ not json"] {
+            let (projects, files) = tree(&[root, ("apps/web/tsconfig.json", web)], &sources);
+            // The root config would bind web's alias to the admin app.
+            assert_eq!(
+                resolve(&projects, &files, "@/lib/x", "apps/web/src/page.ts"),
+                None,
+                "{web}"
+            );
+            // An importer without a config of its own still reaches the root's.
+            assert_eq!(
+                resolve(&projects, &files, "@/lib/x", "apps/api/m.ts").as_deref(),
+                Some("admin/src/lib/x.ts"),
+                "{web}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_config_with_a_byte_order_mark_should_be_read() {
+        let (projects, files) = tree(
+            &[(
+                "tsconfig.json",
+                "\u{feff}{\"compilerOptions\": {\"baseUrl\": \"src\"}}",
+            )],
+            &["src/a.ts", "m.ts"],
+        );
+        assert_eq!(
+            resolve(&projects, &files, "a", "m.ts").as_deref(),
+            Some("src/a.ts")
+        );
+    }
+
+    #[test]
+    fn inherited_paths_without_base_url_should_be_relative_to_the_config_declaring_them() {
+        let (projects, files) = tree(
+            &[
+                (
+                    "apps/web/tsconfig.json",
+                    r#"{"extends": "../../tsconfig.base.json"}"#,
+                ),
+                (
+                    "tsconfig.base.json",
+                    r#"{"compilerOptions": {"paths": {"@shared/*": ["./packages/shared/src/*"]}}}"#,
+                ),
+            ],
+            &[
+                "packages/shared/src/util.ts",
+                "apps/web/packages/shared/src/util.ts",
+                "apps/web/src/a.ts",
+            ],
+        );
+        assert_eq!(
+            resolve(&projects, &files, "@shared/util", "apps/web/src/a.ts").as_deref(),
+            Some("packages/shared/src/util.ts")
+        );
+    }
+
+    #[test]
+    fn a_later_config_of_an_extends_array_should_win() {
+        let (projects, files) = tree(
+            &[
+                (
+                    "tsconfig.json",
+                    r#"{"extends": ["./first.json", "./second.json"]}"#,
+                ),
+                ("first.json", r#"{"compilerOptions": {"baseUrl": "x"}}"#),
+                ("second.json", r#"{"compilerOptions": {"baseUrl": "y"}}"#),
+            ],
+            &["x/k.ts", "y/k.ts", "m.ts"],
+        );
+        assert_eq!(
+            resolve(&projects, &files, "k", "m.ts").as_deref(),
+            Some("y/k.ts")
+        );
+    }
+
+    #[test]
+    fn a_pattern_should_need_its_whole_prefix_and_suffix() {
+        let (projects, files) = tree(
+            &[(
+                "tsconfig.json",
+                r##"{"compilerOptions": {"paths": {"@a*b": ["./lib/x*.ts"], "ab*ba": ["./z/*"], "#lib/*.js": ["./src/*.ts"]}}}"##,
+            )],
+            &["lib/x.ts", "z/a.ts", "src/k.ts", "m.ts"],
+        );
+        // `*` may match the empty string: `@ab` is `@a` + `` + `b`.
+        assert_eq!(
+            resolve(&projects, &files, "@ab", "m.ts").as_deref(),
+            Some("lib/x.ts")
+        );
+        // A suffix is part of the match and of the substitution.
+        assert_eq!(
+            resolve(&projects, &files, "#lib/k.js", "m.ts").as_deref(),
+            Some("src/k.ts")
+        );
+        // Prefix and suffix may not overlap: `aba` is shorter than `ab` + `ba`.
+        assert_eq!(resolve(&projects, &files, "aba", "m.ts"), None);
+    }
+
+    #[test]
+    fn an_extends_chain_should_stop_after_max_extends_configs() {
+        // `tsconfig.json` extends `c1.json`, which extends `c2.json`, ... The
+        // config at depth `depth` alone sets `baseUrl`.
+        let chain = |depth: usize| {
+            let mut manifests: Vec<(String, String)> = (0..=depth)
+                .map(|i| {
+                    let name = if i == 0 {
+                        "tsconfig.json".to_string()
+                    } else {
+                        format!("c{i}.json")
+                    };
+                    let base = if i == depth {
+                        r#""baseUrl": "deep""#
+                    } else {
+                        ""
+                    };
+                    let body = format!(
+                        r#"{{"extends": "./c{}.json", "compilerOptions": {{{base}}}}}"#,
+                        i + 1
+                    );
+                    (name, body)
+                })
+                .collect();
+            manifests.sort();
+            manifests
+        };
+        for (depth, want) in [(MAX_EXTENDS, Some("deep/k.ts")), (MAX_EXTENDS + 1, None)] {
+            let manifests = chain(depth);
+            let manifests: Vec<(&str, &str)> = manifests
+                .iter()
+                .map(|(p, c)| (p.as_str(), c.as_str()))
+                .collect();
+            let (projects, files) = tree(&manifests, &["deep/k.ts", "m.ts"]);
+            assert_eq!(
+                resolve(&projects, &files, "k", "m.ts").as_deref(),
+                want,
+                "depth {depth}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_tsconfig_json_files_should_be_manifests() {
+        for path in [
+            "tsconfig.json",
+            "apps/web/tsconfig.base.json",
+            "tsconfig.app.json",
+        ] {
+            assert!(is_manifest(path), "{path}");
+        }
+        for path in [
+            "package.json",
+            "apps/tsconfig.yaml",
+            "mytsconfig.json",
+            "tsconfig.json/x.ts",
+        ] {
+            assert!(!is_manifest(path), "{path}");
+        }
     }
 }

@@ -9,7 +9,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use pixel_graph::build::{build_graph, update_file};
+use pixel_graph::build::{apply_tree_delta, build_graph, tree_delta, update_file};
 use pixel_graph::{EdgeKind, GraphStore, Tier};
 
 const SHARED_MANIFEST: &str =
@@ -159,4 +159,65 @@ fn an_alias_target_added_later_should_be_bound_by_the_update() {
         "{:?}",
         call_edges(&db)
     );
+}
+
+/// The web app's alias retargeted to the admin app.
+const RETARGETED_TSCONFIG: &str =
+    r#"{ "compilerOptions": { "paths": { "@/*": ["../admin/src/*"] } } }"#;
+
+/// After the retarget the page's `me` is the admin app's.
+fn retargeted() -> Vec<(String, String, Tier)> {
+    vec![
+        edge(
+            "apps/admin/src/lib/backend.ts#me#function",
+            "apps/admin/src/lib/backend.ts#callBackend#function",
+        ),
+        edge(
+            "apps/web/src/app/page.ts#Page#function",
+            "apps/admin/src/lib/backend.ts#me#function",
+        ),
+        edge(
+            "apps/web/src/lib/backend.ts#me#function",
+            "packages/shared/src/server/index.ts#callBackend#function",
+        ),
+    ]
+}
+
+#[test]
+fn a_tsconfig_edit_should_make_the_graph_stale_and_its_delta_re_resolve() {
+    let root = tempfile::tempdir().unwrap();
+    let db = fixture(root.path());
+    assert!(tree_delta(root.path(), &db).unwrap().unwrap().fresh);
+
+    // No watcher saw this edit: only the freshness walk can.
+    write(root.path(), "apps/web/tsconfig.json", RETARGETED_TSCONFIG);
+    let delta = tree_delta(root.path(), &db).unwrap().unwrap();
+    assert!(!delta.fresh, "a tsconfig.json is a freshness input");
+    let changed: Vec<&str> = delta.changed.iter().map(|(rel, _)| rel.as_str()).collect();
+    assert_eq!(changed, ["apps/web/tsconfig.json"]);
+    apply_tree_delta(root.path(), &db, &delta).unwrap();
+    assert_eq!(call_edges(&db), retargeted());
+    assert!(tree_delta(root.path(), &db).unwrap().unwrap().fresh);
+    // The config is hashed, never stored as a source file.
+    let store = GraphStore::open(&db).unwrap();
+    assert!(
+        store
+            .file_by_path("apps/web/tsconfig.json")
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn an_update_of_a_tsconfig_should_rebind_the_imports_it_maps() {
+    let root = tempfile::tempdir().unwrap();
+    let db = fixture(root.path());
+
+    write(root.path(), "apps/web/tsconfig.json", RETARGETED_TSCONFIG);
+    update_file(root.path(), &db, "apps/web/tsconfig.json").unwrap();
+    assert_eq!(call_edges(&db), retargeted(), "retargeted");
+
+    write(root.path(), "apps/web/tsconfig.json", WEB_TSCONFIG);
+    update_file(root.path(), &db, "apps/web/tsconfig.json").unwrap();
+    assert_eq!(call_edges(&db), expected(), "restored");
 }
