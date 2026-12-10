@@ -416,16 +416,21 @@ pub fn indexability(root: &Path, rel: &str) -> Indexability {
 }
 
 /// True iff the graph walks read `rel`: a file of a supported language, a
-/// binstub whose shebang [`lang_of_file`] reads, or a `Gemfile.lock`. The
+/// binstub whose shebang [`lang_of_file`] reads, a `Gemfile.lock` or a
+/// `tsconfig*.json` ([`js_projects::is_manifest`]). The
 /// build, the freshness walks and [`indexability`] all filter through it, so
 /// they see one file set; a binstub that is not Ruby is walked and hashed,
 /// then extraction drops it, as it drops a generated blob. A lockfile is
 /// never extracted either, but it decides which `require`s name an external
 /// gem, so it is hashed into the freshness signature: a lockfile edited
 /// while no watcher ran makes the graph stale, and the delta that applies it
-/// re-resolves every Ruby import.
+/// re-resolves every Ruby import. A `tsconfig*.json` is hashed the same way
+/// for the TS/JS imports its `paths` and `baseUrl` bind.
 fn is_graph_candidate(rel: &str) -> bool {
-    lang_of(rel).is_some() || is_binstub_candidate(rel) || is_lockfile(rel)
+    lang_of(rel).is_some()
+        || is_binstub_candidate(rel)
+        || is_lockfile(rel)
+        || js_projects::is_manifest(rel)
 }
 
 /// `Gemfile.lock`, at the root or in any directory: the companion
@@ -970,7 +975,7 @@ const IMPORT_BATCH: i64 = 4096;
 /// exist ([`staging::SqlPathLookup`]): no file list is held in memory. The
 /// Ruby projects are read from the stored manifests (`Gemfile`,
 /// `*.gemspec`) and the lockfiles beside them; the TS/JS projects from the
-/// `tsconfig.json` and `package.json` files above the stored TS/JS files.
+/// `tsconfig.json` files above the stored TS/JS files.
 fn resolve_staged_imports(root: &Path, store: &GraphStore) -> Result<(), BoxErr> {
     let manifests: Vec<String> = {
         let mut stmt = store.conn().prepare(
@@ -1925,7 +1930,9 @@ fn write_rows_in(
     let ruby_inputs = files.iter().any(|&(rel, _)| {
         ruby_projects::is_manifest(rel) || lang_of(rel) == Some("ruby") || is_binstub_candidate(rel)
     });
-    if paths_changed || ruby_inputs {
+    // A `tsconfig*.json` can rebind any TS/JS import of its tree.
+    let script_inputs = files.iter().any(|&(rel, _)| js_projects::is_manifest(rel));
+    if paths_changed || ruby_inputs || script_inputs {
         let paths: Vec<String> = store.files()?.into_iter().map(|f| f.path).collect();
         let projects = ruby_projects::Projects::load(root, &paths);
         let scripts = js_projects::Projects::load(root, &paths);
@@ -1933,9 +1940,9 @@ fn write_rows_in(
         let mut stmt = store.conn().prepare(
             "SELECT f.path, i.path, t.path, i.resolved_file_id FROM imports i
              JOIN files f ON f.id = i.file_id LEFT JOIN files t ON t.id = i.resolved_file_id
-             WHERE ?1 OR f.lang = 'ruby'",
+             WHERE ?1 OR (?2 AND f.lang = 'ruby') OR (?3 AND f.lang IN ('ts', 'tsx', 'js'))",
         )?;
-        let mut rows = stmt.query([paths_changed])?;
+        let mut rows = stmt.query([paths_changed, ruby_inputs, script_inputs])?;
         while let Some(row) = rows.next()? {
             let importer: String = row.get(0)?;
             if staged.contains(importer.as_str()) || callers.contains(&importer) {
