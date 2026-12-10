@@ -14,6 +14,8 @@ use pixel_graph::{EdgeKind, GraphStore, Tier};
 
 const SHARED_MANIFEST: &str =
     r#"{ "name": "@acme/shared", "exports": { "./server": "./src/server/index.ts" } }"#;
+/// The web app links the shared package the way pnpm and yarn write it.
+const WEB_MANIFEST: &str = r#"{ "dependencies": { "@acme/shared": "workspace:*" } }"#;
 /// JSONC, as `tsc --init` writes it: comments and a trailing comma.
 const WEB_TSCONFIG: &str = r#"{
   // Next.js alias
@@ -76,6 +78,7 @@ fn call_edges(db: &Path) -> Vec<(String, String, Tier)> {
 fn fixture(root: &Path) -> PathBuf {
     write(root, "packages/shared/package.json", SHARED_MANIFEST);
     write(root, "packages/shared/src/server/index.ts", SHARED);
+    write(root, "apps/web/package.json", WEB_MANIFEST);
     write(root, "apps/web/tsconfig.json", WEB_TSCONFIG);
     write(root, "apps/web/src/lib/backend.ts", WEB_BACKEND);
     write(root, "apps/web/src/app/page.ts", WEB_PAGE);
@@ -220,4 +223,50 @@ fn an_update_of_a_tsconfig_should_rebind_the_imports_it_maps() {
     write(root.path(), "apps/web/tsconfig.json", WEB_TSCONFIG);
     update_file(root.path(), &db, "apps/web/tsconfig.json").unwrap();
     assert_eq!(call_edges(&db), expected(), "restored");
+}
+
+/// Without the dependency the web app no longer links the shared package:
+/// its `callBackend` is defined in two files and stays unresolved.
+fn unlinked() -> Vec<(String, String, Tier)> {
+    let mut edges = expected();
+    edges.retain(|(src, _, _)| src != "apps/web/src/lib/backend.ts#me#function");
+    edges
+}
+
+#[test]
+fn a_package_json_edit_should_make_the_graph_stale_and_rebind_its_imports() {
+    let root = tempfile::tempdir().unwrap();
+    let db = fixture(root.path());
+
+    write(root.path(), "apps/web/package.json", "{}");
+    let delta = tree_delta(root.path(), &db).unwrap().unwrap();
+    assert!(!delta.fresh, "a package.json is a freshness input");
+    let changed: Vec<&str> = delta.changed.iter().map(|(rel, _)| rel.as_str()).collect();
+    assert_eq!(changed, ["apps/web/package.json"]);
+    apply_tree_delta(root.path(), &db, &delta).unwrap();
+    assert_eq!(call_edges(&db), unlinked(), "unlinked");
+    assert!(tree_delta(root.path(), &db).unwrap().unwrap().fresh);
+
+    write(root.path(), "apps/web/package.json", WEB_MANIFEST);
+    update_file(root.path(), &db, "apps/web/package.json").unwrap();
+    assert_eq!(call_edges(&db), expected(), "relinked");
+}
+
+#[test]
+fn a_package_added_after_its_importer_should_be_bound_by_the_update() {
+    let root = tempfile::tempdir().unwrap();
+    let db = fixture(root.path());
+    fs::remove_dir_all(root.path().join("packages")).unwrap();
+    build_graph(root.path(), &db).unwrap();
+    let linked = edge(
+        "apps/web/src/lib/backend.ts#me#function",
+        "packages/shared/src/server/index.ts#callBackend#function",
+    );
+    assert!(!call_edges(&db).contains(&linked), "no package yet");
+
+    write(root.path(), "packages/shared/package.json", SHARED_MANIFEST);
+    update_file(root.path(), &db, "packages/shared/package.json").unwrap();
+    write(root.path(), "packages/shared/src/server/index.ts", SHARED);
+    update_file(root.path(), &db, "packages/shared/src/server/index.ts").unwrap();
+    assert_eq!(call_edges(&db), expected());
 }

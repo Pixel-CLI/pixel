@@ -15,25 +15,36 @@
 //!    config declaring `paths`. The longest matching pattern prefix wins and
 //!    its targets are tried in order.
 //!    <https://www.typescriptlang.org/tsconfig/#paths>
-//! 2. A local package: a `package.json` with a `name` in the repository. Its
-//!    `exports` decide the subpaths when present (an unexported subpath stays
-//!    unresolved, as in Node); otherwise `types`, `module`, `main`, then
-//!    `index` name its entry, and a subpath is a file of its directory.
+//! 2. A local package: a `package.json` with a `name` in the repository,
+//!    the only one of that name, that the importer can reach the way the
+//!    package manager links it: the importer is inside the package
+//!    (self-reference), a `package.json` above the importer declares the
+//!    name with a `workspace:` version or a `file:`/`link:` path to the
+//!    package, or the package's directory matches the `workspaces` globs
+//!    of a `package.json` above both. A same-named fixture or template
+//!    reached by none of these leaves the import to the registry copy.
+//!    Its `exports` decide the subpaths when present (an unexported subpath
+//!    stays unresolved, as in Node); otherwise `types`, `module`, `main`,
+//!    then `index` name its entry, and a subpath is a file of its directory.
+//!    The importer's environment picks the condition (`node`, `browser`,
+//!    `types`…), which the graph does not know: targets absent from the tree
+//!    are skipped, and two that exist and differ leave the import unresolved.
 //!    <https://nodejs.org/api/packages.html#package-entry-points>
 //!
 //! Anything else (a registry package under `node_modules`, a config extended
-//! from a package, an `exports` condition the repository has no file for)
-//! stays unresolved, and so does every specifier of an importer whose nearest
+//! from a package, an `exports` condition the repository has no file for, a
+//! workspace listed only in `pnpm-workspace.yaml` and declared without
+//! `workspace:`) stays unresolved, and so does every specifier of an importer whose nearest
 //! `tsconfig.json` exists but cannot be read (a symlink, invalid JSON): an
 //! ancestor's config may map the same alias to another app. Not read
 //! either: `jsconfig.json`, and TypeScript 5.5's `${configDir}` in an
 //! inherited target, which is joined as a literal path segment; both leave
 //! the import unresolved, never bound to another file.
 //!
-//! The configs are read as data from the working tree. Like a
-//! `Gemfile.lock`, every `tsconfig*.json` ([`is_manifest`]) is hashed into
-//! the graph's freshness signature, and an update that carries one
-//! re-resolves every TS/JS import (`write_rows_in`). A config named
+//! The manifests are read as data from the working tree. Like a
+//! `Gemfile.lock`, every `tsconfig*.json` and `package.json`
+//! ([`is_manifest`]) is hashed into the graph's freshness signature, and an
+//! update that carries one re-resolves every TS/JS import (`write_rows_in`). A config named
 //! otherwise and reached through `extends` is read, but its edit takes
 //! effect at the next full build.
 
@@ -46,12 +57,6 @@ use crate::extract::lang_of;
 
 /// How deep an `extends` chain is followed: a guard against cycles.
 const MAX_EXTENDS: usize = 8;
-
-/// The `exports` conditions tried first, in this order; the others follow
-/// in key order. `types` first: in a repository it usually names the source.
-const CONDITIONS: [&str; 7] = [
-    "types", "import", "module", "default", "require", "node", "browser",
-];
 
 /// `paths` patterns, each with its targets.
 type Patterns = Vec<(String, Vec<String>)>;
@@ -74,6 +79,18 @@ struct Package {
     entries: Vec<String>,
 }
 
+/// What a readable `package.json` says about which packages its subtree
+/// links to.
+#[derive(Debug, Default)]
+struct Links {
+    /// Dependency name → the package directory a `file:`/`link:` version
+    /// names, or `None` for a `workspace:` version. Registry versions are
+    /// left out: they link nothing of the repository by themselves.
+    local: HashMap<String, Option<String>>,
+    /// `workspaces` globs (the array, or yarn's `{ "packages": [...] }`).
+    workspaces: Vec<String>,
+}
+
 /// The TS/JS projects of a tree: its `tsconfig.json` files and local
 /// packages.
 #[derive(Debug, Default)]
@@ -83,14 +100,25 @@ pub struct Projects {
     configs: HashMap<String, Option<Config>>,
     /// Package name → every local package of that name.
     packages: HashMap<String, Vec<Package>>,
+    /// Directory → the links of its readable `package.json`.
+    links: HashMap<String, Links>,
 }
 
 /// True iff a change to `path` can change how TS/JS bare specifiers
-/// resolve: a `tsconfig*.json` (`tsconfig.json`, `tsconfig.base.json`, …).
+/// resolve: a `tsconfig*.json` (`tsconfig.json`, `tsconfig.base.json`, …)
+/// or a `package.json`.
 pub fn is_manifest(path: &str) -> bool {
     let name = path.rsplit('/').next().unwrap_or(path);
-    name.starts_with("tsconfig") && name.ends_with(".json")
+    name == "package.json" || (name.starts_with("tsconfig") && name.ends_with(".json"))
 }
+
+/// The dependency fields a package manager links from.
+const DEPENDENCY_FIELDS: [&str; 4] = [
+    "dependencies",
+    "devDependencies",
+    "peerDependencies",
+    "optionalDependencies",
+];
 
 fn dir_of(path: &str) -> &str {
     path.rfind('/').map_or("", |i| &path[..i])
@@ -148,9 +176,13 @@ impl Projects {
                 let config = read_config(&rel, &read, 0).map(Partial::finish);
                 projects.configs.insert(dir.to_string(), config);
             }
-            if let Some(manifest) = read_json(&join(dir, "package.json"), &read)
-                && let Some(name) = manifest.get("name").and_then(Value::as_str)
-            {
+            let Some(manifest) = read_json(&join(dir, "package.json"), &read) else {
+                continue;
+            };
+            projects
+                .links
+                .insert(dir.to_string(), links(dir, &manifest));
+            if let Some(name) = manifest.get("name").and_then(Value::as_str) {
                 let entries = ["types", "module", "main"]
                     .iter()
                     .filter_map(|k| manifest.get(*k).and_then(Value::as_str))
@@ -189,10 +221,15 @@ impl Projects {
             }
             None => {}
         }
-        self.resolve_package(spec, files)
+        self.resolve_package(spec, importer, files)
     }
 
-    fn resolve_package(&self, spec: &str, files: &(impl PathLookup + ?Sized)) -> Option<String> {
+    fn resolve_package(
+        &self,
+        spec: &str,
+        importer: &str,
+        files: &(impl PathLookup + ?Sized),
+    ) -> Option<String> {
         let mut segments = spec.splitn(if spec.starts_with('@') { 3 } else { 2 }, '/');
         let name_len = if spec.starts_with('@') {
             segments.next()?.len() + 1 + segments.next()?.len()
@@ -205,8 +242,99 @@ impl Projects {
         let [package] = self.packages.get(name)?.as_slice() else {
             return None;
         };
+        if !self.reaches(importer, name, &package.dir) {
+            return None;
+        }
         package.resolve(sub.trim_start_matches('/'), files)
     }
+
+    /// True iff `importer` can reach the package `name` in `dir`: from inside
+    /// it, through a `workspace:`/`file:`/`link:` dependency declared above
+    /// the importer, or as a `workspaces` member of a manifest above both.
+    fn reaches(&self, importer: &str, name: &str, dir: &str) -> bool {
+        let above = |d: &str| d.is_empty() || importer.starts_with(&format!("{d}/"));
+        if above(dir) {
+            return true;
+        }
+        let declared = ancestors(dir_of(importer))
+            .filter_map(|d| self.links.get(d)?.local.get(name))
+            .any(|path| path.as_deref().is_none_or(|p| p == dir));
+        declared
+            || ancestors(dir_of(dir)).filter(|d| above(d)).any(|root| {
+                let Some(links) = self.links.get(root) else {
+                    return false;
+                };
+                let member = dir
+                    .strip_prefix(root)
+                    .unwrap_or(dir)
+                    .trim_start_matches('/');
+                let (excluded, included): (Vec<&String>, Vec<&String>) =
+                    links.workspaces.iter().partition(|g| g.starts_with('!'));
+                included.iter().any(|g| glob_matches(g, member))
+                    && !excluded.iter().any(|g| glob_matches(&g[1..], member))
+            })
+    }
+}
+
+/// The links a `package.json` in `dir` declares.
+fn links(dir: &str, manifest: &Value) -> Links {
+    let local = DEPENDENCY_FIELDS
+        .iter()
+        .filter_map(|field| manifest.get(*field)?.as_object())
+        .flatten()
+        .filter_map(|(name, version)| {
+            let version = version.as_str()?;
+            let target = if version.starts_with("workspace:") {
+                None
+            } else {
+                let path = version
+                    .strip_prefix("file:")
+                    .or_else(|| version.strip_prefix("link:"))?;
+                Some(join(dir, path))
+            };
+            Some((name.clone(), target))
+        })
+        .collect();
+    let workspaces = match manifest.get("workspaces") {
+        Some(Value::Object(yarn)) => yarn.get("packages"),
+        other => other,
+    };
+    let workspaces = workspaces
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_string)
+        .collect();
+    Links { local, workspaces }
+}
+
+/// True iff the `workspaces` glob matches the directory `path`, both
+/// relative to the manifest declaring the glob: `*` stands for part of one
+/// segment, `**` for any number of segments.
+fn glob_matches(glob: &str, path: &str) -> bool {
+    fn segments(glob: &[&str], path: &[&str]) -> bool {
+        match (glob.split_first(), path.split_first()) {
+            (None, None) => true,
+            (Some((&"**", rest)), _) => {
+                segments(rest, path) || path.split_first().is_some_and(|(_, p)| segments(glob, p))
+            }
+            (Some((g, rest)), Some((p, tail))) => segment(g, p) && segments(rest, tail),
+            _ => false,
+        }
+    }
+    fn segment(glob: &str, name: &str) -> bool {
+        match glob.split_once('*') {
+            None => glob == name,
+            Some((head, tail)) => name.strip_prefix(head).is_some_and(|rest| {
+                (0..=rest.len()).any(|i| rest.is_char_boundary(i) && segment(tail, &rest[i..]))
+            }),
+        }
+    }
+    let glob = glob.trim_start_matches("./").trim_end_matches('/');
+    let glob: Vec<&str> = glob.split('/').filter(|s| !s.is_empty()).collect();
+    let path: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    segments(&glob, &path)
 }
 
 /// A `tsconfig.json`'s options, `extends` merged in, before `paths` are
@@ -349,7 +477,11 @@ fn substitute(target: &str, pattern: &str, spec: &str) -> String {
 }
 
 impl Package {
+    /// The file `sub` (`""` for the package itself) names. Every target
+    /// that exists in the tree is a candidate, since the importer's
+    /// environment picks the condition; two distinct ones answer `None`.
     fn resolve(&self, sub: &str, files: &(impl PathLookup + ?Sized)) -> Option<String> {
+        let probe = |target: &str| probe_js(&join(&self.dir, target), files);
         match &self.exports {
             Some(exports) => {
                 let key = if sub.is_empty() {
@@ -364,34 +496,44 @@ impl Package {
                     other => Map::from_iter([(".".to_string(), other.clone())]),
                 };
                 let (pattern, target) = best_pattern(subpaths.iter(), &key)?;
-                targets(target)
-                    .into_iter()
-                    .find_map(|t| probe_js(&join(&self.dir, &substitute(t, pattern, &key)), files))
+                only(
+                    targets(target)
+                        .into_iter()
+                        .filter_map(|t| probe(&substitute(t, pattern, &key))),
+                )
             }
-            None if sub.is_empty() => self
-                .entries
-                .iter()
-                .map(String::as_str)
-                .chain(["index"])
-                .find_map(|entry| probe_js(&join(&self.dir, entry), files)),
-            None => probe_js(&join(&self.dir, sub), files),
+            None if sub.is_empty() => {
+                let entries: Vec<String> = self.entries.iter().filter_map(|e| probe(e)).collect();
+                if entries.is_empty() {
+                    probe("index")
+                } else {
+                    only(entries.into_iter())
+                }
+            }
+            None => probe(sub),
         }
     }
 }
 
-/// The target strings of an `exports` value, preferred first.
+/// The one distinct file among `hits`, `None` when there are none or two
+/// that differ.
+fn only(hits: impl Iterator<Item = String>) -> Option<String> {
+    let mut hits: Vec<String> = hits.collect();
+    hits.sort_unstable();
+    hits.dedup();
+    match <[String; 1]>::try_from(hits) {
+        Ok([one]) => Some(one),
+        Err(_) => None,
+    }
+}
+
+/// Every target string of an `exports` value: conditions, nested
+/// conditions and fallback arrays alike (`null` excludes, so yields none).
 fn targets(value: &Value) -> Vec<&str> {
     match value {
         Value::String(one) => vec![one.as_str()],
         Value::Array(many) => many.iter().flat_map(targets).collect(),
-        Value::Object(conditions) => {
-            let known = CONDITIONS.iter().filter_map(|c| conditions.get(*c));
-            let other = conditions
-                .iter()
-                .filter(|(k, _)| !CONDITIONS.contains(&k.as_str()))
-                .map(|(_, v)| v);
-            known.chain(other).flat_map(targets).collect()
-        }
+        Value::Object(conditions) => conditions.values().flat_map(targets).collect(),
         _ => Vec::new(),
     }
 }
@@ -558,6 +700,7 @@ mod tests {
     fn a_local_package_should_resolve_through_its_exports_only() {
         let (projects, files) = tree(
             &[
+                ("package.json", r#"{"workspaces": ["packages/*"]}"#),
                 (
                     "packages/shared/package.json",
                     r#"{"name": "@acme/shared", "exports": {".": "./src/index.ts", "./server": {"types": "./src/server/index.ts", "default": "./dist/server.js"}, "./*": "./src/*"}}"#,
@@ -597,10 +740,13 @@ mod tests {
     #[test]
     fn exports_without_the_subpath_should_hide_the_file() {
         let (projects, files) = tree(
-            &[(
-                "p/package.json",
-                r#"{"name": "p", "exports": "./index.ts"}"#,
-            )],
+            &[
+                ("package.json", r#"{"workspaces": ["p"]}"#),
+                (
+                    "p/package.json",
+                    r#"{"name": "p", "exports": "./index.ts"}"#,
+                ),
+            ],
             &["p/index.ts", "p/hidden.ts", "m.ts"],
         );
         assert_eq!(
@@ -614,6 +760,7 @@ mod tests {
     fn two_local_packages_of_one_name_should_stay_unresolved() {
         let (projects, files) = tree(
             &[
+                ("package.json", r#"{"workspaces": ["a", "b"]}"#),
                 ("a/package.json", r#"{"name": "dup"}"#),
                 ("b/package.json", r#"{"name": "dup"}"#),
             ],
@@ -790,21 +937,267 @@ mod tests {
     }
 
     #[test]
-    fn only_tsconfig_json_files_should_be_manifests() {
+    fn only_tsconfig_json_and_package_json_files_should_be_manifests() {
         for path in [
             "tsconfig.json",
             "apps/web/tsconfig.base.json",
             "tsconfig.app.json",
+            "package.json",
+            "packages/shared/package.json",
         ] {
             assert!(is_manifest(path), "{path}");
         }
         for path in [
-            "package.json",
+            "package-lock.json",
+            "packages/my-package.json",
             "apps/tsconfig.yaml",
             "mytsconfig.json",
             "tsconfig.json/x.ts",
         ] {
             assert!(!is_manifest(path), "{path}");
         }
+    }
+
+    /// `lodash` in a fixture, an app that declares the registry `lodash`, and
+    /// the three ways a workspace package is linked.
+    fn reachability_tree() -> (Projects, Vec<String>) {
+        tree(
+            &[
+                (
+                    "package.json",
+                    r#"{"workspaces": ["packages/*", "!packages/private", "tools/**"]}"#,
+                ),
+                (
+                    "apps/web/package.json",
+                    r#"{"dependencies": {"lodash": "^4.17.0", "pnpm-lib": "workspace:*"}, "devDependencies": {"linked": "file:../../vendor/linked"}}"#,
+                ),
+                ("test/fixtures/lodash/package.json", r#"{"name": "lodash"}"#),
+                ("packages/ui/package.json", r#"{"name": "@acme/ui"}"#),
+                ("packages/private/package.json", r#"{"name": "private"}"#),
+                ("tools/deep/gen/package.json", r#"{"name": "gen"}"#),
+                ("libs/pnpm/package.json", r#"{"name": "pnpm-lib"}"#),
+                ("vendor/linked/package.json", r#"{"name": "linked"}"#),
+                ("vendor/other/package.json", r#"{"name": "other"}"#),
+            ],
+            &[
+                "apps/web/src/m.ts",
+                "test/fixtures/lodash/index.js",
+                "test/fixtures/lodash/test.ts",
+                "packages/ui/index.ts",
+                "packages/private/index.ts",
+                "tools/deep/gen/index.ts",
+                "libs/pnpm/index.ts",
+                "vendor/linked/index.ts",
+                "vendor/other/index.ts",
+                "elsewhere/n.ts",
+            ],
+        )
+    }
+
+    #[test]
+    fn a_same_named_fixture_outside_the_workspace_should_stay_unresolved() {
+        let (projects, files) = reachability_tree();
+        assert_eq!(
+            resolve(&projects, &files, "lodash", "apps/web/src/m.ts"),
+            None
+        );
+        // From inside the package, its name is a self-reference.
+        assert_eq!(
+            resolve(&projects, &files, "lodash", "test/fixtures/lodash/test.ts").as_deref(),
+            Some("test/fixtures/lodash/index.js")
+        );
+    }
+
+    #[test]
+    fn a_workspace_package_should_be_reached_the_way_the_package_manager_links_it() {
+        let (projects, files) = reachability_tree();
+        let r = |spec, importer| resolve(&projects, &files, spec, importer);
+        // A `workspaces` member, declared or not.
+        assert_eq!(
+            r("@acme/ui", "apps/web/src/m.ts").as_deref(),
+            Some("packages/ui/index.ts")
+        );
+        assert_eq!(
+            r("@acme/ui", "elsewhere/n.ts").as_deref(),
+            Some("packages/ui/index.ts")
+        );
+        assert_eq!(
+            r("gen", "elsewhere/n.ts").as_deref(),
+            Some("tools/deep/gen/index.ts")
+        );
+        // A negated glob takes the directory out.
+        assert_eq!(r("private", "apps/web/src/m.ts"), None);
+        // `workspace:` and `file:` reach only the importers below the
+        // manifest declaring them.
+        assert_eq!(
+            r("pnpm-lib", "apps/web/src/m.ts").as_deref(),
+            Some("libs/pnpm/index.ts")
+        );
+        assert_eq!(r("pnpm-lib", "elsewhere/n.ts"), None);
+        assert_eq!(
+            r("linked", "apps/web/src/m.ts").as_deref(),
+            Some("vendor/linked/index.ts")
+        );
+        assert_eq!(r("linked", "elsewhere/n.ts"), None);
+        assert_eq!(r("other", "apps/web/src/m.ts"), None);
+    }
+
+    #[test]
+    fn a_file_dependency_should_reach_only_the_directory_it_names() {
+        let (projects, files) = tree(
+            &[
+                ("package.json", r#"{"dependencies": {"x": "file:./b"}}"#),
+                ("a/package.json", r#"{"name": "x"}"#),
+            ],
+            &["a/index.ts", "m.ts"],
+        );
+        assert_eq!(resolve(&projects, &files, "x", "m.ts"), None);
+    }
+
+    #[test]
+    fn workspace_globs_should_match_whole_segments() {
+        for (glob, path) in [
+            ("packages/*", "packages/ui"),
+            ("./packages/*/", "packages/ui"),
+            ("packages/app-*", "packages/app-web"),
+            ("tools/**", "tools/a/b"),
+            ("**/pkg", "a/b/pkg"),
+            ("ui", "ui"),
+        ] {
+            assert!(glob_matches(glob, path), "{glob} {path}");
+        }
+        for (glob, path) in [
+            ("packages/*", "packages/ui/nested"),
+            ("packages/*", "packages"),
+            ("packages/app-*", "packages/lib-web"),
+            ("packages/*-web", "packages/web-app"),
+            ("ui", "uix"),
+        ] {
+            assert!(!glob_matches(glob, path), "{glob} {path}");
+        }
+    }
+
+    /// A root that links every package under `p/`, plus `m.ts`.
+    fn package(manifest: &str, sources: &[&str]) -> (Projects, Vec<String>) {
+        let mut all = vec!["m.ts"];
+        all.extend_from_slice(sources);
+        tree(
+            &[
+                ("package.json", r#"{"workspaces": ["p"]}"#),
+                ("p/package.json", manifest),
+            ],
+            &all,
+        )
+    }
+
+    #[test]
+    fn two_existing_targets_of_different_conditions_should_stay_unresolved() {
+        let manifest =
+            r#"{"name": "p", "exports": {"node": "./src/node.ts", "browser": "./src/browser.ts"}}"#;
+        let (projects, files) = package(manifest, &["p/src/node.ts", "p/src/browser.ts"]);
+        assert_eq!(resolve(&projects, &files, "p", "m.ts"), None);
+        // With one of them absent from the tree, the other is the answer,
+        // whatever its condition is called.
+        let (projects, files) = package(manifest, &["p/src/browser.ts"]);
+        assert_eq!(
+            resolve(&projects, &files, "p", "m.ts").as_deref(),
+            Some("p/src/browser.ts")
+        );
+        let (projects, files) = package(
+            r#"{"name": "p", "exports": {"worker": "./w.ts"}}"#,
+            &["p/w.ts"],
+        );
+        assert_eq!(
+            resolve(&projects, &files, "p", "m.ts").as_deref(),
+            Some("p/w.ts")
+        );
+    }
+
+    #[test]
+    fn a_fallback_array_should_skip_absent_targets() {
+        let (projects, files) = package(
+            r#"{"name": "p", "exports": {".": ["./dist/index.js", {"types": "./src/index.ts"}]}}"#,
+            &["p/src/index.ts"],
+        );
+        assert_eq!(
+            resolve(&projects, &files, "p", "m.ts").as_deref(),
+            Some("p/src/index.ts")
+        );
+    }
+
+    #[test]
+    fn root_conditions_should_name_the_package_entry_only() {
+        let (projects, files) = package(
+            r#"{"name": "p", "exports": {"types": "./src/index.ts", "default": "./dist/index.js"}}"#,
+            &["p/src/index.ts", "p/src/x.ts"],
+        );
+        assert_eq!(
+            resolve(&projects, &files, "p", "m.ts").as_deref(),
+            Some("p/src/index.ts")
+        );
+        assert_eq!(resolve(&projects, &files, "p/src/x", "m.ts"), None);
+    }
+
+    #[test]
+    fn a_null_target_should_exclude_its_subpaths() {
+        let (projects, files) = package(
+            r#"{"name": "p", "exports": {"./*": "./src/*.ts", "./internal/*": null}}"#,
+            &["p/src/a.ts", "p/src/internal/b.ts"],
+        );
+        assert_eq!(
+            resolve(&projects, &files, "p/a", "m.ts").as_deref(),
+            Some("p/src/a.ts")
+        );
+        assert_eq!(resolve(&projects, &files, "p/internal/b", "m.ts"), None);
+    }
+
+    #[test]
+    fn entry_fields_naming_two_existing_files_should_stay_unresolved() {
+        let (projects, files) = package(
+            r#"{"name": "p", "types": "index.d.ts", "main": "index.js"}"#,
+            &["p/index.d.ts", "p/index.js"],
+        );
+        assert_eq!(resolve(&projects, &files, "p", "m.ts"), None);
+        // Two fields naming the same file are one candidate.
+        let (projects, files) = package(
+            r#"{"name": "p", "types": "src/index.ts", "module": "./src/index.ts", "main": "dist/index.js"}"#,
+            &["p/src/index.ts", "p/index.ts"],
+        );
+        assert_eq!(
+            resolve(&projects, &files, "p", "m.ts").as_deref(),
+            Some("p/src/index.ts")
+        );
+    }
+
+    #[test]
+    fn index_should_answer_only_when_no_entry_field_exists() {
+        let (projects, files) =
+            package(r#"{"name": "p", "main": "dist/index.js"}"#, &["p/index.ts"]);
+        assert_eq!(
+            resolve(&projects, &files, "p", "m.ts").as_deref(),
+            Some("p/index.ts")
+        );
+    }
+
+    #[test]
+    fn a_paths_alias_should_win_over_a_local_package_of_the_same_name() {
+        let (projects, files) = tree(
+            &[
+                ("package.json", r#"{"workspaces": ["packages/*"]}"#),
+                (
+                    "packages/shared/package.json",
+                    r#"{"name": "@acme/shared"}"#,
+                ),
+                (
+                    "tsconfig.json",
+                    r#"{"compilerOptions": {"paths": {"@acme/shared": ["./vendor/shared.ts"]}}}"#,
+                ),
+            ],
+            &["packages/shared/index.ts", "vendor/shared.ts", "m.ts"],
+        );
+        assert_eq!(
+            resolve(&projects, &files, "@acme/shared", "m.ts").as_deref(),
+            Some("vendor/shared.ts")
+        );
     }
 }
