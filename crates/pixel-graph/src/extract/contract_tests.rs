@@ -653,6 +653,66 @@ fn ts_new_should_call_only_a_bare_constructor_identifier() {
     assert!(references(&fx).contains(&("onReady".into(), None)));
 }
 
+/// Every shape a `this.<field>` receiver takes: the class states the
+/// field's type or not, and `this` is the class's or rebound.
+const TS_TYPED_FIELDS: &str = "\
+export class Svc {
+  private readonly typed: Repo;
+  private generic: Model<User>;
+  private nested: db.Repo;
+  private union: Repo | Other;
+  private list: Repo[];
+  constructor(private readonly injected: Repo, plain: Repo, public pub: Repo) {}
+  run() {
+    this.typed.viaField();
+    this.generic.viaGeneric();
+    this.nested.viaNested();
+    this.union.viaUnion();
+    this.list.viaArray();
+    this.injected.viaInjected();
+    this.plain.viaPlain();
+    this.pub.viaPublic();
+    this.missing.viaUntyped();
+    const arrow = () => this.injected.viaArrow();
+    function inner() { this.injected.viaFunction(); }
+    const expr = function () { this.injected.viaFunctionExpr(); };
+    function* gen() { this.injected.viaGenerator(); }
+    const obj = { m() { this.injected.viaObjectMethod(); } };
+  }
+}
+";
+
+#[test]
+fn a_ts_call_on_a_typed_field_should_record_the_stated_class_as_receiver() {
+    let fx = extract("src/svc.ts", TS_TYPED_FIELDS);
+    for (callee, receiver) in [
+        ("viaField", ".Repo"),
+        ("viaGeneric", ".Model"),
+        ("viaNested", ".Repo"),
+        ("viaInjected", ".Repo"),
+        ("viaPublic", ".Repo"),
+        // An arrow keeps the class's `this`.
+        ("viaArrow", ".Repo"),
+        // Not a single class name.
+        ("viaUnion", "this.union"),
+        ("viaArray", "this.list"),
+        // A constructor parameter without a modifier declares no field.
+        ("viaPlain", "this.plain"),
+        ("viaUntyped", "this.missing"),
+        // `function`, a generator and an object literal's method rebind `this`.
+        ("viaFunction", "this.injected"),
+        ("viaFunctionExpr", "this.injected"),
+        ("viaGenerator", "this.injected"),
+        ("viaObjectMethod", "this.injected"),
+    ] {
+        assert_eq!(
+            call_receiver(&fx, callee).as_deref(),
+            Some(receiver),
+            "{callee}"
+        );
+    }
+}
+
 #[test]
 fn ts_member_call_should_keep_the_whole_object_expression_as_receiver() {
     let fx = extract("src/shapes.ts", TS_SRC);

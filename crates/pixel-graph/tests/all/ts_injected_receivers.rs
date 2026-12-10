@@ -11,7 +11,7 @@
 use std::fs;
 
 use pixel_graph::build::{build_graph, update_file};
-use pixel_graph::{EdgeKind, GraphStore};
+use pixel_graph::{EdgeKind, GraphStore, Tier};
 
 const USERS: &str = "\
 export class UserService {
@@ -62,8 +62,8 @@ export class UserService {
 }
 ";
 
-/// `(caller, callee file, callee)` of every calls edge of the store.
-fn call_edges(store: &GraphStore) -> Vec<(String, String, String)> {
+/// `(caller, callee file, callee, tier)` of every calls edge of the store.
+fn call_edges(store: &GraphStore) -> Vec<(String, String, String, Tier)> {
     let mut edges = Vec::new();
     for file in store.files().unwrap() {
         for symbol in store.symbols_in_file(file.id).unwrap() {
@@ -77,20 +77,22 @@ fn call_edges(store: &GraphStore) -> Vec<(String, String, String)> {
                         |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
                     )
                     .unwrap();
-                edges.push((symbol.qualified.clone(), callee.0, callee.1));
+                edges.push((symbol.qualified.clone(), callee.0, callee.1, edge.tier));
             }
         }
     }
-    edges.sort();
+    edges.sort_by(|a, b| (&a.0, &a.1, &a.2).cmp(&(&b.0, &b.1, &b.2)));
     edges
 }
 
-fn expected() -> Vec<(String, String, String)> {
+/// A typed receiver asserts the field's class, not the callee: `probable`.
+fn expected() -> Vec<(String, String, String, Tier)> {
     let edge = |file: &str, callee: &str| {
         (
             "CheckoutService.pay".to_string(),
             format!("src/{file}"),
             callee.to_string(),
+            Tier::Probable,
         )
     };
     vec![
@@ -134,4 +136,79 @@ fn a_call_on_an_injected_field_links_to_the_method_of_its_stated_class() {
     fs::write(src.join("legacy/user.service.ts"), LEGACY_USERS).unwrap();
     update_file(root.path(), &db, "src/legacy/user.service.ts").unwrap();
     edges("after a second UserService appeared");
+}
+
+const CONFIG: &str = "\
+export class ConfigService {
+  get(key: string): string {
+    return key;
+  }
+}
+";
+/// Another `get`, so the name alone stays ambiguous.
+const CACHE: &str = "\
+export class Cache {
+  get(key: string): string {
+    return key;
+  }
+}
+";
+const APP: &str = "\
+import { ConfigService } from '@nestjs/config';
+import { UserService as Users } from './user/user.service';
+
+export class AppService {
+  constructor(
+    private readonly config: ConfigService,
+    private readonly users: Users,
+  ) {}
+
+  boot(): void {
+    this.config.get('PORT');
+    this.users.findById('me');
+  }
+}
+";
+
+#[test]
+fn a_package_type_should_not_take_a_same_named_class_and_an_alias_should_reach_its_own() {
+    let root = tempfile::tempdir().unwrap();
+    let src = root.path().join("src");
+    for dir in ["user", "order", "config", "cache"] {
+        fs::create_dir_all(src.join(dir)).unwrap();
+    }
+    fs::write(src.join("user/user.service.ts"), USERS).unwrap();
+    fs::write(src.join("order/order.service.ts"), ORDERS).unwrap();
+    fs::write(src.join("config/config.service.ts"), CONFIG).unwrap();
+    fs::write(src.join("cache/cache.ts"), CACHE).unwrap();
+    fs::write(src.join("app.service.ts"), APP).unwrap();
+    let db = root.path().join(".pixel/graph.db");
+    fs::create_dir_all(db.parent().unwrap()).unwrap();
+    build_graph(root.path(), &db).unwrap();
+    // `ConfigService` is `@nestjs/config`'s: the repository's class of that
+    // name is not it, and `get` alone names two methods. `Users` is the
+    // imported `UserService` under another name.
+    let want = vec![(
+        "AppService.boot".to_string(),
+        "src/user/user.service.ts".to_string(),
+        "UserService.findById".to_string(),
+        Tier::Probable,
+    )];
+    let boot = |when: &str| {
+        let edges: Vec<_> = call_edges(&GraphStore::open(&db).unwrap())
+            .into_iter()
+            .filter(|e| e.0 == "AppService.boot")
+            .collect();
+        assert_eq!(edges, want, "{when}");
+    };
+    boot("full build");
+    for (path, source) in [
+        ("src/app.service.ts", APP),
+        ("src/config/config.service.ts", CONFIG),
+        ("src/user/user.service.ts", USERS),
+    ] {
+        fs::write(root.path().join(path), format!("{source}// touched\n")).unwrap();
+        update_file(root.path(), &db, path).unwrap();
+        boot(&format!("after an update of {path}"));
+    }
 }

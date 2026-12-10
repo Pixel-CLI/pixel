@@ -930,7 +930,11 @@ impl ResolveIndex {
     /// class; the method is the one that class's file defines under the class.
     /// `None` when the type resolves to nothing or to no class (an interface,
     /// a package type), or when the class does not define `name` itself (an
-    /// inherited method: the base class is not followed).
+    /// inherited method: the base class is not followed). A type some import
+    /// of the caller binds but does not resolve (`ConfigService` from
+    /// `@nestjs/config`) is that package's: the one same-named class of the
+    /// repository (T2) is not it. An aliased import (`UserService as Users`)
+    /// finds the class under its own name.
     fn typed_member_match(
         &self,
         caller_file_id: i64,
@@ -941,14 +945,21 @@ impl ResolveIndex {
         if !is_plain_ident(ty) {
             return None;
         }
-        let (Decision::Exact(class) | Decision::Probable(class)) =
-            self.decide_raw(caller_file_id, ty, site_line)
-        else {
-            return None;
+        // `import_tier` answers only `Exact`: a `Probable` here is T2.
+        let class = match self.decide_raw(caller_file_id, ty, site_line) {
+            Decision::Exact(class) => class,
+            Decision::Probable(class)
+                if !self.bound.contains(&(caller_file_id, ty.to_string())) =>
+            {
+                class
+            }
+            _ => return None,
         };
+        let qualified = self.qualified_of.get(&class)?;
+        let class_name = qualified.rsplit('.').next().unwrap_or(qualified);
         let class = self
             .by_name
-            .get(ty)?
+            .get(class_name)?
             .iter()
             .find(|c| c.symbol_id == class && c.kind == SymbolKind::Class)?;
         let method = format!("{}.{name}", self.qualified_of.get(&class.symbol_id)?);
