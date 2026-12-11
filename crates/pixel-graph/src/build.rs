@@ -229,7 +229,8 @@ pub const EXTRACTOR_VERSION_KEY: &str = "extractor_version";
 ///    instance-method symbol of the class (`Klass#test_x`) that encloses the
 ///    block's calls, so they reach the class's instance methods (#1531).
 /// 44: Ruby call callee offsets and AST-owned blocks in recognized test DSLs.
-pub const EXTRACTOR_VERSION: &str = "44";
+/// 45: resolve project helpers inherited through Rails framework test bases.
+pub const EXTRACTOR_VERSION: &str = "45";
 
 /// True iff the graph's rows were written by the current extractor, from
 /// the Rust and Ruby sources the switches ask for now

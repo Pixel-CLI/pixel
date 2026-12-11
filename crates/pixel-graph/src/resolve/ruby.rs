@@ -145,7 +145,31 @@ impl Index {
             let (owner, mixin) = row?;
             index.mixins.entry(owner).or_default().push(mixin);
         }
+        index.add_rails_test_ancestry();
         Ok(index)
+    }
+
+    /// Rails defines this superclass in the gem. A project can reopen either
+    /// class without restating the inheritance; an explicit project
+    /// superclass takes precedence over the framework convention.
+    /// <https://github.com/rails/rails/blob/v8.1.0/actionpack/lib/action_dispatch/testing/integration.rb>
+    fn add_rails_test_ancestry(&mut self) {
+        const BASE: &str = "ActiveSupport::TestCase";
+        const INTEGRATION: &str = "ActionDispatch::IntegrationTest";
+        if !self.classes.contains(BASE) {
+            return;
+        }
+        let mixins = self.mixins.entry(INTEGRATION.into()).or_default();
+        if !mixins.iter().any(|m| m.kind == "superclass") {
+            self.constants.insert(INTEGRATION.into());
+            mixins.push(Mixin {
+                // A rooted target needs no lexical file or line.
+                file: 0,
+                line: 0,
+                kind: "superclass".into(),
+                target: Some(format!("::{BASE}")),
+            });
+        }
     }
 
     /// The constant a declared ancestor names, looked up where Ruby evaluates

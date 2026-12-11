@@ -510,3 +510,63 @@ fn ruby_ancestor_edges_should_follow_incremental_changes() {
     update_file(root.path(), &db, shadow).unwrap();
     assert_chains(&db);
 }
+
+#[test]
+fn rails_test_subclasses_should_inherit_project_helpers_through_the_gem() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let db = root.join("graph.db");
+    write(
+        root,
+        "test/helpers.rb",
+        "module Helpers\n  def visit_home = nil\nend\n",
+    );
+    let helper = "class ActiveSupport::TestCase\n  include Helpers\n  def sign_in_as = nil\nend\n";
+    write(root, "test/test_helper.rb", helper);
+    // Competing definitions rule out resolution by method name alone.
+    write(
+        root,
+        "other.rb",
+        "class Other\n  def visit_home = nil\n  def sign_in_as = nil\nend\n",
+    );
+    for (name, base) in [
+        ("Direct", "ActiveSupport::TestCase"),
+        ("Integration", "ActionDispatch::IntegrationTest"),
+    ] {
+        write(
+            root,
+            &format!("test/{name}.rb"),
+            &format!(
+                "class {name} < {base}\n  test \"home\" do\n    sign_in_as\n    visit_home\n  end\nend\n"
+            ),
+        );
+    }
+    build_graph(root, &db).unwrap();
+    let expected = vec![
+        edge(
+            "sign_in_as",
+            "ActiveSupport::TestCase#sign_in_as",
+            Tier::Probable,
+        ),
+        edge("visit_home", "Helpers#visit_home", Tier::Probable),
+    ];
+    let calls = |name| {
+        calls_from(
+            &GraphStore::open(&db).unwrap(),
+            &uid(&format!("test/{name}.rb"), &format!("{name}#test_home")),
+        )
+    };
+    assert_eq!(calls("Direct"), expected);
+    assert_eq!(calls("Integration"), expected);
+
+    write(
+        root,
+        "test/test_helper.rb",
+        "class ActiveSupport::TestCase\nend\n",
+    );
+    update_file(root, &db, "test/test_helper.rb").unwrap();
+    assert!(!calls("Integration").iter().any(|e| expected.contains(e)));
+    write(root, "test/test_helper.rb", helper);
+    update_file(root, &db, "test/test_helper.rb").unwrap();
+    assert_eq!(calls("Integration"), expected);
+}
