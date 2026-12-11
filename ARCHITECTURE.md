@@ -872,7 +872,8 @@ envelope talks to the daemon socket directly.
   through resolution and replay so rename can verify and edit the individual
   occurrence.
 - A project reopening of `ActiveSupport::TestCase` also contributes inherited
-  helpers through the Rails superclass of `ActionDispatch::IntegrationTest`.
+  helpers through framework test bases, including integration, system,
+  controller, mailer and job tests.
   An explicit project superclass overrides this framework convention.
 - Ruby ancestors are stored as declared, in the graph's `ruby_mixins` table
   (owner, `superclass`/`include`/`prepend`/`extend`, `included:`-prefixed

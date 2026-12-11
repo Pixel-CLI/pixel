@@ -532,6 +532,8 @@ fn rails_test_subclasses_should_inherit_project_helpers_through_the_gem() {
     for (name, base) in [
         ("Direct", "ActiveSupport::TestCase"),
         ("Integration", "ActionDispatch::IntegrationTest"),
+        ("System", "ActionDispatch::SystemTestCase"),
+        ("Mailer", "ActionMailer::TestCase"),
     ] {
         write(
             root,
@@ -558,6 +560,8 @@ fn rails_test_subclasses_should_inherit_project_helpers_through_the_gem() {
     };
     assert_eq!(calls("Direct"), expected);
     assert_eq!(calls("Integration"), expected);
+    assert_eq!(calls("System"), expected);
+    assert_eq!(calls("Mailer"), expected);
 
     write(
         root,
