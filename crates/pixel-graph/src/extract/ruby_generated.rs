@@ -84,21 +84,17 @@ struct Generated {
 /// generated method as the instance block's symbol too, so its body has
 /// exactly one caller identity. Dynamic names keep the anonymous DSL block.
 pub(super) fn memoized_helper(w: &mut Walker, call: Node, method: &str) -> bool {
-    if !matches!(method, "let" | "let!" | "subject" | "subject!") {
-        return false;
-    }
-    let Some(args) = call.child_by_field_name("arguments") else {
+    let Some(arg) = memoized_name_node(call, method) else {
         return false;
     };
-    let [arg] = positional(args)[..] else {
-        return false;
-    };
-    if !matches!(arg.kind(), "simple_symbol" | "delimited_symbol") {
-        return false;
-    }
     let Some(name) = literal_name(w, arg) else {
         return false;
     };
+    // These names either raise in RSpec or would corrupt the graph's
+    // qualified method separator.
+    if matches!(name.as_str(), "initialize" | "to_s") || name.contains(['#', '.']) {
+        return false;
+    }
     push(
         w,
         call,
@@ -106,8 +102,32 @@ pub(super) fn memoized_helper(w: &mut Walker, call: Node, method: &str) -> bool 
             names: vec![name],
             separator: '#',
             forwards_to: None,
+            sigs: Vec::new(),
         },
+        false,
     )
+}
+
+pub(crate) fn is_memoized_dsl(method: &str) -> bool {
+    matches!(method, "let" | "let!" | "subject" | "subject!")
+}
+
+/// The sole literal symbol argument of an instance-side RSpec declaration.
+pub(crate) fn memoized_name_node<'tree>(call: Node<'tree>, method: &str) -> Option<Node<'tree>> {
+    if !is_memoized_dsl(method)
+        || call.child_by_field_name("receiver").is_some()
+        || call.child_by_field_name("block").is_none()
+    {
+        return None;
+    }
+    let args = call.child_by_field_name("arguments")?;
+    let mut cursor = args.walk();
+    let mut args = args
+        .named_children(&mut cursor)
+        .filter(|n| n.kind() != "comment");
+    let arg = args.next()?;
+    (args.next().is_none() && matches!(arg.kind(), "simple_symbol" | "delimited_symbol"))
+        .then_some(arg)
 }
 
 /// Record the methods a receiver-less declaration `call` of `method` defines

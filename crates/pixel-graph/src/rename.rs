@@ -252,6 +252,18 @@ pub fn plan(
             plan.files.insert(path, edits);
         }
     }
+    if extract::lang_of_file(&def_path, &[]) == Some("ruby")
+        && rspec_memoized_method(sym)
+        && !plan
+            .files
+            .get(&def_path)
+            .is_some_and(|edits| edits.iter().any(|edit| edit.kind == SiteKind::Definition))
+    {
+        return Err(format!(
+            "rename: {def_path}:{} has no unique verified memoized helper declaration",
+            sym.start_line
+        ));
+    }
     Ok(plan)
 }
 
@@ -369,6 +381,16 @@ fn verify_site(
                 );
             }
         }
+        SiteKind::Definition
+            if extract::lang_of_file(path, content) == Some("ruby")
+                && rspec_memoized_method(sym) =>
+        {
+            let mut memoized = Vec::new();
+            collect_memoized_definitions(tree.root_node(), content, sym, &mut memoized);
+            if let [edit] = memoized.as_slice() {
+                edits.push(edit.clone());
+            }
+        }
         _ => {
             let candidates = identifier_nodes_on_line(tree, content, site.line, &sym.name);
             let chosen = match site.kind {
@@ -399,6 +421,63 @@ fn verify_site(
                 edits.push(edit_of(node, site));
             }
         }
+    }
+}
+
+fn rspec_memoized_method(sym: &SymbolRow) -> bool {
+    let method = sym
+        .sig
+        .split(|ch: char| ch.is_whitespace() || ch == '(')
+        .next();
+    sym.qualified
+        .split_once('#')
+        .is_some_and(|(owner, _)| extract::ruby_instance_blocks::is_group(owner))
+        && method.is_some_and(extract::ruby_generated::is_memoized_dsl)
+}
+
+/// Find the literal name bytes on a call whose span and signature match the graph.
+fn collect_memoized_definitions(
+    node: Node,
+    content: &[u8],
+    sym: &SymbolRow,
+    out: &mut Vec<RenameEdit>,
+) {
+    let row = sym.start_line.saturating_sub(1) as usize;
+    if node_outside_row(node, row) {
+        return;
+    }
+    if node.kind() == "call"
+        && node.start_position().row == row
+        && node.end_position().row + 1 == sym.end_line as usize
+        && node
+            .utf8_text(content)
+            .is_ok_and(|text| text.starts_with(&sym.sig))
+        && let Some(method) = node.child_by_field_name("method")
+        && let Ok(method) = method.utf8_text(content)
+        && let Some(arg) = extract::ruby_generated::memoized_name_node(node, method)
+        && let Ok(text) = arg.utf8_text(content)
+    {
+        let literal = format!(":{}", sym.name);
+        let prefix = if text == literal {
+            Some(1)
+        } else if text == format!(r#":"{}""#, sym.name) || text == format!(":'{}'", sym.name) {
+            Some(2)
+        } else {
+            None
+        };
+        if let Some(prefix) = prefix {
+            let start = arg.start_byte() + prefix;
+            out.push(RenameEdit {
+                start_byte: start,
+                end_byte: start + sym.name.len(),
+                line: extract::line_start(arg),
+                kind: SiteKind::Definition,
+            });
+        }
+    }
+    let mut cursor = node.walk();
+    for child in node.named_children(&mut cursor) {
+        collect_memoized_definitions(child, content, sym, out);
     }
 }
 
@@ -928,6 +1007,50 @@ mod tests {
             .into_iter()
             .find(|s| s.name == "loginUser")
             .expect("loginUser must be in the fixture graph")
+    }
+
+    #[test]
+    fn rename_should_update_the_memoized_declaration_and_its_calls() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("memo_spec.rb");
+        std::fs::write(
+            &path,
+            "RSpec.describe do\n  let(\n    :user\n  ) { build(:user) }\n  it { expect(user) }\nend\n",
+        )
+        .unwrap();
+        let db = dir.path().join("graph.db");
+        crate::build::build_graph(dir.path(), &db).unwrap();
+        let store = GraphStore::open(&db).unwrap();
+        let sym = store.symbols_by_name("user", None, 10).unwrap().remove(0);
+        let plan = plan(&store, dir.path(), &sym, "account").unwrap();
+        assert!(plan.skipped.is_empty(), "{:?}", plan.skipped);
+        apply(dir.path(), &plan, "user", "account").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(path).unwrap(),
+            "RSpec.describe do\n  let(\n    :account\n  ) { build(:user) }\n  it { expect(account) }\nend\n",
+        );
+    }
+
+    #[test]
+    fn rename_should_refuse_when_memoized_declarations_are_ambiguous() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("memo_spec.rb");
+        std::fs::write(
+            path,
+            "RSpec.describe { let(:user) { nil }; it { user } }; RSpec.describe { let(:user) { nil }; it { user } }\n",
+        )
+        .unwrap();
+        let db = dir.path().join("graph.db");
+        crate::build::build_graph(dir.path(), &db).unwrap();
+        let store = GraphStore::open(&db).unwrap();
+        let syms = store.symbols_by_name("user", None, 10).unwrap();
+        assert_eq!(syms.len(), 2);
+        for sym in syms {
+            assert_eq!(
+                plan(&store, dir.path(), &sym, "account").unwrap_err(),
+                "rename: memo_spec.rb:1 has no unique verified memoized helper declaration",
+            );
+        }
     }
 
     /// The plan the CLI test proved end-to-end, asserted at the engine
