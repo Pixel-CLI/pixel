@@ -8494,6 +8494,92 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// `changes` states its completeness three times: the risk step for
+    /// unresolved same-name sites, the `lower bound:` note, and the
+    /// envelope's `epistemics.lower_bound` an agent is told to read. They
+    /// must agree, or the envelope calls an answer complete whose risk label
+    /// says it is not (#1528). `produce` has two definitions and one
+    /// importless call site, so editing one leaves that site unresolved;
+    /// editing the uniquely named `helper` leaves nothing unresolved.
+    #[test]
+    fn changes_epistemics_lower_bound_agrees_with_risk_and_note() {
+        let (_scratch, root) = tmpdir("changes-lower-bound");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        for (name, body) in [
+            ("a", "pub fn produce() -> i32 { 1 }\n"),
+            ("b", "pub fn produce() -> i32 { 2 }\n"),
+            ("c", "pub fn consumer() -> i32 { produce() }\n"),
+            ("d", "pub fn helper() -> i32 { 4 }\n"),
+        ] {
+            std::fs::write(root.join(format!("src/{name}.rs")), body).unwrap();
+        }
+        std::fs::write(
+            root.join("src/lib.rs"),
+            "pub mod a;\npub mod b;\npub mod c;\npub mod d;\n",
+        )
+        .unwrap();
+        git(&root, &["init", "-q"]);
+        git(&root, &["add", "."]);
+        git(&root, &["commit", "-qm", "base"]);
+        let changes = |svc: &mut Service| {
+            let resp = svc.handle(Request::Changes {
+                base: None,
+                offset: None,
+                include_tests: false,
+            });
+            assert!(resp.ok, "{resp:?}");
+            resp
+        };
+
+        std::fs::write(root.join("src/d.rs"), "pub fn helper() -> i32 { 5 }\n").unwrap();
+        let mut svc = Service::open(&root).unwrap();
+        let complete = changes(&mut svc);
+        let data = complete.data();
+        assert_eq!(data["risk"], "LOW", "{data}");
+        assert_eq!(
+            data["envelope_note"],
+            "all call sites for changed symbols resolved"
+        );
+        assert!(
+            !complete.epistemics.as_ref().unwrap().lower_bound,
+            "{:?}",
+            complete.epistemics
+        );
+
+        drop(svc);
+        git(&root, &["checkout", "--", "src/d.rs"]);
+        std::fs::write(root.join("src/a.rs"), "pub fn produce() -> i32 { 3 }\n").unwrap();
+        let mut svc = Service::open(&root).unwrap();
+        let bounded = changes(&mut svc);
+        let data = bounded.data();
+        assert_eq!(
+            data["risk"], "MEDIUM",
+            "no resolved caller is LOW, raised one step: {data}"
+        );
+        assert_eq!(
+            data["envelope_note"],
+            "lower bound: unresolved same-name call sites exist for produce"
+        );
+        let epistemics = bounded.epistemics.as_ref().unwrap();
+        assert!(epistemics.lower_bound, "{epistemics:?}");
+        assert!(
+            epistemics
+                .basis
+                .contains("1 unresolved same-name call site(s)"),
+            "{epistemics:?}"
+        );
+        assert_eq!(
+            complete.data()["envelope"],
+            json!({"lower_bound": false, "unresolved_same_name": 0})
+        );
+        assert_eq!(
+            data["envelope"],
+            json!({"lower_bound": true, "unresolved_same_name": 1})
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// Regression: a `Context` request with a small token budget must produce
     /// a response whose total serialized size is bounded by the budget (in
     /// tokens), not just the inner `text` field. Previously `--budget 50`

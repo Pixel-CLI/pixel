@@ -214,12 +214,12 @@ fn graph_findings(report: &ChangesReport, caps: &mut Vec<String>) -> Vec<ReviewF
         out.push(finding);
     }
 
-    // The envelope note is built by `detect` from the same-name site list;
-    // its prefix is the stable marker that lower-bound sites exist. The
-    // finding stays change-set-level: the report carries the count of
-    // affected names, not their paths. MEDIUM like `risk-climb`: it names
-    // where to look, and no edit of the change can clear it (#555).
-    if report.envelope_note.starts_with("lower bound:") {
+    // `envelope.lower_bound` is the marker that lower-bound sites exist;
+    // the note names the affected symbols. The finding stays
+    // change-set-level: the report carries the count of sites, not their
+    // paths. MEDIUM like `risk-climb`: it names where to look, and no edit
+    // of the change can clear it (#555).
+    if report.envelope.lower_bound {
         out.push(ReviewFinding {
             rule: "unresolved-callers-lower-bound".into(),
             severity: REPORT_LEVEL_SEVERITY.into(),
@@ -1330,6 +1330,10 @@ mod tests {
             affected_processes: vec![],
             consumers: vec![],
             risk: "LOW".into(),
+            envelope: crate::store::Envelope {
+                lower_bound: false,
+                unresolved_same_name: 0,
+            },
             envelope_note: String::new(),
             suggested_tests: vec![crate::changes::SuggestedTest {
                 file: "tests/produce_test.rs".into(),
