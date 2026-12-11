@@ -873,8 +873,9 @@ envelope talks to the daemon socket directly.
   occurrence.
 - A project reopening of `ActiveSupport::TestCase` also contributes inherited
   helpers through framework test bases, including integration, system,
-  controller, mailer and job tests.
-  An explicit project superclass overrides this framework convention.
+  controller, mailer and job tests. Lookup also covers explicit constructor
+  receivers such as `ActionDispatch::IntegrationTest.new`. An explicit project
+  superclass overrides the framework convention.
 - Ruby ancestors are stored as declared, in the graph's `ruby_mixins` table
   (owner, `superclass`/`include`/`prepend`/`extend`, `included:`-prefixed
   inside a concern's `included do`, the constant as written, its line;
