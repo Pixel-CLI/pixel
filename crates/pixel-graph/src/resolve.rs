@@ -1308,9 +1308,7 @@ fn ends_with_path(module: &[String], segments: &[&str]) -> bool {
             .all(|(m, s)| m == s)
 }
 
-/// True iff `receiver` is a real receiver expression (not absent and not one
-/// of the self-pseudo-receivers). `self`/`Self`/`this`/`crate`/`super` resolve
-/// against the enclosing type/module, so they keep the normal tier.
+/// Whether a Ruby method belongs to an anonymous example group.
 fn group_method(qualified: &str) -> bool {
     ruby_owner(qualified)
         .is_some_and(|(owner, _)| crate::extract::ruby_instance_blocks::is_group(owner))
@@ -1324,6 +1322,9 @@ fn ruby_owner(qualified: &str) -> Option<(&str, char)> {
     ))
 }
 
+/// True iff `receiver` is a real receiver expression (not absent and not one
+/// of the self-pseudo-receivers). `self`/`Self`/`this`/`crate`/`super` resolve
+/// against the enclosing type/module, so they keep the normal tier.
 fn has_real_receiver(receiver: Option<&str>) -> bool {
     match receiver {
         None => false,

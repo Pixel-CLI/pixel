@@ -2530,6 +2530,16 @@ fn walk_ruby(w: &mut Walker, locals: &mut RubyLocals, node: Node, role: RubyIden
     let mut pushed = false;
     let mut walked = false;
     let scope = ruby_scope_of(node.kind());
+    // A group changes self but leaves Ruby's lexical constant namespace
+    // intact. A class/module declaration in the block opens in that namespace.
+    let groups = if matches!(node.kind(), "class" | "module") {
+        w.stack
+            .iter()
+            .position(|name| ruby_instance_blocks::is_group(name))
+            .map(|first| w.stack.split_off(first))
+    } else {
+        None
+    };
     let enclosing_block = w.ruby_block_owner;
     if scope == Some(RubyScope::Gate) {
         w.ruby_block_owner = None;
@@ -2656,6 +2666,9 @@ fn walk_ruby(w: &mut Walker, locals: &mut RubyLocals, node: Node, role: RubyIden
     }
     if pushed {
         w.stack.pop();
+    }
+    if let Some(groups) = groups {
+        w.stack.extend(groups);
     }
 }
 
