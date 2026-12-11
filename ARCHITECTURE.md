@@ -871,6 +871,9 @@ envelope talks to the daemon socket directly.
   `RSpec.context` block. Ruby call rows carry the written callee's byte offset
   through resolution and replay so rename can verify and edit the individual
   occurrence.
+- A project reopening of `ActiveSupport::TestCase` also contributes inherited
+  helpers through the Rails superclass of `ActionDispatch::IntegrationTest`.
+  An explicit project superclass overrides this framework convention.
 - Ruby ancestors are stored as declared, in the graph's `ruby_mixins` table
   (owner, `superclass`/`include`/`prepend`/`extend`, `included:`-prefixed
   inside a concern's `included do`, the constant as written, its line;
