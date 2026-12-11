@@ -42,6 +42,12 @@ pub struct RawSymbol {
     /// an exact-name probe of `foo` must not promote the declaring file (see
     /// `targets::symbol_hits`). Inline modules (`mod foo { … }`) are false.
     pub module_decl: bool,
+    /// `sig` is the symbol's whole definition, not the first line of a
+    /// longer one: a Ruby accessor of a multi-name declaration (`attr_reader
+    /// :a, :b`) has its own `attr_reader :a`. Equal signatures on both sides
+    /// of a diff then mean the symbol did not change (`changes::classify`),
+    /// though the line that declares it did.
+    pub sig_is_definition: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -387,6 +393,7 @@ pub fn extract_file(path_rel: &str, content: &[u8]) -> Option<FileExtraction> {
             sig: path_rel.to_string(),
             trait_impl: false,
             module_decl: false,
+            sig_is_definition: false,
         });
         if ruby_routes::is_routes_file(path_rel) {
             push_route_references(&mut extraction, content);
@@ -601,6 +608,7 @@ impl<'a> Walker<'a> {
             trait_impl: self.in_trait_impl && kind == SymbolKind::Method,
             module_decl,
             sig: self.sig(node),
+            sig_is_definition: false,
             start_line: line_start(node),
             end_line: line_end(node),
             name,
@@ -3200,6 +3208,7 @@ mod tests {
             sig: String::new(),
             trait_impl: false,
             module_decl: false,
+            sig_is_definition: false,
         }
     }
 
