@@ -178,9 +178,11 @@ pub(super) fn open(w: &mut Walker, locals: &RubyLocals, call: Node) -> Option<us
         return None;
     }
     let index = w.symbols.len();
-    let name = block_name(w, call, &method);
-    let qualified = format!("{owner}#{name}");
-    w.push_symbol(name, qualified, SymbolKind::Method, call);
+    if !super::ruby_generated::memoized_helper(w, call, &method) {
+        let name = block_name(w, call, &method);
+        let qualified = format!("{owner}#{name}");
+        w.push_symbol(name, qualified, SymbolKind::Method, call);
+    }
     w.ruby_blocks.push(index);
     Some(index)
 }

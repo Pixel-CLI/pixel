@@ -231,7 +231,8 @@ pub const EXTRACTOR_VERSION_KEY: &str = "extractor_version";
 /// 44: Ruby call callee offsets and AST-owned blocks in recognized test DSLs.
 /// 45: resolve project helpers inherited through Rails framework test bases.
 /// 46: RSpec example groups own their methods and nested groups inherit them.
-pub const EXTRACTOR_VERSION: &str = "46";
+/// 47: named RSpec memoized helpers are callable group methods.
+pub const EXTRACTOR_VERSION: &str = "47";
 
 /// True iff the graph's rows were written by the current extractor, from
 /// the Rust and Ruby sources the switches ask for now

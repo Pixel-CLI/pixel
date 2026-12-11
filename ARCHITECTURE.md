@@ -859,12 +859,14 @@ envelope talks to the daemon socket directly.
   no method and cannot take ownership of an earlier declaration's reference.
 - RSpec example groups have anonymous class symbols identified by source path and
   position. Nested groups record the enclosing group as their superclass.
-  The block retains its lexical constant scope.
+  The block retains its lexical constant scope. A literal symbol passed to
+  `let`, `let!`, `subject` or `subject!` names the generated instance method
+  that owns the block body.
 - A Ruby block that a class-body DSL runs on an instance (ActiveSupport's
   `test "x" do`, `setup`, `teardown`; RSpec's `it`, `specify`, `example`,
   `before`, `after`, `around`, `let`, `let!`, `subject`, `subject!`) is an
   instance-method symbol of the class spanning the DSL call
-  (`Klass#test_x`, `Klass#before block`, `Klass#let :user`;
+  (`Klass#test_x`, `Klass#before block`, `Klass#user`;
   `pixel-graph/src/extract/ruby_instance_blocks.rs`) and encloses the
   block's calls and references, so every resolver path decides them from
   an instance's `self`. The DSL call and its arguments keep the class, even
