@@ -173,10 +173,9 @@ pub struct ChangesReport {
     /// and the unresolved same-name sites of every deleted one.
     pub consumers: Vec<Consumer>,
     pub risk: String,
-    /// The graph honesty header impact and uses carry: `lower_bound` when a
-    /// changed symbol's name has unresolved same-name call sites, with their
-    /// count. The one value `risk`'s raised step, `envelope_note`'s
-    /// `lower bound:` prefix and the daemon's `epistemics.lower_bound` read.
+    /// Counts unresolved call sites once per distinct affected name, including
+    /// deleted symbols. A positive count sets `lower_bound`, which drives the
+    /// assessed risk step, the envelope note and the daemon's epistemics.
     pub envelope: Envelope,
     pub envelope_note: String,
     /// Test files that exercise the changed symbols (empty unless
@@ -790,7 +789,6 @@ pub(crate) fn detect_diffs(
     let mut symbols: Vec<ChangedSymbol> = Vec::new();
     let mut proc_set: BTreeSet<String> = BTreeSet::new();
     let mut caller_ids: BTreeSet<i64> = BTreeSet::new();
-    let mut lower_bound_names: BTreeMap<String, u64> = BTreeMap::new();
     // (symbol rowid, name, path) of every affected symbol — the seeds for
     // the upstream test-file walk when `include_tests` is set.
     let mut changed_seeds: Vec<(i64, String, String)> = Vec::new();
@@ -860,10 +858,6 @@ pub(crate) fn detect_diffs(
                     }
                 }
             }
-            let env = store.envelope_for_name(&sym.name)?;
-            if env.lower_bound {
-                lower_bound_names.insert(sym.name.clone(), env.unresolved_same_name);
-            }
             if include_tests {
                 changed_seeds.push((sym.id, sym.name.clone(), fd.path.clone()));
             }
@@ -878,39 +872,6 @@ pub(crate) fn detect_diffs(
             });
         }
     }
-
-    let affected_processes: Vec<String> = proc_set.into_iter().collect();
-    let d1 = caller_ids.len();
-    let nproc = affected_processes.len();
-    let envelope = Envelope {
-        lower_bound: !lower_bound_names.is_empty(),
-        unresolved_same_name: lower_bound_names.values().sum(),
-    };
-    // No changed anchor means the graph cannot assess the diff. A clean
-    // diff still has no work to assess and keeps its LOW verdict.
-    let unassessed = !file_diffs.is_empty() && symbols.is_empty();
-    let risk = if unassessed {
-        "UNKNOWN".to_string()
-    } else {
-        change_risk(d1, nproc, envelope.lower_bound)
-    };
-    let envelope_note = if unassessed {
-        "no changed symbols mapped; inspect uncovered_changes and unanchored before assessing risk"
-            .to_string()
-    } else if envelope.lower_bound {
-        format!(
-            "lower bound: unresolved same-name call sites exist for {}",
-            lower_bound_names.into_keys().collect::<Vec<_>>().join(", ")
-        )
-    } else {
-        "all call sites for changed symbols resolved".to_string()
-    };
-
-    let (suggested_tests, suggested_tests_lower_bound, suggested_tests_note) = if include_tests {
-        suggest_tests(store, &changed_seeds)?
-    } else {
-        (Vec::new(), false, String::new())
-    };
 
     let uncovered = scan_uncovered(store, root, &runner, base_ref, file_diffs)?;
     // A deleted symbol has no edges left; its former callers are the
@@ -935,6 +896,59 @@ pub(crate) fn detect_diffs(
             });
         }
     }
+
+    let affected_names: BTreeSet<_> = symbols
+        .iter()
+        .map(|symbol| symbol.name.as_str())
+        .chain(
+            uncovered
+                .unanchored
+                .iter()
+                .map(|symbol| symbol.name.as_str()),
+        )
+        .collect();
+    let mut lower_bound_names = Vec::new();
+    let mut unresolved_same_name = 0;
+    for name in affected_names {
+        let env = store.envelope_for_name(name)?;
+        if env.lower_bound {
+            lower_bound_names.push(name);
+            unresolved_same_name += env.unresolved_same_name;
+        }
+    }
+
+    let affected_processes: Vec<String> = proc_set.into_iter().collect();
+    let d1 = caller_ids.len();
+    let nproc = affected_processes.len();
+    let envelope = Envelope {
+        lower_bound: !lower_bound_names.is_empty(),
+        unresolved_same_name,
+    };
+    // No changed anchor means the graph cannot assess the diff. A clean
+    // diff still has no work to assess and keeps its LOW verdict.
+    let unassessed = !file_diffs.is_empty() && symbols.is_empty();
+    let risk = if unassessed {
+        "UNKNOWN".to_string()
+    } else {
+        change_risk(d1, nproc, envelope.lower_bound)
+    };
+    let envelope_note = if envelope.lower_bound {
+        format!(
+            "lower bound: unresolved same-name call sites exist for {}",
+            lower_bound_names.join(", ")
+        )
+    } else if unassessed {
+        "no changed symbols mapped; inspect uncovered_changes and unanchored before assessing risk"
+            .to_string()
+    } else {
+        "all call sites for changed symbols resolved".to_string()
+    };
+
+    let (suggested_tests, suggested_tests_lower_bound, suggested_tests_note) = if include_tests {
+        suggest_tests(store, &changed_seeds)?
+    } else {
+        (Vec::new(), false, String::new())
+    };
 
     Ok(ChangesReport {
         base,
