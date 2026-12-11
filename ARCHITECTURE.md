@@ -857,6 +857,9 @@ envelope talks to the daemon socket directly.
   `:delegate`), never to the delegate's method, whose type is unknown.
   A Ruby `alias` with a parser-inserted missing name is ignored: it defines
   no method and cannot take ownership of an earlier declaration's reference.
+- RSpec example groups have anonymous class symbols identified by source path and
+  position. Nested groups record the enclosing group as their superclass.
+  The block retains its lexical constant scope.
 - A Ruby block that a class-body DSL runs on an instance (ActiveSupport's
   `test "x" do`, `setup`, `teardown`; RSpec's `it`, `specify`, `example`,
   `before`, `after`, `around`, `let`, `let!`, `subject`, `subject!`) is an

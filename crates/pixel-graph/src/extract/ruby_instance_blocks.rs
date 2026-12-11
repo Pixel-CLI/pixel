@@ -35,6 +35,72 @@ use super::{
     ruby_identifier_role, ruby_scope_of, too_deep, walk_ruby,
 };
 
+/// An example group is an anonymous class, distinct even from another
+/// describe of the same subject. A nested receiverless group subclasses
+/// its enclosing group. Only the block runs there: the receiver and
+/// arguments are walked before the group is opened.
+pub(super) fn open_group(w: &mut Walker, locals: &RubyLocals, block: Node) -> bool {
+    let Some(call) = block.parent().filter(|n| n.kind() == "call") else {
+        return false;
+    };
+    if !matches!(
+        field_text(w, call, "method").as_deref(),
+        Some("describe" | "context")
+    ) {
+        return false;
+    }
+    let receiver = field_text(w, call, "receiver");
+    let nested = receiver.is_none() && w.stack.last().is_some_and(|s| is_group(s));
+    match receiver.as_deref() {
+        Some("RSpec" | "::RSpec") => {}
+        None if !locals.instance_self()
+            && (nested
+                || (w.stack.is_empty()
+                    && (w.path.ends_with("_spec.rb")
+                        || w.path.split('/').any(|p| p == "spec")))) => {}
+        _ => return false,
+    }
+    let location = call.start_position();
+    let line = location.row + 1;
+    let column = location.column + 1;
+    let parent = nested.then(|| w.stack.join("::"));
+    let name = if nested {
+        format!("RSpec[{line}:{column}]")
+    } else {
+        let path = w
+            .path
+            .replace('%', "%25")
+            .replace('.', "%2E")
+            .replace('#', "%23")
+            .replace(':', "%3A")
+            .replace(']', "%5D");
+        format!("RSpec[{path}:{line}:{column}]")
+    };
+    let qualified = w.qualify(&name, "::");
+    if let Some(parent) = parent {
+        w.mixins.push(super::RawMixin {
+            owner: qualified.clone(),
+            kind: "superclass".into(),
+            target: Some(format!("::{parent}")),
+            site_line: super::line_start(call),
+        });
+    }
+    let index = w.symbols.len();
+    w.push_symbol(name.clone(), qualified, SymbolKind::Class, block);
+    w.ruby_blocks.push(index);
+    w.ruby_block_owner = Some(index);
+    w.stack.push(name);
+    true
+}
+
+/// Synthetic class segment used for an anonymous RSpec group.
+pub(crate) fn is_group(qualified: &str) -> bool {
+    qualified
+        .rsplit("::")
+        .next()
+        .is_some_and(|name| name.starts_with("RSpec["))
+}
+
 const ACTIVE_SUPPORT_DSL: &[&str] = &["test", "setup", "teardown"];
 const RSPEC_DSL: &[&str] = &[
     "it", "specify", "example", "before", "after", "around", "let", "let!", "subject", "subject!",
@@ -45,6 +111,9 @@ fn framework_call(w: &Walker, call: Node, method: &str) -> bool {
     let active_support = ACTIVE_SUPPORT_DSL.contains(&method);
     if !active_support && !RSPEC_DSL.contains(&method) {
         return false;
+    }
+    if !active_support {
+        return w.stack.last().is_some_and(|name| is_group(name));
     }
     let mut ancestor = call.parent();
     while let Some(node) = ancestor {
@@ -67,23 +136,6 @@ fn framework_call(w: &Walker, call: Node, method: &str) -> bool {
                                 | "ActionMailbox::TestCase"
                         )
                     });
-        }
-        if !active_support
-            && matches!(node.kind(), "block" | "do_block")
-            && node.parent().is_some_and(|group| {
-                group.kind() == "call"
-                    && group.child_by_field_name("block") == Some(node)
-                    && matches!(
-                        field_text(w, group, "receiver").as_deref(),
-                        Some("RSpec" | "::RSpec")
-                    )
-                    && matches!(
-                        field_text(w, group, "method").as_deref(),
-                        Some("describe" | "context")
-                    )
-            })
-        {
-            return true;
         }
         ancestor = node.parent();
     }

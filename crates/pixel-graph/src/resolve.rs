@@ -334,9 +334,18 @@ impl ResolveIndex {
                 if matches!(cand.kind, SymbolKind::Class | SymbolKind::Module) {
                     containers.insert(cand.symbol_id);
                 }
+                // An anonymous group's methods are callable only through its
+                // own ancestry. Keep their names for reference prefiltering.
+                let scoped = ruby_files.contains(&cand.file_id)
+                    && ruby_owner(&qualified).is_some_and(|(owner, _)| {
+                        crate::extract::ruby_instance_blocks::is_group(owner)
+                    });
                 qualified_of.insert(cand.symbol_id, qualified);
                 if callable(cand.kind) && !(walled && rust_modules.contains_key(&cand.file_id)) {
-                    by_name.entry(name.clone()).or_default().push(cand);
+                    let candidates = by_name.entry(name.clone()).or_default();
+                    if !scoped {
+                        candidates.push(cand);
+                    }
                 }
                 carried.insert(name);
             }
@@ -613,7 +622,9 @@ impl ResolveIndex {
         // ancestor: a callback in a concern, an alias of an inherited method.
         if let Some((owner, separator)) = caller_id.and_then(|c| self.reference_side(c, kind)) {
             match self.ruby_constants.lookup(owner, separator, name) {
-                ruby::Lookup::Found(id) => return Decision::Probable(id),
+                ruby::Lookup::GroupMethod(id) | ruby::Lookup::Found(id) => {
+                    return Decision::Probable(id);
+                }
                 ruby::Lookup::Abstain => return Decision::Unresolved,
                 ruby::Lookup::Own | ruby::Lookup::NotFound => {}
             }
@@ -695,6 +706,7 @@ impl ResolveIndex {
                 caller_symbol_id.and_then(|id| self.ruby_self_side(id))
         {
             match self.ruby_constants.lookup(owner, separator, name) {
+                ruby::Lookup::GroupMethod(id) => return Decision::Exact(id),
                 ruby::Lookup::Found(id) => return Decision::Probable(id),
                 ruby::Lookup::Abstain => return Decision::Unresolved,
                 ruby::Lookup::Own => {}
