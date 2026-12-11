@@ -1,1 +1,0 @@
-**graph:** Rails test subclasses and calls through a framework test class's constructor can reach helpers from a project reopening of `ActiveSupport::TestCase` and its included modules. Extractor version 45 refreshes existing graphs. ([#1561](https://github.com/Pixel-CLI/pixel/pull/1561))

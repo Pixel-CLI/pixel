@@ -1,1 +1,0 @@
-**graph:** `pixel what-changed` reports one `uncovered_changes` entry per hunk instead of one range from a file's first to its last changed line. Two one-line edits 30 000 lines apart in a file without a grammar no longer read as 30 000 uncovered lines; the `[start, end]` shape is unchanged. ([#1538](https://github.com/Pixel-CLI/pixel/pull/1538))
