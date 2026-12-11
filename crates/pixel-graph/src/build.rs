@@ -211,7 +211,10 @@ pub const EXTRACTOR_VERSION_KEY: &str = "extractor_version";
 /// 38: a TS method call on `this.<field>` records, as its receiver, the
 ///    class the field's constructor parameter property or typed declaration
 ///    states (`.UserService`), so it links that class's method (#1517).
-pub const EXTRACTOR_VERSION: &str = "38";
+/// 39: `Klass.call` / `Klass.call!` on a class whose chain includes the
+///    `interactor` gem's `Interactor` or `Interactor::Organizer` links
+///    `Klass#call` at `Probable`, as Rails job dispatch does (#1533).
+pub const EXTRACTOR_VERSION: &str = "39";
 
 /// True iff the graph's rows were written by the current extractor, from
 /// the Rust and Ruby sources the switches ask for now

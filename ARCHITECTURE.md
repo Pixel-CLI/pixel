@@ -812,7 +812,9 @@ envelope talks to the daemon socket directly.
 - Ruby constant receivers are resolved in `pixel-graph/src/resolve/ruby.rs`
   against class/module scopes, preserving the difference between nested
   declarations and `class A::B`. Unique class and constructor targets are
-  exact; job and mailer conventions are probable. Incremental updates replay
+  exact; job, mailer and `interactor` gem conventions are probable (`Klass.call`
+  and `.call!` run `Klass#call` when `include Interactor` is on its chain).
+  Incremental updates replay
   Ruby receiver edges because a new constant or factory override can change
   the target without redefining the called method. Stored receiver text
   normalizes AST-confirmed `Foo.new(args)` and `Job.set(args)` to `Foo.new`

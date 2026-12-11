@@ -394,3 +394,111 @@ fn an_unrelated_update_should_leave_constant_receiver_edges_in_place() {
     assert_eq!(deleted, Vec::<String>::new());
     assert_eq!(calls(root.path()).len(), 6);
 }
+
+/// `(site line, name)` of every unresolved row of `caller.rb`.
+fn unresolved(root: &Path) -> Vec<(u32, String)> {
+    let store = GraphStore::open(&root.join(".pixel/graph.db")).unwrap();
+    let mut query = store
+        .conn()
+        .prepare(
+            "SELECT u.site_line, u.name FROM unresolved_calls u JOIN files f ON f.id=u.file_id
+              WHERE f.path='caller.rb' ORDER BY u.site_line, u.name",
+        )
+        .unwrap();
+    query
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+const INTERACTOR_CALLER: &str = "def invoke\n ChargeBooking.call(order: 1)\n ChargeBooking.call!(order: 1)\n PlaceOrder.call(order: 1)\n RefundBooking.call(order: 1)\n Plain.call(1)\n Billing::Shadowed.call(1)\n Explicit.call(1)\n ConcernBooking.call(1)\n WrappedBooking.call(1)\nend\n";
+const INTERACTORS: &str = "class ChargeBooking\n include Interactor\n def call; end\nend\nclass PlaceOrder\n include Interactor::Organizer\n def call; end\nend\nclass ApplicationInteractor\n include ::Interactor\nend\nclass RefundBooking < ApplicationInteractor\n def call; end\nend\nclass Plain\n def call; end\nend\nmodule Billing\n module Interactor\n end\n class Shadowed\n include Interactor\n def call; end\n end\nend\nclass Explicit\n include Interactor\n def self.call(context); end\n def call; end\nend\nmodule Interactive\n extend ActiveSupport::Concern\n included do\n  include Interactor\n end\nend\nclass ConcernBooking\n include Interactive\n def call; end\nend\nmodule Wrapped\n include Interactor\nend\nclass WrappedBooking\n include Wrapped\n def call; end\nend\n";
+
+/// The `interactor` gem's `include Interactor` (or `Interactor::Organizer`)
+/// defines `.call` and `.call!` to run a new instance's `#call`: a
+/// framework convention like Rails dispatch, so `Probable`, and only where
+/// the gem's hook ran on the class or a superclass (directly, or through a
+/// concern's `included` block, not through a plain module) and no explicit
+/// `.call` wins.
+#[test]
+fn ruby_interactor_call_should_reach_the_instance_call_only_when_the_gem_is_included() {
+    let root = fixture(INTERACTOR_CALLER, INTERACTORS);
+    let db = root.path().join(".pixel/graph.db");
+    let want = expected(&[
+        (2, "call", "ChargeBooking#call", "probable"),
+        (3, "call!", "ChargeBooking#call", "probable"),
+        (4, "call", "PlaceOrder#call", "probable"),
+        (5, "call", "RefundBooking#call", "probable"),
+        (8, "call", "Explicit.call", "exact"),
+        (9, "call", "ConcernBooking#call", "probable"),
+    ]);
+    let left = vec![
+        (6, "call".to_string()),
+        (7, "call".to_string()),
+        (10, "call".to_string()),
+    ];
+    assert_eq!(calls(root.path()), want);
+    assert_eq!(unresolved(root.path()), left);
+    let rival =
+        "module Archive\n class ChargeBooking\n include Interactor\n def call; end\n end\nend\n";
+    for (file, text) in [
+        ("caller.rb", INTERACTOR_CALLER),
+        ("targets.rb", INTERACTORS),
+        ("rival.rb", rival),
+    ] {
+        fs::write(root.path().join(file), format!("{text}\n")).unwrap();
+        update_file(root.path(), &db, file).unwrap();
+        assert_eq!(calls(root.path()), want, "after updating {file}");
+        assert_eq!(unresolved(root.path()), left, "after updating {file}");
+    }
+    // Diagnostics place the call by its line, without a caller id.
+    let store = GraphStore::open(&db).unwrap();
+    let caller = store.file_by_path("caller.rb").unwrap().unwrap();
+    let target = store
+        .symbols_by_name("call", None, 50)
+        .unwrap()
+        .into_iter()
+        .find(|s| s.qualified == "ChargeBooking#call")
+        .unwrap();
+    let index = ResolveIndex::build(&store).unwrap();
+    assert_eq!(
+        index.decide_at(caller.id, "call!", Some("ChargeBooking"), 3),
+        Decision::Probable(target.id)
+    );
+    drop(store);
+
+    // Without the include, `.call` is a method nobody defines: no edge.
+    let plain = INTERACTORS.replacen(" include Interactor\n def call", " def call", 1);
+    fs::write(root.path().join("targets.rb"), &plain).unwrap();
+    update_file(root.path(), &db, "targets.rb").unwrap();
+    assert_eq!(calls(root.path()), want[2..].to_vec());
+    assert_eq!(
+        unresolved(root.path()),
+        vec![
+            (2, "call".to_string()),
+            (3, "call!".to_string()),
+            (6, "call".to_string()),
+            (7, "call".to_string()),
+            (10, "call".to_string()),
+        ]
+    );
+    fs::write(root.path().join("targets.rb"), INTERACTORS).unwrap();
+    update_file(root.path(), &db, "targets.rb").unwrap();
+    assert_eq!(calls(root.path()), want, "the include restored");
+    assert_eq!(unresolved(root.path()), left, "the include restored");
+}
+
+/// A project `.call` the class inherits beside the gem's: their order on
+/// the singleton chain depends on where the include and the definition sit,
+/// which the convention does not model, so the call names neither rather
+/// than guess.
+#[test]
+fn ruby_interactor_call_should_abstain_beside_an_inherited_class_method() {
+    let root = fixture(
+        "def invoke\n ChargeBooking.call(1)\nend\n",
+        "class Service\n def self.call(context); end\nend\nclass ChargeBooking < Service\n include Interactor\n def call; end\nend\n",
+    );
+    assert_eq!(calls(root.path()), Vec::new());
+    assert_eq!(unresolved(root.path()), vec![(2, "call".to_string())]);
+}

@@ -550,6 +550,22 @@ impl Index {
                 if let Some(explicit) = self.method(&owner, '.', name) {
                     return Some(explicit);
                 }
+                if matches!(name, "call" | "call!")
+                    && self.classes.contains(&owner)
+                    && self.is_interactor(&owner)
+                {
+                    // The gem extends the includer with its `.call` at the
+                    // include; a project `.call` the class inherits or
+                    // extends may come before or after it, by placement and
+                    // declaration order this rule does not model: no target.
+                    if self.inherited(&owner, '.', name).is_some() {
+                        return Some(Decision::Unresolved);
+                    }
+                    return self
+                        .method(&owner, '#', "call")
+                        .or_else(|| self.inherited(&owner, '#', "call"))
+                        .map(probable);
+                }
                 if let Some(inherited) = self.inherited(&owner, '.', name) {
                     return Some(inherited);
                 }
@@ -576,6 +592,42 @@ impl Index {
 }
 
 impl Index {
+    /// True iff `owner`, or a superclass, includes the `interactor` gem's
+    /// `Interactor` or `Interactor::Organizer`, whose `included` hook
+    /// extends that class with `.call` and `.call!`, which run a new
+    /// instance's `#call`. The hook runs on the class that includes the
+    /// module, or on the includer of a concern whose `included` block does:
+    /// a plain module that includes it gains no `.call` for its includers.
+    /// <https://github.com/collectiveidea/interactor/blob/v3.1.2/lib/interactor.rb>
+    fn is_interactor(&self, owner: &str) -> bool {
+        self.chain(owner, '#').0.iter().any(|step| match step {
+            Step::Known(module, _) if self.classes.contains(module) => {
+                self.includes_interactor(module, "include")
+            }
+            Step::Known(module, _) if self.is_concern(module) => {
+                self.includes_interactor(module, "included:include")
+            }
+            Step::Known(..) | Step::Unknown => false,
+        })
+    }
+
+    /// True iff `owner` declares, with `kind`, an include of the gem's
+    /// top-level `Interactor` or `Interactor::Organizer`. A constant of that
+    /// name the project defines in a nearer scope (`Billing::Interactor`) is
+    /// another module.
+    fn includes_interactor(&self, owner: &str, kind: &str) -> bool {
+        self.mixins.get(owner).is_some_and(|mixins| {
+            mixins.iter().any(|mixin| {
+                mixin.kind == kind
+                    && mixin.target.as_deref().is_some_and(|target| {
+                        let gem = target.trim_start_matches("::");
+                        matches!(gem, "Interactor" | "Interactor::Organizer")
+                            && self.ancestor(mixin).is_none_or(|named| named == gem)
+                    })
+            })
+        })
+    }
+
     /// The action `name` of the controller class `controller` (an absolute
     /// constant, as Rails constantizes a route's controller): its own
     /// unique definition or an inherited one, `Probable` either way; never a
