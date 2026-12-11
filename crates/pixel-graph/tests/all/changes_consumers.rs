@@ -456,10 +456,14 @@ fn order_v1() -> String {
 }
 
 fn ruby_repo(name: &str) -> tempfile::TempDir {
+    ruby_repo_with_source(name, &order_v1())
+}
+
+fn ruby_repo_with_source(name: &str, source: &str) -> tempfile::TempDir {
     let root_dir = tmpdir(name);
     let root = root_dir.path();
     std::fs::create_dir_all(root.join("app")).unwrap();
-    std::fs::write(root.join("app/order.rb"), order_v1()).unwrap();
+    std::fs::write(root.join("app/order.rb"), source).unwrap();
     git(root, &["init", "-q"]);
     git(root, &["add", "."]);
     git(root, &["commit", "-qm", "baseline"]);
@@ -599,4 +603,42 @@ fn a_private_section_above_an_edited_attr_reader_line_modifies_every_name() {
         ]
     );
     let _ = std::fs::remove_dir_all(root);
+}
+
+/// Static extraction sees the reader on both sides, but changing its guard
+/// can remove it at runtime. Its caller still needs to appear in the report.
+#[test]
+fn an_attr_reader_guard_change_should_report_its_caller() {
+    for (before, after) in [
+        (" if true", " if false"),
+        ("", " if false"),
+        (" if false", ""),
+    ] {
+        let source = |guard| {
+            order_v1().replace(
+                "attr_reader :pick, :params, :headers",
+                &format!("attr_reader :pick{guard}"),
+            )
+        };
+        let root_dir = ruby_repo_with_source("attr-guard", &source(before));
+        let root = root_dir.path();
+        std::fs::write(root.join("app/order.rb"), source(after)).unwrap();
+
+        let r = report(root, Some("HEAD"));
+        assert_eq!(
+            method_changes(&r),
+            [("pick".into(), "modified".into(), Some(false))],
+            "{before:?} -> {after:?}"
+        );
+        assert_eq!(
+            r.consumers
+                .iter()
+                .map(|c| (c.of.as_str(), c.caller.as_deref()))
+                .collect::<Vec<_>>(),
+            [(
+                "app/order.rb#Order#pick#method",
+                Some("app/order.rb#Order#total#method")
+            )]
+        );
+    }
 }

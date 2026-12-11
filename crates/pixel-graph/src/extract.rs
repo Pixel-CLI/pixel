@@ -43,10 +43,9 @@ pub struct RawSymbol {
     /// `targets::symbol_hits`). Inline modules (`mod foo { … }`) are false.
     pub module_decl: bool,
     /// `sig` is the symbol's whole definition, not the first line of a
-    /// longer one: a Ruby accessor of a multi-name declaration (`attr_reader
-    /// :a, :b`) has its own `attr_reader :a`. Equal signatures on both sides
-    /// of a diff then mean the symbol did not change (`changes::classify`),
-    /// though the line that declares it did.
+    /// longer one: a standalone Ruby accessor of `attr_reader :a, :b` has
+    /// its own `attr_reader :a`. When both sides have complete definitions,
+    /// `changes::classify` can skip equal signatures on a touched line.
     pub sig_is_definition: bool,
 }
 

@@ -813,6 +813,14 @@ impl GraphStore {
         Ok(())
     }
 
+    pub(crate) fn mark_definition_signature(&self, symbol_id: i64) -> Result<()> {
+        self.conn.exec_cached(
+            "UPDATE symbols SET sig_is_definition = 1 WHERE id = ?1",
+            params![symbol_id],
+        )?;
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn insert_symbol(
         &self,
@@ -1957,6 +1965,7 @@ CREATE TABLE IF NOT EXISTS symbols (
   sig TEXT NOT NULL DEFAULT '',
   trait_impl INTEGER NOT NULL DEFAULT 0,
   module_decl INTEGER NOT NULL DEFAULT 0,
+  sig_is_definition INTEGER NOT NULL DEFAULT 0,
   -- Unresolved calls the symbol makes to names no symbol carries: counted
   -- here instead of stored per site (`GraphStore::unresolved_outgoing`).
   unnamed_calls INTEGER NOT NULL DEFAULT 0
@@ -2196,6 +2205,12 @@ fn migrate(conn: &Connection) -> Result<()> {
             [],
         )?;
     }
+    if !has_column("symbols", "sig_is_definition")? {
+        conn.execute(
+            "ALTER TABLE symbols ADD COLUMN sig_is_definition INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
     if !has_column("edges", "receiver")? {
         conn.execute("ALTER TABLE edges ADD COLUMN receiver TEXT", [])?;
     }
@@ -2395,6 +2410,17 @@ mod tests {
                 })
                 .unwrap()
         };
+        assert!(
+            !store
+                .conn()
+                .query_row(
+                    "SELECT sig_is_definition FROM symbols WHERE id = 1",
+                    [],
+                    |r| { r.get::<_, bool>(0) }
+                )
+                .unwrap(),
+            "a migrated signature supplies no evidence that its declaration was standalone"
+        );
         assert_eq!(flag(1), 0);
         store.mark_trait_impl(1).unwrap();
         assert_eq!(flag(1), 1);

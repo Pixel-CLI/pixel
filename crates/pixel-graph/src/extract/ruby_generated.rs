@@ -95,7 +95,8 @@ pub(super) fn walk_declaration(
     if w.stack.is_empty() || !in_owner_body(call) {
         return false;
     }
-    let visibility = inline_visibility(w, call).unwrap_or(section);
+    let inline = inline_visibility(w, call);
+    let visibility = inline.map_or(section, |(_, visibility)| visibility);
     let Some(args) = call.child_by_field_name("arguments") else {
         return false;
     };
@@ -113,7 +114,12 @@ pub(super) fn walk_declaration(
         "scope" => scope(w, args),
         _ => None,
     };
-    generated.is_some_and(|generated| push(w, call, generated))
+    generated.is_some_and(|generated| {
+        let declaration = inline.map_or(call, |(wrapper, _)| wrapper);
+        let complete =
+            standalone_declaration(declaration) && call.child_by_field_name("block").is_none();
+        push(w, call, generated, complete)
+    })
 }
 
 /// `alias new old` (the keyword): `new` is a copy of `old` on the same owner.
@@ -143,13 +149,14 @@ pub(super) fn walk_alias_keyword(w: &mut Walker, node: Node, defs: RubyDefs) {
             forwards_to: Some((ALIAS_REFERENCE, old)),
             sigs: Vec::new(),
         },
+        false,
     );
 }
 
 /// The visibility of a receiver-less `private`/`protected`/`public` call
 /// whose argument `call` is: `private attr_reader :a` makes `a` private
 /// whatever the section says.
-fn inline_visibility(w: &Walker, call: Node) -> Option<Visibility> {
+fn inline_visibility<'tree>(w: &Walker, call: Node<'tree>) -> Option<(Node<'tree>, Visibility)> {
     let wrapper = call
         .parent()
         .filter(|p| p.kind() == "argument_list")?
@@ -157,7 +164,19 @@ fn inline_visibility(w: &Walker, call: Node) -> Option<Visibility> {
     if wrapper.kind() != "call" || wrapper.child_by_field_name("receiver").is_some() {
         return None;
     }
-    Visibility::from_word(&field_text(w, wrapper, "method")?)
+    let visibility = Visibility::from_word(&field_text(w, wrapper, "method")?)?;
+    Some((wrapper, visibility))
+}
+
+/// A direct class or module body statement has no surrounding guard.
+fn standalone_declaration(node: Node) -> bool {
+    node.child_by_field_name("block").is_none()
+        && node.parent().is_some_and(|body| {
+            body.kind() == "body_statement"
+                && body.parent().is_some_and(|owner| {
+                    matches!(owner.kind(), "class" | "module" | "singleton_class")
+                })
+        })
 }
 
 /// `private :a, :b` (or `protected`, `public`) in an owner body: Ruby sets
@@ -192,16 +211,17 @@ pub(super) fn walk_visibility_call(w: &mut Walker, call: Node, method: &str, def
         else {
             continue;
         };
-        if !symbol.sig_is_definition {
-            continue;
-        }
         let declaration = symbol
             .sig
             .strip_prefix("private ")
             .or_else(|| symbol.sig.strip_prefix("protected "))
-            .unwrap_or(&symbol.sig)
-            .to_string();
-        symbol.sig = visibility.sign(&declaration);
+            .unwrap_or(&symbol.sig);
+        if declaration.starts_with("attr_reader ")
+            || declaration.starts_with("attr_writer ")
+            || declaration.starts_with("attr_accessor ")
+        {
+            symbol.sig = visibility.sign(declaration);
+        }
     }
 }
 
@@ -219,9 +239,8 @@ fn in_owner_body(node: Node) -> bool {
 }
 
 /// The accessors `method` (`attr_reader`, ...) defines. Each one's signature
-/// is its visibility, `method` and its own name only: together they are the
-/// whole definition, so a name added to the line changes no other name's,
-/// and making the accessor private changes its own.
+/// is its visibility, `method` and its own name. For a standalone call,
+/// these describe the whole definition.
 fn accessors(
     w: &Walker,
     args: Node,
@@ -385,7 +404,7 @@ fn is_method_name(name: &str) -> bool {
 
 /// Push the generated methods, each with its own reference to the method it
 /// forwards to. True iff there was at least one.
-fn push(w: &mut Walker, node: Node, generated: Generated) -> bool {
+fn push(w: &mut Walker, node: Node, generated: Generated, complete: bool) -> bool {
     let owner = w.stack.join("::");
     let any = !generated.names.is_empty();
     let mut sigs = generated.sigs.into_iter();
@@ -396,7 +415,7 @@ fn push(w: &mut Walker, node: Node, generated: Generated) -> bool {
         w.push_symbol(name, qualified, SymbolKind::Method, node);
         if let (Some(sig), Some(symbol)) = (sigs.next(), w.symbols.last_mut()) {
             symbol.sig = sig;
-            symbol.sig_is_definition = true;
+            symbol.sig_is_definition = complete;
         }
         if let Some((arg_of, target)) = &generated.forwards_to {
             w.push_reference(target.clone(), node, Some((*arg_of).to_string()));

@@ -10,6 +10,7 @@ use std::path::Path;
 
 use pixel_graph::build::{build_graph, update_file};
 use pixel_graph::extract::extract_file;
+use pixel_graph::store::SymbolKind;
 use pixel_graph::{EdgeKind, GraphStore, Tier};
 
 const ACCOUNT: &str = "\
@@ -192,24 +193,24 @@ class Box
 end
 ";
     let fx = extract_file("app/box.rb", source.as_bytes()).unwrap();
-    let sigs: Vec<(&str, &str)> = fx
+    let sigs: Vec<_> = fx
         .symbols
         .iter()
-        .filter(|s| s.sig_is_definition)
-        .map(|s| (s.qualified.as_str(), s.sig.as_str()))
+        .filter(|s| s.kind == SymbolKind::Method)
+        .map(|s| (s.qualified.as_str(), s.sig.as_str(), s.sig_is_definition))
         .collect();
     assert_eq!(
         sigs,
         [
-            ("Box#open", "attr_reader :open"),
-            ("Box#inline", "private attr_reader :inline"),
-            ("Box#guarded=", "protected attr_writer :guarded"),
-            ("Box#later", "private attr_reader :later"),
-            ("Box#in_block", "private attr_reader :in_block"),
-            ("Box#after_block", "attr_reader :after_block"),
-            ("Box#hidden", "private attr_accessor :hidden"),
-            ("Box#hidden=", "private attr_accessor :hidden"),
-            ("Box#shown", "attr_reader :shown"),
+            ("Box#open", "attr_reader :open", true),
+            ("Box#inline", "private attr_reader :inline", true),
+            ("Box#guarded=", "protected attr_writer :guarded", true),
+            ("Box#later", "private attr_reader :later", true),
+            ("Box#in_block", "private attr_reader :in_block", false),
+            ("Box#after_block", "attr_reader :after_block", true),
+            ("Box#hidden", "private attr_accessor :hidden", true),
+            ("Box#hidden=", "private attr_accessor :hidden", true),
+            ("Box#shown", "attr_reader :shown", true),
         ]
     );
 }
