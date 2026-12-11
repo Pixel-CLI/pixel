@@ -479,7 +479,7 @@ impl Index {
     /// `class A::B` sees A::B but not A; `module A; class B` sees both.
     /// A nearer first segment shadows outer paths even if its suffix is absent.
     /// <https://docs.ruby-lang.org/en/master/syntax/modules_and_classes_rdoc.html#label-Constants>
-    fn constant(&self, file: i64, path: &str, line: Option<u32>) -> Option<String> {
+    pub(super) fn constant(&self, file: i64, path: &str, line: Option<u32>) -> Option<String> {
         if let Some(rooted) = path.strip_prefix("::") {
             return self.constants.contains(rooted).then(|| rooted.to_string());
         }
@@ -763,6 +763,35 @@ impl Index {
             Lookup::Own | Lookup::NotFound => None,
         }
     }
+
+    /// True when `owner` is a named step of a lookup chain of `from`, on the
+    /// instance or the singleton side: `from` is `owner`, inherits from it,
+    /// or includes, prepends or extends it. An ancestor the graph cannot
+    /// name reaches nothing.
+    pub(super) fn reaches(&self, from: &str, owner: &str) -> bool {
+        ['#', '.'].into_iter().any(|side| {
+            self.chain(from, side)
+                .0
+                .iter()
+                .any(|step| matches!(step, Step::Known(o, _) if o == owner))
+        })
+    }
+
+    /// True when the graph defines `qualified` as a module, not a class.
+    pub(super) fn is_module(&self, qualified: &str) -> bool {
+        self.constants.contains(qualified) && !self.classes.contains(qualified)
+    }
+
+    /// True when some class or module of the graph is `path` or ends with
+    /// it, wherever it is nested: the constant may be one of the
+    /// repository's even where a site's lexical scope cannot place it.
+    pub(super) fn names_a_constant(&self, path: &str) -> bool {
+        let path = path.trim_start_matches("::");
+        let nested = format!("::{path}");
+        self.constants
+            .iter()
+            .any(|c| c == path || c.ends_with(&nested))
+    }
 }
 
 fn probable(decision: Decision) -> Decision {
@@ -772,7 +801,7 @@ fn probable(decision: Decision) -> Decision {
     }
 }
 
-fn constant_path(path: &str) -> bool {
+pub(super) fn constant_path(path: &str) -> bool {
     path.strip_prefix("::")
         .unwrap_or(path)
         .split("::")
