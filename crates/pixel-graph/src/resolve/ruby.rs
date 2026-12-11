@@ -561,10 +561,7 @@ impl Index {
                     if self.inherited(&owner, '.', name).is_some() {
                         return Some(Decision::Unresolved);
                     }
-                    return self
-                        .method(&owner, '#', "call")
-                        .or_else(|| self.inherited(&owner, '#', "call"))
-                        .map(probable);
+                    return Some(self.instance_dispatch(&owner, "call"));
                 }
                 if let Some(inherited) = self.inherited(&owner, '.', name) {
                     return Some(inherited);
@@ -600,15 +597,37 @@ impl Index {
     /// a plain module that includes it gains no `.call` for its includers.
     /// <https://github.com/collectiveidea/interactor/blob/v3.1.2/lib/interactor.rb>
     fn is_interactor(&self, owner: &str) -> bool {
-        self.chain(owner, '#').0.iter().any(|step| match step {
-            Step::Known(module, _) if self.classes.contains(module) => {
-                self.includes_interactor(module, "include")
+        let chain = self.chain(owner, '#');
+        let mut concerns = Vec::new();
+        for step in &chain.0 {
+            if let Step::Known(class, _) = step
+                && self.classes.contains(class)
+            {
+                if self.includes_interactor(class, "include") {
+                    return true;
+                }
+                concerns.extend(self.declared(class, &["include"]).0.into_iter().flatten());
             }
-            Step::Known(module, _) if self.is_concern(module) => {
-                self.includes_interactor(module, "included:include")
+        }
+
+        // A concern forwards its dependencies and included block to the
+        // class. A plain module consumes those hooks itself.
+        let mut seen = HashSet::default();
+        while let Some(module) = concerns.pop() {
+            if !self.is_concern(&module) || !seen.insert(module.clone()) {
+                continue;
             }
-            Step::Known(..) | Step::Unknown => false,
-        })
+            if self.includes_interactor(&module, "included:include") {
+                return true;
+            }
+            concerns.extend(
+                self.declared(&module, &["include", "included:include"])
+                    .0
+                    .into_iter()
+                    .flatten(),
+            );
+        }
+        false
     }
 
     /// True iff `owner` declares, with `kind`, an include of the gem's
@@ -628,17 +647,15 @@ impl Index {
         })
     }
 
-    /// The action `name` of the controller class `controller` (an absolute
-    /// constant, as Rails constantizes a route's controller): its own
-    /// unique definition or an inherited one, `Probable` either way; never a
-    /// same-name method of another class.
-    pub(super) fn route_action(&self, controller: &str, name: &str) -> Decision {
-        if !self.classes.contains(controller) {
+    /// The instance method a framework dispatches on a known class.
+    /// Prepends, includes and inheritance follow ordinary Ruby lookup.
+    pub(super) fn instance_dispatch(&self, owner: &str, name: &str) -> Decision {
+        if !self.classes.contains(owner) {
             return Decision::Unresolved;
         }
-        match self.lookup(controller, '#', name) {
+        match self.lookup(owner, '#', name) {
             Lookup::Found(id) => Decision::Probable(id),
-            Lookup::Own => match self.method(controller, '#', name) {
+            Lookup::Own => match self.method(owner, '#', name) {
                 Some(Decision::Exact(id)) => Decision::Probable(id),
                 _ => Decision::Unresolved,
             },

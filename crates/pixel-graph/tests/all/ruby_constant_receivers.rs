@@ -502,3 +502,31 @@ fn ruby_interactor_call_should_abstain_beside_an_inherited_class_method() {
     assert_eq!(calls(root.path()), Vec::new());
     assert_eq!(unresolved(root.path()), vec![(2, "call".to_string())]);
 }
+
+#[test]
+fn ruby_interactor_dispatch_should_select_the_prepended_call_for_both_entry_points() {
+    let root = fixture(
+        "def invoke\n Service.call\n Service.call!\nend\n",
+        "module Wrapper\n def call; end\nend\nclass Service\n include Interactor\n prepend Wrapper\n def call; end\nend\n",
+    );
+    assert_eq!(
+        calls(root.path()),
+        expected(&[
+            (2, "call", "Wrapper#call", "probable"),
+            (3, "call!", "Wrapper#call", "probable"),
+        ])
+    );
+}
+
+#[test]
+fn ruby_interactor_hook_should_reach_the_class_only_through_concern_dependencies() {
+    let root = fixture(
+        "def invoke\n Forwarded.call\n Wrapped.call\nend\n",
+        "module Interactive\n extend ActiveSupport::Concern\n included do\n  include Interactor\n end\nend\nmodule Forwarder\n extend ActiveSupport::Concern\n include Interactive\nend\nmodule Plain\n include Interactive\nend\nclass Forwarded\n include Forwarder\n def call; end\nend\nclass Wrapped\n include Plain\n def call; end\nend\n",
+    );
+    assert_eq!(
+        calls(root.path()),
+        expected(&[(2, "call", "Forwarded#call", "probable")])
+    );
+    assert_eq!(unresolved(root.path()), vec![(3, "call".to_string())]);
+}
