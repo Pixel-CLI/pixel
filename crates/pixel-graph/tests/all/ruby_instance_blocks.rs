@@ -529,20 +529,37 @@ end
 #[test]
 fn each_describe_should_own_its_helpers_and_pass_them_to_nested_groups() {
     let dir = tempfile::tempdir().unwrap();
-    let fixture = "RSpec.describe Item do\n  def build_item = nil\n  it { build_item }\n  context 'child' do\n    it { build_item }\n  end\nend\n";
+    let fixture = "RSpec.describe Item do\n  def build_item = nil\n  def only_here = nil\n  it { build_item }\n  context 'child' do\n    it { build_item }\n  end\nend\n";
     for path in ["a_spec.rb", "b_spec.rb"] {
-        write(dir.path(), path, fixture);
+        let content = if path == "b_spec.rb" {
+            fixture.replace("only_here", "other_helper")
+        } else {
+            fixture.into()
+        };
+        write(dir.path(), path, &content);
     }
+    write(
+        dir.path(),
+        "other_spec.rb",
+        "RSpec.describe Other do\n  it { only_here }\nend\n",
+    );
     let db = build(dir.path());
     let assert_owners = || {
+        assert_eq!(
+            callers(&db, "only_here", "RSpec[a_spec%2Erb:1:1]#only_here"),
+            (
+                BTreeSet::new(),
+                BTreeSet::from([("other_spec.rb".into(), 2)])
+            )
+        );
         for stem in ["a", "b"] {
             let group = format!("RSpec[{stem}_spec%2Erb:1:1]");
             assert_eq!(
                 callers(&db, "build_item", &format!("{group}#build_item")),
                 (
                     BTreeSet::from([
-                        (format!("{group}#it block"), "exact", 3),
-                        (format!("{group}::RSpec[4:3]#it block"), "probable", 5),
+                        (format!("{group}#it block"), "exact", 4),
+                        (format!("{group}::RSpec[5:3]#it block"), "probable", 6),
                     ]),
                     BTreeSet::new()
                 ),
