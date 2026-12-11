@@ -1009,6 +1009,24 @@ mod tests {
     }
 
     #[test]
+    fn a_sibling_directory_sharing_the_prefix_should_not_be_inside_the_package() {
+        // Only the `/` after the package directory separates `libs/ui-kit`
+        // from `libs/ui`: without it, `libs/ui-kit` would read as a
+        // self-reference and bind `@acme/ui` at exact with nothing linking it.
+        let (projects, files) = tree(
+            &[("libs/ui/package.json", r#"{"name": "@acme/ui"}"#)],
+            &[
+                "libs/ui/index.ts",
+                "libs/ui/src/y.ts",
+                "libs/ui-kit/src/x.ts",
+            ],
+        );
+        let r = |importer| resolve(&projects, &files, "@acme/ui", importer);
+        assert_eq!(r("libs/ui-kit/src/x.ts"), None);
+        assert_eq!(r("libs/ui/src/y.ts").as_deref(), Some("libs/ui/index.ts"));
+    }
+
+    #[test]
     fn a_workspace_package_should_be_reached_the_way_the_package_manager_links_it() {
         let (projects, files) = reachability_tree();
         let r = |spec, importer| resolve(&projects, &files, spec, importer);
