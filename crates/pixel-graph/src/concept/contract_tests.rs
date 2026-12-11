@@ -100,6 +100,8 @@ fn is_test_path_should_match_test_dirs_and_test_file_names() {
         "crates/a/tests/all.rs",
         "lib/test/helper.rb",
         "src/__tests__/cart.ts",
+        "spec/models/invoice_spec.rb",
+        "engines/billing/spec/ledger_spec.rb",
     ] {
         assert!(is_test_path(path), "{path} is a test file");
     }
@@ -113,6 +115,9 @@ fn is_test_path_should_not_match_words_that_only_contain_test() {
         "src/attestation.rs",
         "testing/util.rs",
         "src/store_tests.rs",
+        "lib/inspect.rb",
+        "app/models/spectrum.rb",
+        "spec/support/inspect_specs.rb",
         "Makefile",
     ] {
         assert!(!is_test_path(path), "{path} is production code");
