@@ -207,7 +207,10 @@ pub const EXTRACTOR_VERSION_KEY: &str = "extractor_version";
 /// 37: a bare TS/JS import resolves through a local package's `exports`,
 ///    else its `types`, `module` or `main` entry (`@acme/shared/server`)
 ///    (#1514).
-pub const EXTRACTOR_VERSION: &str = "37";
+/// 38: a TS method call on `this.<field>` records, as its receiver, the
+///    class the field's constructor parameter property or typed declaration
+///    states (`.UserService`), so it links that class's method (#1517).
+pub const EXTRACTOR_VERSION: &str = "38";
 
 /// True iff the graph's rows were written by the current extractor, from
 /// the Rust and Ruby sources the switches ask for now
@@ -5556,10 +5559,20 @@ mod tests {
             "import { tool as t } from './b';\nexport function main() { t(); }\n",
         ),
         ("web/b.ts", "export function other() {}\n"),
+        (
+            "web/use.ts",
+            "export class Use {\n  constructor(private readonly svc: Svc) {}\n  go() { this.svc.run(); }\n}\n",
+        ),
+        ("web/svc.ts", "export class Svc {\n  run() {}\n}\n"),
+        // A second `Svc` that defines no `run`, and a `run` of another
+        // class: only the type decides, never the name `run`.
+        ("web/svc2.ts", "export class Svc {}\n"),
+        ("web/other.ts", "export class Other {\n  run() {}\n}\n"),
     ];
 
     /// One edit of `RETRY_TREE`: its label, the files it writes (`None`
-    /// removes one), and the edge a full build of the result must hold.
+    /// removes one), and the edge a full build of the result must hold
+    /// (after a `!`, must not hold).
     type RetryStep = (
         &'static str,
         &'static [(&'static str, Option<&'static str>)],
@@ -5580,6 +5593,10 @@ mod tests {
     ///   no name, yet its incoming edge is moved back and must return;
     /// - `export function tool` reaches the call written `t()` through an
     ///   aliased import, found through the importing file;
+    /// - removing the second `class Svc` makes the type of `this.svc` unique
+    ///   (T2), so `this.svc.run()` links `Svc.run`, though no `run` changed;
+    /// - a new `class Svc` makes it ambiguous again: the edge typed at T2 is
+    ///   decided again (`reconsider_resolved_calls`) and dropped;
     /// - the revert undoes each one.
     #[test]
     fn an_incremental_update_should_retry_every_row_whose_inputs_changed() {
@@ -5638,6 +5655,16 @@ mod tests {
                 )],
                 "Text(\"web/a.ts#main#function\") | Text(\"web/b.ts#tool#function\")",
             ),
+            (
+                "typed receiver class made unique",
+                &[("web/svc2.ts", None)],
+                "Text(\"web/use.ts#Use.go#method\") | Text(\"web/svc.ts#Svc.run#method\")",
+            ),
+            (
+                "typed receiver class made ambiguous",
+                &[("web/svc3.ts", Some("export class Svc {}\n"))],
+                "!Text(\"web/use.ts#Use.go#method\") | Text(\"web/svc.ts#Svc.run#method\")",
+            ),
         ];
         let check = |label: &str, tree: &std::collections::BTreeMap<&str, &str>| {
             let full_dir = tmpdir("retry-full");
@@ -5671,10 +5698,16 @@ mod tests {
             update_files(dir, &db, &batch).unwrap();
             let want = check(label, &tree);
             let edges = &want.iter().find(|(t, _)| *t == "edges").unwrap().1;
-            assert!(
-                edges.iter().any(|e| e.starts_with(edge)),
-                "{label}: the full build must link {edge} ({edges:#?})"
-            );
+            match edge.strip_prefix('!') {
+                Some(gone) => assert!(
+                    !edges.iter().any(|e| e.starts_with(gone)),
+                    "{label}: the full build must not link {gone} ({edges:#?})"
+                ),
+                None => assert!(
+                    edges.iter().any(|e| e.starts_with(edge)),
+                    "{label}: the full build must link {edge} ({edges:#?})"
+                ),
+            }
         }
         // Back to the first tree: every edge above becomes a row again, and
         // a file a step added is removed.

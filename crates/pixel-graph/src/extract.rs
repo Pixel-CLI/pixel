@@ -864,6 +864,84 @@ fn member_parts(w: &Walker, member: Node) -> Option<(String, String)> {
 
 // --- TypeScript / TSX / JavaScript ---------------------------------------
 
+/// The class type stated for the field a call reads its method from
+/// (`this.users.find()` → `UserService`), so the resolver can pick that
+/// class's method among same-name definitions: a constructor parameter
+/// property (`constructor(private readonly users: UserService)`, the way
+/// dependency injection hands a service over) or a field declared with a
+/// type (`private users: UserService;`) of the nearest enclosing class.
+///
+/// `None` when the receiver is not `this.<field>`, when a `function` or an
+/// object literal's method between the call and the class rebinds `this`
+/// (an arrow keeps it), when
+/// the class states no type for the field (a JS class, an inherited field),
+/// or when the type is not a plain or generic name (`A | B`, `X[]`).
+fn ts_this_field_type(w: &Walker, call: Node, member: Node) -> Option<String> {
+    let object = member.child_by_field_name("object")?;
+    if object.kind() != "member_expression"
+        || object.child_by_field_name("object")?.kind() != "this"
+    {
+        return None;
+    }
+    let field = field_text(w, object, "property")?;
+    let mut node = call;
+    let body = loop {
+        node = node.parent()?;
+        match node.kind() {
+            "class_body" => break node,
+            "function_expression"
+            | "function_declaration"
+            | "function"
+            | "generator_function"
+            | "generator_function_declaration" => return None,
+            // A method of an object literal: `this` is the object.
+            "method_definition" if node.parent()?.kind() != "class_body" => return None,
+            _ => {}
+        }
+    };
+    each_child(body)
+        .into_iter()
+        .find_map(|member| ts_member_field_type(w, member, &field))
+}
+
+/// The type `member` of a class body states for `field`: a typed field
+/// declaration, or a parameter property of the constructor.
+fn ts_member_field_type(w: &Walker, member: Node, field: &str) -> Option<String> {
+    match member.kind() {
+        "public_field_definition" => (field_text(w, member, "name")? == field)
+            .then(|| ts_type_name(w, member.child_by_field_name("type")?))?,
+        "method_definition" if field_text(w, member, "name")? == "constructor" => {
+            let params = member.child_by_field_name("parameters")?;
+            each_child(params).into_iter().find_map(|param| {
+                let property = matches!(param.kind(), "required_parameter" | "optional_parameter")
+                    && each_child(param)
+                        .iter()
+                        .any(|c| matches!(c.kind(), "accessibility_modifier" | "readonly"));
+                (property && field_text(w, param, "pattern")? == field)
+                    .then(|| ts_type_name(w, param.child_by_field_name("type")?))?
+            })
+        }
+        _ => None,
+    }
+}
+
+/// The class name a `type_annotation` spells: `UserService`, `Model` for
+/// `Model<User>`, `UserService` for `users.UserService`. `None` for any
+/// other type (union, array, function, literal, a predefined type).
+fn ts_type_name(w: &Walker, annotation: Node) -> Option<String> {
+    let ty = each_child(annotation).into_iter().find(Node::is_named)?;
+    let ty = if ty.kind() == "generic_type" {
+        ty.child_by_field_name("name")?
+    } else {
+        ty
+    };
+    match ty.kind() {
+        "type_identifier" => Some(w.text(ty)),
+        "nested_type_identifier" => field_text(w, ty, "name"),
+        _ => None,
+    }
+}
+
 fn walk_ts(w: &mut Walker, lang: &'static str, node: Node, depth: usize) {
     if too_deep(depth) {
         return;
@@ -948,7 +1026,11 @@ fn walk_ts(w: &mut Walker, lang: &'static str, node: Node, depth: usize) {
                     }
                     "member_expression" => {
                         if let Some(prop) = field_text(w, f, "property") {
-                            let recv = field_text(w, f, "object");
+                            // `.` marks a receiver the code types
+                            // (`split_method_receiver`), as for Rust.
+                            let recv = ts_this_field_type(w, node, f)
+                                .map(|ty| format!(".{ty}"))
+                                .or_else(|| field_text(w, f, "object"));
                             callee_name = Some(prop.clone());
                             w.push_call(prop, recv, node);
                         }

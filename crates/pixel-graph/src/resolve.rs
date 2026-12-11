@@ -187,7 +187,8 @@ pub struct ResolveIndex {
     by_name: HashMap<String, Vec<Candidate>>,
     ruby_files: HashSet<i64>,
     /// TypeScript and JavaScript files: their bare calls never name one of
-    /// their methods.
+    /// their methods, and their method-marked receiver is a stated class
+    /// type (`typed_member_match`).
     script_files: HashSet<i64>,
     ruby_constants: std::sync::Arc<ruby::Index>,
     /// Class/module symbols supply the owner of a Ruby class-body reference.
@@ -735,6 +736,23 @@ impl ResolveIndex {
                 Some(_) => {}
             }
         }
+        if method_call
+            && self.script_files.contains(&caller_file_id)
+            && let Some(ty) = receiver
+        {
+            if let Some(id) = self.typed_member_match(caller_file_id, ty, name, site_line) {
+                return Decision::Probable(id);
+            }
+            // The type names no class of the graph that defines `name`: the
+            // receiver is as opaque as the `this.field` it was written as.
+            if self.defines_in_file(caller_file_id, name) {
+                return Decision::Unresolved;
+            }
+            return match self.decide_raw(caller_file_id, name, site_line, false) {
+                Decision::Exact(id) => Decision::Probable(id),
+                raw => raw,
+            };
+        }
         if has_real_receiver(receiver) && self.defines_in_file(caller_file_id, name) {
             if let Some(r) = receiver
                 && let Some(id) = self.receiver_match(caller_file_id, r, name, method_call)
@@ -939,6 +957,59 @@ impl ResolveIndex {
             hit = Some(cand.symbol_id);
         }
         hit
+    }
+
+    /// The method `name` of the TS/JS class `ty` that a call on a typed field
+    /// reaches (`this.users.find()`, `users: UserService` → `UserService.find`):
+    /// `ty` resolves from the caller like a call of that name would (its own
+    /// file, then its imports, then the one file defining it), and must be a
+    /// class; the method is the one that class's file defines under the class.
+    /// `None` when the type resolves to nothing or to no class (an interface,
+    /// a package type), or when the class does not define `name` itself (an
+    /// inherited method: the base class is not followed). A type some import
+    /// of the caller binds but does not resolve (`ConfigService` from
+    /// `@nestjs/config`) is that package's: the one same-named class of the
+    /// repository (T2) is not it. An aliased import (`UserService as Users`)
+    /// finds the class under its own name.
+    fn typed_member_match(
+        &self,
+        caller_file_id: i64,
+        ty: &str,
+        name: &str,
+        site_line: Option<u32>,
+    ) -> Option<i64> {
+        if !is_plain_ident(ty) {
+            return None;
+        }
+        // `import_tier` answers only `Exact`: a `Probable` here is T2.
+        let class = match self.decide_raw(caller_file_id, ty, site_line, false) {
+            Decision::Exact(class) => class,
+            // A binding that resolved to a file (a barrel re-export) is not a package's.
+            Decision::Probable(class)
+                if !self.bound.contains(&(caller_file_id, ty.to_string()))
+                    || self
+                        .import_bindings
+                        .contains_key(&(caller_file_id, ty.to_string())) =>
+            {
+                class
+            }
+            _ => return None,
+        };
+        let qualified = self.qualified_of.get(&class)?;
+        let class_name = qualified.rsplit('.').next().unwrap_or(qualified);
+        let class = self
+            .by_name
+            .get(class_name)?
+            .iter()
+            .find(|c| c.symbol_id == class && c.kind == SymbolKind::Class)?;
+        let method = format!("{}.{name}", self.qualified_of.get(&class.symbol_id)?);
+        let mut hits = self.by_name.get(name)?.iter().filter(|c| {
+            c.file_id == class.file_id
+                && c.kind == SymbolKind::Method
+                && self.qualified_of.get(&c.symbol_id) == Some(&method)
+        });
+        let hit = hits.next()?;
+        hits.next().is_none().then_some(hit.symbol_id)
     }
 
     /// The sole callable candidate of `name` whose qualified name starts with
@@ -1875,14 +1946,17 @@ pub fn reconsider_resolved_calls(
     let mut calls = Vec::new();
     let mut replay: Vec<i64> = Vec::new();
     // An edge whose target's name changed is the loop below's; a Ruby
-    // receiver edge also reads its owner's constant, which no name carries.
+    // receiver edge also reads its owner's constant, which no name carries,
+    // and a TS/JS typed receiver (`.UserService`) the class it names.
     if !affected.constants.is_empty() {
         let mut stmt = store.conn().prepare(
             "SELECT e.id, src.file_id, COALESCE(e.callee, dst.name), e.src_id,
                     e.site_line, e.receiver, e.kind
                FROM edges e JOIN symbols src ON src.id=e.src_id
                JOIN symbols dst ON dst.id=e.dst_id JOIN files f ON f.id=src.file_id
-              WHERE f.lang='ruby' AND e.kind='calls' AND e.receiver IS NOT NULL",
+              WHERE (f.lang='ruby'
+                     OR (f.lang IN ('ts', 'tsx', 'js') AND e.receiver LIKE '.%'))
+                AND e.kind='calls' AND e.receiver IS NOT NULL",
         )?;
         let rows = stmt.query_map([], |row| {
             Ok((

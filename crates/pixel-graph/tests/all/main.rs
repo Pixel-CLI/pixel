@@ -34,4 +34,5 @@ mod same_named_definitions;
 mod scoped_symbol_lookup;
 mod ts_bare_calls;
 mod ts_import_specifiers;
+mod ts_injected_receivers;
 mod unresolved_diagnostic;

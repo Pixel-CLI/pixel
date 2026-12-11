@@ -247,6 +247,14 @@ pub(super) fn resolve_staged(
 ) -> Result<(std::time::Duration, std::time::Duration), StoreError> {
     let mut resolver = BatchResolver::new(store, limits.cache_bytes)?;
     let clock = std::time::Instant::now();
+    // Only a TS/JS caller's receiver can be a stated class type.
+    let script_files: HashSet<i64> = {
+        let mut stmt = store
+            .conn()
+            .prepare("SELECT id FROM files WHERE lang IN ('ts', 'tsx', 'js')")?;
+        let rows = stmt.query_map([], |row| row.get::<_, i64>(0))?;
+        rows.collect::<Result<_, _>>()?
+    };
     let mut after = 0;
     loop {
         let (groups, last) = next_batch(
@@ -276,9 +284,16 @@ pub(super) fn resolve_staged(
         let idx = resolver.index_for(
             store,
             &files,
-            batch
-                .iter()
-                .flat_map(|f| f.calls.iter().map(|c| c.callee_name.as_str())),
+            // A TS/JS typed receiver (`.UserService`) is a name the decision
+            // resolves too (`typed_member_match`); a Rust or Ruby receiver
+            // is not looked up by name.
+            batch.iter().flat_map(|f| {
+                let script = script_files.contains(&f.file_id);
+                f.calls.iter().flat_map(move |c| {
+                    let typed = c.receiver.as_deref().and_then(|r| r.strip_prefix('.'));
+                    std::iter::once(c.callee_name.as_str()).chain(typed.filter(|_| script))
+                })
+            }),
         )?;
         resolve_calls_in(store, &idx, &batch)?;
     }

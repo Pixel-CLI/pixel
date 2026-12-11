@@ -1,0 +1,1 @@
+**graph:** a TS method called on a field whose class the code states (`constructor(private readonly users: UserService)` then `this.users.find()`, as dependency injection does, or a typed class field) now links to that class's method, imported or local, instead of staying unresolved or binding another class's method of the same name.
