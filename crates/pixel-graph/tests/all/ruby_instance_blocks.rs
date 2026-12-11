@@ -705,3 +705,28 @@ end
     update_file(dir.path(), &db, "other_spec.rb").unwrap();
     check();
 }
+
+#[test]
+fn invalid_memoized_declarations_should_leave_calls_unresolved() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = "invalid_spec.rb";
+    write(
+        dir.path(),
+        path,
+        "RSpec.describe do
+  let(:account, extra: true) { nil }
+  subject!(:to_s) { nil }
+  it { account; to_s }
+end
+",
+    );
+    let db = build(dir.path());
+    let store = GraphStore::open(&db).unwrap();
+    for name in ["account", "to_s"] {
+        assert_eq!(store.symbols_by_name(name, None, 10).unwrap().len(), 0);
+        assert_eq!(
+            callers(&db, name, &format!("RSpec[invalid_spec%2Erb:1:1]#{name}")),
+            (BTreeSet::new(), BTreeSet::from([(path.into(), 4)])),
+        );
+    }
+}
