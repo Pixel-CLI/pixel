@@ -283,6 +283,46 @@ fn a_change_in_a_file_no_grammar_reads_is_unsupported_language() {
     let _ = std::fs::remove_dir_all(root);
 }
 
+/// Two hunks far apart in a file no grammar reads are two ranges, on each
+/// side. One `[first, last]` span over both would name every line between
+/// them, which the diff never touched: a reader would take a two-line edit
+/// for a rewrite of the whole stretch (#1534).
+#[test]
+fn distant_hunks_in_an_unsupported_file_are_reported_one_range_each() {
+    let root_dir = repo("distant-hunks");
+    let root = root_dir.path();
+    let lines = |edited: &[usize]| {
+        (1..=60)
+            .map(|n| {
+                let mark = if edited.contains(&n) { " edited" } else { "" };
+                format!("key{n} = {n}{mark}\n")
+            })
+            .collect::<String>()
+    };
+    std::fs::write(root.join("config.toml"), lines(&[])).unwrap();
+    git(root, &["add", "."]);
+    git(root, &["commit", "-qm", "config"]);
+    std::fs::write(root.join("config.toml"), lines(&[5, 50])).unwrap();
+
+    let r = report(root, Some("HEAD"));
+    let ranges: Vec<_> = r
+        .uncovered_changes
+        .iter()
+        .map(|u| (u.path.as_str(), u.motif, u.new_lines, u.old_lines))
+        .collect();
+    let unsupported = UncoveredMotif::UnsupportedLanguage;
+    assert_eq!(
+        ranges,
+        vec![
+            ("config.toml", unsupported, Some([5, 5]), None),
+            ("config.toml", unsupported, Some([50, 50]), None),
+            ("config.toml", unsupported, None, Some([5, 5])),
+            ("config.toml", unsupported, None, Some([50, 50])),
+        ]
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
 #[test]
 fn a_binary_change_is_a_non_text_change() {
     let root_dir = repo("binary");

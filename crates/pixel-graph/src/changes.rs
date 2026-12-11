@@ -130,7 +130,10 @@ pub enum UncoveredMotif {
 
 /// A changed range with no symbolic anchor. `old_lines` and `new_lines` are
 /// both optional and at most one is set per entry: a range exists either in
-/// the base (a deletion) or in the working tree (an addition).
+/// the base (a deletion) or in the working tree (an addition). One entry
+/// covers one hunk, or the part of one hunk no symbol covers, so a range
+/// never spans lines the diff left untouched: a file with several hunks has
+/// several entries.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct UncoveredChange {
     pub path: String,
@@ -399,13 +402,6 @@ fn residues(start: u32, end: u32, spans: &[(u32, u32)]) -> Vec<(u32, u32)> {
     out
 }
 
-/// The span a set of ranges covers, `None` when there is none.
-fn span_of(ranges: &[(u32, u32)]) -> Option<[u32; 2]> {
-    let lo = ranges.iter().map(|&(a, _)| a).min()?;
-    let hi = ranges.iter().map(|&(_, b)| b).max()?;
-    Some([lo, hi])
-}
-
 /// Whether a graph holding `files` files stopped at `cap` rather than at
 /// the end of the tree. Conservative: a graph that exactly fills the cap is
 /// reported as capped, because the walk cannot tell "the last file" from
@@ -517,12 +513,13 @@ fn scan_uncovered<'diff>(
                     }
                 }
                 None => {
-                    if let Some(span) = span_of(&fd.added_ranges) {
+                    let motif = absent_motif(root, &fd.path, cap_hit);
+                    for &(start, end) in &fd.added_ranges {
                         changes.push(UncoveredChange {
                             path: fd.path.clone(),
-                            motif: absent_motif(root, &fd.path, cap_hit),
+                            motif,
                             old_lines: None,
-                            new_lines: Some(span),
+                            new_lines: Some([start, end]),
                         });
                     }
                 }
@@ -530,16 +527,18 @@ fn scan_uncovered<'diff>(
         }
 
         // --- old side: re-extracted from the base blob.
-        let Some(old_span) = span_of(&fd.old_ranges) else {
+        if fd.old_ranges.is_empty() {
             continue;
-        };
+        }
         let unexamined = |changes: &mut Vec<UncoveredChange>, motif| {
-            changes.push(UncoveredChange {
-                path: fd.old_path.clone(),
-                motif,
-                old_lines: Some(old_span),
-                new_lines: None,
-            });
+            for &(start, end) in &fd.old_ranges {
+                changes.push(UncoveredChange {
+                    path: fd.old_path.clone(),
+                    motif,
+                    old_lines: Some([start, end]),
+                    new_lines: None,
+                });
+            }
         };
         if base_reads >= BASE_EXTRACTION_CAP {
             base_capped += 1;
@@ -1169,13 +1168,6 @@ mod tests {
             Some([1, 1]),
             "the first entries are kept"
         );
-    }
-
-    #[test]
-    fn span_of_covers_every_range() {
-        assert_eq!(span_of(&[]), None);
-        assert_eq!(span_of(&[(3, 4)]), Some([3, 4]));
-        assert_eq!(span_of(&[(9, 11), (3, 4), (6, 6)]), Some([3, 11]));
     }
 
     #[test]
