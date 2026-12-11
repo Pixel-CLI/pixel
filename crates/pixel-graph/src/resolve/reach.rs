@@ -173,7 +173,11 @@ fn may_call(index: &ruby::Index, target_owner: &str, site: &Site) -> bool {
 
 fn self_call(index: &ruby::Index, target_owner: &str, site: &Site) -> bool {
     match &site.owner {
-        Some(owner) => related(index, owner, target_owner),
+        Some(owner) => {
+            related(index, owner, target_owner)
+                || (crate::extract::ruby_instance_blocks::is_group(owner)
+                    && index.is_module(target_owner))
+        }
         None => index.is_module(target_owner),
     }
 }

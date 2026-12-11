@@ -806,7 +806,7 @@ pub(crate) fn detect_diffs(
     let mut proc_set: BTreeSet<String> = BTreeSet::new();
     let mut caller_ids: BTreeSet<i64> = BTreeSet::new();
     let mut reach = UnresolvedReach::default();
-    let mut reachable = false;
+    let mut risk_names = BTreeSet::new();
     let mut envelopes = BTreeMap::new();
     // (symbol rowid, name, path) of every affected symbol — the seeds for
     // the upstream test-file walk when `include_tests` is set.
@@ -896,8 +896,8 @@ pub(crate) fn detect_diffs(
                 BTreeEntry::Occupied(entry) => entry.into_mut(),
                 BTreeEntry::Vacant(entry) => entry.insert(store.envelope_for_name(&sym.name)?),
             };
-            if !reachable {
-                reachable = reach.may_reach(store, &sym, env.lower_bound)?;
+            if !risk_names.contains(&sym.name) && reach.may_reach(store, &sym, env.lower_bound)? {
+                risk_names.insert(sym.name.clone());
             }
             if include_tests {
                 changed_seeds.push((sym.id, sym.name.clone(), fd.path.clone()));
@@ -924,7 +924,7 @@ pub(crate) fn detect_diffs(
         }
         for site in store.unresolved_named(&gone.name)? {
             // A removed definition has no graph owner to evaluate.
-            reachable = true;
+            risk_names.insert(gone.name.clone());
             let symbols = match file_symbols.entry(site.file_id) {
                 Entry::Occupied(entry) => entry.into_mut(),
                 Entry::Vacant(entry) => entry.insert(store.symbols_in_file(site.file_id)?),
@@ -962,13 +962,18 @@ pub(crate) fn detect_diffs(
     let risk = if unassessed {
         "UNKNOWN".to_string()
     } else {
-        change_risk(d1, nproc, reachable)
+        change_risk(d1, nproc, !risk_names.is_empty())
     };
     let envelope_note = if envelope.lower_bound {
-        format!(
-            "lower bound: unresolved same-name call sites exist for {}",
-            lower_bound_names.join(", ")
-        )
+        let names = lower_bound_names.join(", ");
+        let mut note = format!("lower bound: unresolved same-name call sites exist for {names}");
+        if risk_names.is_empty() {
+            note.push_str("; none can raise the risk");
+        } else if risk_names.len() < lower_bound_names.len() {
+            note.push_str("; plausible callers raise the risk for ");
+            note.push_str(&risk_names.into_iter().collect::<Vec<_>>().join(", "));
+        }
+        note
     } else if unassessed {
         "no changed symbols mapped; inspect uncovered_changes and unanchored before assessing risk"
             .to_string()

@@ -593,7 +593,7 @@ fn what_changed_keeps_a_migration_low_when_no_change_site_can_run_it() {
         what_changed(root.path()),
         (
             "LOW".to_string(),
-            "lower bound: unresolved same-name call sites exist for change".to_string()
+            "lower bound: unresolved same-name call sites exist for change; none can raise the risk".to_string()
         )
     );
 }
@@ -612,6 +612,27 @@ fn what_changed_raises_an_override_a_base_class_may_call() {
             "lower bound: unresolved same-name call sites exist for extra_stats".to_string()
         )
     );
+}
+
+#[test]
+fn what_changed_names_only_the_plausible_caller_in_a_mixed_risk_diff() {
+    let root = edited_repo(
+        "db/migrate/20250101000000_add_flag_to_users.rb",
+        "add_column :users, :flag, :boolean",
+        "add_column :users, :flag, :boolean, default: false",
+    );
+    let path = root.path().join("app/models/sales_report.rb");
+    let source = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(
+        path,
+        source.replace(
+            "  def extra_stats\n  end",
+            "  def extra_stats\n    nil\n  end",
+        ),
+    )
+    .unwrap();
+    assert_eq!(what_changed(root.path()), ("MEDIUM".to_string(),
+        "lower bound: unresolved same-name call sites exist for change, extra_stats; plausible callers raise the risk for extra_stats".to_string()));
 }
 
 #[test]
