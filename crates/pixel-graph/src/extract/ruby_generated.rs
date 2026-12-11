@@ -80,6 +80,36 @@ struct Generated {
     sigs: Vec<String>,
 }
 
+/// RSpec defines a named memoized helper on the example group. Use that
+/// generated method as the instance block's symbol too, so its body has
+/// exactly one caller identity. Dynamic names keep the anonymous DSL block.
+pub(super) fn memoized_helper(w: &mut Walker, call: Node, method: &str) -> bool {
+    if !matches!(method, "let" | "let!" | "subject" | "subject!") {
+        return false;
+    }
+    let Some(args) = call.child_by_field_name("arguments") else {
+        return false;
+    };
+    let [arg] = positional(args)[..] else {
+        return false;
+    };
+    if !matches!(arg.kind(), "simple_symbol" | "delimited_symbol") {
+        return false;
+    }
+    let Some(name) = literal_name(w, arg) else {
+        return false;
+    };
+    push(
+        w,
+        call,
+        Generated {
+            names: vec![name],
+            separator: '#',
+            forwards_to: None,
+        },
+    )
+}
+
 /// Record the methods a receiver-less declaration `call` of `method` defines
 /// in the current class or module body. `defs` is how a `def` written at that
 /// point is qualified, which an accessor follows, and `section` the

@@ -361,7 +361,7 @@ fn rspec_blocks_should_call_the_example_group_helpers() {
         ),
         (
             edges(&[
-                ("Billing::RSpec[invoice_spec%2Erb:2:3]#let :invoice", 3),
+                ("Billing::RSpec[invoice_spec%2Erb:2:3]#invoice", 3),
                 ("Billing::RSpec[invoice_spec%2Erb:2:3]#subject block", 4),
                 ("Billing::RSpec[invoice_spec%2Erb:2:3]#before block", 5),
             ])
@@ -648,4 +648,60 @@ fn receiverless_group_calls_should_stay_within_the_group_class_body() {
             "RSpec[domain_spec%2Erb:1:1].configure",
         ]
     );
+}
+
+#[test]
+fn named_memoized_helpers_should_belong_only_to_their_group_and_its_children() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = "describe 'first' do
+  let(:user) { build(:user) }
+  let!(:account) { user }
+  subject(:record) { account }
+  it { expect(user).to be_valid }
+  context 'child' do
+    it { record }
+  end
+end
+describe 'sibling' do
+  it { user }
+end
+";
+    let path = "memo_spec.rb";
+    write(dir.path(), path, spec);
+    let db = build(dir.path());
+    let owner = "RSpec[memo_spec%2Erb:1:1]";
+    let check = || {
+        assert_eq!(
+            callers(&db, "user", &format!("{owner}#user")),
+            (
+                BTreeSet::from([
+                    (format!("{owner}#account"), "exact", 3),
+                    (format!("{owner}#it block"), "exact", 5),
+                ]),
+                BTreeSet::from([(path.into(), 11)])
+            ),
+        );
+        assert_eq!(
+            callers(&db, "account", &format!("{owner}#account")),
+            (
+                BTreeSet::from([(format!("{owner}#record"), "exact", 4)]),
+                BTreeSet::new()
+            )
+        );
+        assert_eq!(
+            callers(&db, "record", &format!("{owner}#record")),
+            (
+                BTreeSet::from([(format!("{owner}::RSpec[6:3]#it block"), "probable", 7)]),
+                BTreeSet::new()
+            )
+        );
+    };
+    check();
+    write(
+        dir.path(),
+        "other_spec.rb",
+        "RSpec.describe Other do\n  let(:user) { nil }\nend\n",
+    );
+    update_file(dir.path(), &db, "other_spec.rb").unwrap();
+    check();
 }

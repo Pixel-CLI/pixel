@@ -4252,7 +4252,7 @@ end
                 "AlertTest.open",
                 "AlertTest",
                 "AlertTest#run",
-                "Billing::RSpec[app/svc%2Erb:26:3]#let :invoice",
+                "Billing::RSpec[app/svc%2Erb:26:3]#invoice",
                 "Billing::RSpec[app/svc%2Erb:26:3]#subject block",
                 "Billing::RSpec[app/svc%2Erb:26:3]#before :each",
                 "Billing::RSpec[app/svc%2Erb:26:3]::RSpec[30:5]#it \"sums v1_2 _lines\"",

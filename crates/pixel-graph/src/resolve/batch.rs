@@ -339,18 +339,18 @@ impl BatchResolver {
                         .entry(candidate.symbol_id)
                         .or_insert_with(|| qualified.clone());
                 }
-                idx.by_name.insert(
-                    name.clone(),
-                    entry
-                        .candidates
-                        .iter()
-                        .filter(|(candidate, qualified)| {
-                            !(idx.ruby_files.contains(&candidate.file_id)
-                                && super::group_method(qualified))
-                        })
-                        .map(|(candidate, _)| *candidate)
-                        .collect(),
-                );
+                let candidates: Vec<_> = entry
+                    .candidates
+                    .iter()
+                    .filter(|(candidate, qualified)| {
+                        !(idx.ruby_files.contains(&candidate.file_id)
+                            && super::group_method(qualified))
+                    })
+                    .map(|(candidate, _)| *candidate)
+                    .collect();
+                if !candidates.is_empty() {
+                    idx.by_name.insert(name.clone(), candidates);
+                }
             }
             if entry.carried {
                 idx.carried.insert(name);

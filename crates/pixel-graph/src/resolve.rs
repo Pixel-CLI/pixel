@@ -335,14 +335,14 @@ impl ResolveIndex {
                     containers.insert(cand.symbol_id);
                 }
                 // An anonymous group's methods are callable only through its
-                // own ancestry. Keep their names for reference prefiltering.
+                // own ancestry. A value argument cannot reference them by name.
                 let scoped = ruby_files.contains(&cand.file_id) && group_method(&qualified);
                 qualified_of.insert(cand.symbol_id, qualified);
-                if callable(cand.kind) && !(walled && rust_modules.contains_key(&cand.file_id)) {
-                    let candidates = by_name.entry(name.clone()).or_default();
-                    if !scoped {
-                        candidates.push(cand);
-                    }
+                if callable(cand.kind)
+                    && !scoped
+                    && !(walled && rust_modules.contains_key(&cand.file_id))
+                {
+                    by_name.entry(name.clone()).or_default().push(cand);
                 }
                 carried.insert(name);
             }
