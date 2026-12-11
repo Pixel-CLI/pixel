@@ -26,9 +26,10 @@ use rusqlite::params;
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use super::{
-    Candidate, GO_TEST_SUFFIX, ImportTarget, ResolveIndex, callable, go_directory, is_script, ruby,
+    Candidate, GO_TEST_SUFFIX, ImportTarget, ResolveIndex, callable, go_directory, ruby,
     rust_crate_depth, rust_module_path,
 };
+use crate::extract::is_script;
 use crate::store::{GraphStore, StoreError, SymbolKind, decode_bindings, decode_scope};
 
 /// What a decision reads of a file other than the caller's: whether it is

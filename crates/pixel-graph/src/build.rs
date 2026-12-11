@@ -18,7 +18,8 @@ use rayon::prelude::*;
 use xxhash_rust::xxh3::xxh3_64;
 
 use crate::extract::{
-    FileExtraction, RawSymbol, extract_file, is_binstub_candidate, lang_of, lang_of_file,
+    FileExtraction, RawSymbol, SCRIPT_LANGS_SQL, extract_file, is_binstub_candidate, lang_of,
+    lang_of_file,
 };
 use crate::imports::{PathSet, js as js_projects, resolve_import_in, ruby as ruby_projects};
 
@@ -1000,9 +1001,9 @@ fn resolve_staged_imports(root: &Path, store: &GraphStore) -> Result<(), BoxErr>
     };
     let projects = ruby_projects::Projects::load(root, &manifests);
     let scripts: Vec<String> = {
-        let mut stmt = store
-            .conn()
-            .prepare("SELECT path FROM files WHERE lang IN ('ts', 'tsx', 'js') ORDER BY id")?;
+        let mut stmt = store.conn().prepare(&format!(
+            "SELECT path FROM files WHERE lang IN {SCRIPT_LANGS_SQL} ORDER BY id"
+        ))?;
         let rows = stmt.query_map([], |r| r.get(0))?;
         rows.collect::<rusqlite::Result<_>>()?
     };
@@ -1951,11 +1952,11 @@ fn write_rows_in(
         let projects = ruby_projects::Projects::load(root, &paths);
         let scripts = js_projects::Projects::load(root, &paths);
         let lookup = PathSet::new(&paths);
-        let mut stmt = store.conn().prepare(
+        let mut stmt = store.conn().prepare(&format!(
             "SELECT f.path, i.path, t.path, i.resolved_file_id FROM imports i
              JOIN files f ON f.id = i.file_id LEFT JOIN files t ON t.id = i.resolved_file_id
-             WHERE ?1 OR (?2 AND f.lang = 'ruby') OR (?3 AND f.lang IN ('ts', 'tsx', 'js'))",
-        )?;
+             WHERE ?1 OR (?2 AND f.lang = 'ruby') OR (?3 AND f.lang IN {SCRIPT_LANGS_SQL})"
+        ))?;
         let mut rows = stmt.query([paths_changed, ruby_inputs, script_inputs])?;
         while let Some(row) = rows.next()? {
             let importer: String = row.get(0)?;

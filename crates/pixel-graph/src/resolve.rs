@@ -71,7 +71,7 @@ use rusqlite::params;
 
 use crate::extract::ruby_associations::ASSOCIATION_REFERENCE;
 use crate::extract::ruby_callbacks::{ROUTE_REFERENCE, ReferenceKind, reference_kind};
-use crate::extract::{GO_PACKAGE_REFERENCE, MEMBER_REFERENCE};
+use crate::extract::{GO_PACKAGE_REFERENCE, MEMBER_REFERENCE, SCRIPT_LANGS_SQL, is_script};
 use crate::store::{
     EdgeKind, EdgeRow, ExecCached, GraphStore, StoreError, SymbolKind, Tier, decode_bindings,
     decode_scope,
@@ -219,11 +219,6 @@ pub struct ResolveIndex {
     /// (file_id, local name) of every import binding, resolved or not: a
     /// call through one names its source, not itself.
     bound: HashSet<(i64, String)>,
-}
-
-/// True iff `lang`, a `files.lang` tag, is TypeScript or JavaScript.
-fn is_script(lang: &str) -> bool {
-    matches!(lang, "ts" | "tsx" | "js")
 }
 
 fn callable(kind: SymbolKind) -> bool {
@@ -1949,15 +1944,15 @@ pub fn reconsider_resolved_calls(
     // receiver edge also reads its owner's constant, which no name carries,
     // and a TS/JS typed receiver (`.UserService`) the class it names.
     if !affected.constants.is_empty() {
-        let mut stmt = store.conn().prepare(
+        let mut stmt = store.conn().prepare(&format!(
             "SELECT e.id, src.file_id, COALESCE(e.callee, dst.name), e.src_id,
                     e.site_line, e.receiver, e.kind
                FROM edges e JOIN symbols src ON src.id=e.src_id
                JOIN symbols dst ON dst.id=e.dst_id JOIN files f ON f.id=src.file_id
               WHERE (f.lang='ruby'
-                     OR (f.lang IN ('ts', 'tsx', 'js') AND e.receiver LIKE '.%'))
-                AND e.kind='calls' AND e.receiver IS NOT NULL",
-        )?;
+                     OR (f.lang IN {SCRIPT_LANGS_SQL} AND e.receiver LIKE '.%'))
+                AND e.kind='calls' AND e.receiver IS NOT NULL"
+        ))?;
         let rows = stmt.query_map([], |row| {
             Ok((
                 row.get::<_, i64>(0)?,

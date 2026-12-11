@@ -23,7 +23,7 @@
 
 use tree_sitter::{Language, Node, Parser};
 
-use crate::extract::parse_bounded;
+use crate::extract::{is_script, parse_bounded};
 
 /// The closed set of concept kinds. Mirrors PLAN.md's Engine 1 table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -215,7 +215,7 @@ pub fn extract_concepts(path_rel: &str, content: &[u8]) -> Vec<RawConcept> {
         return Vec::new();
     };
     let mut out = match lang {
-        "ts" | "tsx" | "js" => extract_ts(path_rel, content),
+        l if is_script(l) => extract_ts(path_rel, content),
         "svelte" | "vue" => extract_svelte_vue(path_rel, content),
         "html" => extract_html(content),
         "json" => extract_json_config(content),

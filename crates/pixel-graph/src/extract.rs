@@ -150,6 +150,20 @@ fn too_deep(depth: usize) -> bool {
 /// Ruby-DSL build files whose tools evaluate them as Ruby.
 pub const RUBY_FILE_NAMES: &[&str] = &["Gemfile", "Rakefile", "Guardfile", "Capfile"];
 
+/// The `files.lang` tags of TypeScript and JavaScript sources: the one
+/// spelling of the set every TS/JS-only path tests (extraction, import
+/// resolution, the receiver rules, the SQL that selects their files).
+pub(crate) const SCRIPT_LANGS: [&str; 3] = ["ts", "tsx", "js"];
+
+/// [`SCRIPT_LANGS`] as an SQL list, for `lang IN {SCRIPT_LANGS_SQL}`; a test
+/// holds the two equal.
+pub(crate) const SCRIPT_LANGS_SQL: &str = "('ts', 'tsx', 'js')";
+
+/// True iff `lang`, a `files.lang` tag, is TypeScript or JavaScript.
+pub(crate) fn is_script(lang: &str) -> bool {
+    SCRIPT_LANGS.contains(&lang)
+}
+
 /// Language tag for a repo-relative path, or `None` if unsupported.
 pub fn lang_of(path: &str) -> Option<&'static str> {
     let file = path.rsplit('/').next().unwrap_or(path);
@@ -442,11 +456,11 @@ fn extract_inner(lang: &'static str, content: &[u8]) -> Option<FileExtraction> {
         use_scopes: rustc_hash::FxHashMap::default(),
         generated: Vec::new(),
         mixins: Vec::new(),
-        script: matches!(lang, "ts" | "tsx" | "js"),
+        script: is_script(lang),
     };
     let root = tree.root_node();
     match lang {
-        "ts" | "tsx" | "js" => walk_ts(&mut w, lang, root, 0),
+        l if is_script(l) => walk_ts(&mut w, lang, root, 0),
         "rust" => walk_rust(&mut w, root, 0),
         "go" => walk_go(&mut w, root, 0),
         "java" => walk_java(&mut w, root, 0),
@@ -3016,8 +3030,8 @@ fn generic_import(w: &mut Walker, node: Node) {
 mod tests {
     use super::{
         FileExtraction, GENERATED_MAX_BYTES_PER_LINE, GENERATED_MIN_BYTES, ImportBinding, RawCall,
-        RawSymbol, assign_enclosing, extract_file, is_generated_blob, jsx_component_call,
-        parse_file, subtract_line_ranges,
+        RawSymbol, SCRIPT_LANGS, SCRIPT_LANGS_SQL, assign_enclosing, extract_file,
+        is_generated_blob, is_script, jsx_component_call, parse_file, subtract_line_ranges,
     };
     use crate::store::SymbolKind;
 
@@ -3035,6 +3049,20 @@ mod tests {
     ///
     /// Measured before the guard, release build: 3.5 MB of one-line JS took
     /// 5.97 s and produced 36 922 symbols; 1 MB took 768 ms for 10 880.
+    #[test]
+    fn the_script_set_should_be_spelled_once_for_rust_and_for_sql() {
+        // The SQL list is the same three tags, in the same order: a fourth
+        // dialect added to one and not the other would split the paths.
+        let sql = SCRIPT_LANGS.map(|lang| format!("'{lang}'")).join(", ");
+        assert_eq!(SCRIPT_LANGS_SQL, format!("({sql})"));
+        for lang in ["ts", "tsx", "js"] {
+            assert!(is_script(lang), "{lang}");
+        }
+        for lang in ["jsx", "ruby", "rust", "svelte", ""] {
+            assert!(!is_script(lang), "{lang}");
+        }
+    }
+
     #[test]
     fn minified_bundle_contributes_nothing_to_the_graph() {
         let mut bundle = String::new();

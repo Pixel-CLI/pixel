@@ -14,6 +14,7 @@ use xxhash_rust::xxh3::{Xxh3, xxh3_64};
 use crate::imports::{PathLookup, has_path_suffix};
 use rustc_hash::FxHashSet as HashSet;
 
+use crate::extract::SCRIPT_LANGS_SQL;
 use crate::resolve::{
     BatchResolver, FileCalls, FileReferences, PendingCall, PendingReference, resolve_calls_in,
     resolve_references_in,
@@ -249,9 +250,9 @@ pub(super) fn resolve_staged(
     let clock = std::time::Instant::now();
     // Only a TS/JS caller's receiver can be a stated class type.
     let script_files: HashSet<i64> = {
-        let mut stmt = store
-            .conn()
-            .prepare("SELECT id FROM files WHERE lang IN ('ts', 'tsx', 'js')")?;
+        let mut stmt = store.conn().prepare(&format!(
+            "SELECT id FROM files WHERE lang IN {SCRIPT_LANGS_SQL}"
+        ))?;
         let rows = stmt.query_map([], |row| row.get::<_, i64>(0))?;
         rows.collect::<Result<_, _>>()?
     };

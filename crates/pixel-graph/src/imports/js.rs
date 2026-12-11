@@ -53,7 +53,7 @@ use serde_json::{Map, Value};
 use std::path::Path;
 
 use super::{PathLookup, normalize, probe_js};
-use crate::extract::lang_of;
+use crate::extract::{is_script, lang_of};
 
 /// How deep an `extends` chain is followed: a guard against cycles.
 const MAX_EXTENDS: usize = 8;
@@ -159,7 +159,7 @@ impl Projects {
     ) -> Self {
         let mut dirs: HashSet<&str> = HashSet::default();
         for file in files {
-            if matches!(lang_of(file), Some("ts" | "tsx" | "js")) {
+            if lang_of(file).is_some_and(is_script) {
                 for dir in ancestors(dir_of(file)) {
                     if !dirs.insert(dir) {
                         break;

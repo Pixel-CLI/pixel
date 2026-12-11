@@ -6,7 +6,7 @@
 
 use rustc_hash::FxHashSet as HashSet;
 
-use crate::extract::{is_binstub_candidate, lang_of};
+use crate::extract::{is_binstub_candidate, is_script, lang_of};
 
 pub mod js;
 pub mod ruby;
@@ -106,7 +106,7 @@ pub fn resolve_import_in(
     }
     match lang_of(importer_rel)? {
         "ruby" => projects.resolve_in(spec, importer_rel, all_files),
-        "ts" | "tsx" | "js" => resolve_js(spec, importer_rel, all_files, scripts),
+        l if is_script(l) => resolve_js(spec, importer_rel, all_files, scripts),
         "rust" => resolve_rust(spec, importer_rel, all_files),
         "python" => resolve_python(spec, importer_rel, all_files),
         "go" => resolve_go(spec, all_files),
