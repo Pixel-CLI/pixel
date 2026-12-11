@@ -79,7 +79,7 @@ jobs:
       # every shard must generate the same list. Two cargo-mutants releases
       # can disagree on which mutants a diff produces.
       - name: Install cargo-mutants
-        uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2
+        uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2
         with:
           tool: cargo-mutants@27.1.0
 
@@ -239,7 +239,7 @@ jobs:
           fi
 
       - name: Install cargo-mutants
-        uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2
+        uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2
         with:
           tool: cargo-mutants@27.1.0
 
