@@ -217,7 +217,7 @@ pub const EXTRACTOR_VERSION_KEY: &str = "extractor_version";
 /// 40: a Ruby call on RSpec's `described_class` records, as its receiver,
 ///    the constant its example group names (`described_class.new(1).total`
 ///    is `Billing::Invoice.new`), so it links that class's method; a
-///    `*_spec.*` file is a test file, whose string concepts are skipped
+///    `*_spec.rb` file is a test file, whose string concepts are skipped
 ///    (#1532).
 pub const EXTRACTOR_VERSION: &str = "40";
 

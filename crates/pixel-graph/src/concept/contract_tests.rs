@@ -115,6 +115,7 @@ fn is_test_path_should_not_match_words_that_only_contain_test() {
         "src/attestation.rs",
         "testing/util.rs",
         "src/store_tests.rs",
+        "src/command_spec.rs",
         "lib/inspect.rb",
         "app/models/spectrum.rb",
         "spec/support/inspect_specs.rb",

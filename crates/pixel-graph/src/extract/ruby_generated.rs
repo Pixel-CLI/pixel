@@ -219,7 +219,7 @@ fn positional(args: Node) -> Vec<Node> {
 /// The text of a literal method name: `:name`, `:"name"`, `"name"` or
 /// `'name'`, without interpolation. `None` for anything else (a variable, a
 /// splat, `:"a#{b}"`).
-fn literal_name(w: &Walker, node: Node) -> Option<String> {
+pub(super) fn literal_name(w: &Walker, node: Node) -> Option<String> {
     let name = match node.kind() {
         "simple_symbol" => w.text(node).get(1..)?.to_string(),
         "string" | "delimited_symbol" => {
