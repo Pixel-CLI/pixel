@@ -220,6 +220,58 @@ fn a_deleted_function_lists_the_unresolved_sites_still_naming_it() {
 }
 
 #[test]
+fn surviving_caller_should_be_same_file_when_rename_deletes_its_callee() {
+    let root_dir = tmpdir("renamed-with-deletion");
+    let root = root_dir.path();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    let surviving = [
+        "export function useHelper(n: number): number {",
+        "  const input = Math.max(0, n)",
+        "  return helper(input)",
+        "}",
+        "",
+    ]
+    .join("\n");
+    std::fs::write(
+        root.join("src/old.ts"),
+        format!("function helper(n: number) {{ return n }}\n{surviving}"),
+    )
+    .unwrap();
+    // Competing definitions keep the unresolved call's line in the graph
+    // after deletion without giving it a unique repo-wide target.
+    for path in ["src/other.ts", "src/another.ts"] {
+        std::fs::write(root.join(path), "export function helper() {}\n").unwrap();
+    }
+    git(root, &["init", "-q"]);
+    git(root, &["add", "."]);
+    git(root, &["commit", "-qm", "baseline"]);
+    git(root, &["mv", "src/old.ts", "src/new.ts"]);
+    std::fs::write(root.join("src/new.ts"), surviving).unwrap();
+    git(root, &["add", "src/new.ts"]);
+
+    let r = report(root, Some("HEAD"));
+    // One diff entry proves Git paired the paths as a rename.
+    assert_eq!(r.changed_files, 1);
+    let [gone] = r.unanchored.as_slice() else {
+        panic!("expected only the removed helper: {:?}", r.unanchored);
+    };
+    assert_eq!(gone.path, "src/old.ts");
+    assert_eq!(gone.uid, "src/old.ts#helper#function");
+    assert_eq!(
+        r.consumers,
+        vec![Consumer {
+            of: "src/old.ts#helper#function".into(),
+            path: "src/new.ts".into(),
+            line: 3,
+            caller: Some("src/new.ts#useHelper#function".into()),
+            basis: "unresolved_name".into(),
+            tier: None,
+            same_file: true,
+        }]
+    );
+}
+
+#[test]
 fn the_base_names_the_side_the_diff_compared_against() {
     let root_dir = repo("base-label");
     let root = root_dir.path();

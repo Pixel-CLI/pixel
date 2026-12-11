@@ -455,9 +455,10 @@ fn truncate_to_cap(changes: &mut Vec<UncoveredChange>, cap: usize) -> Option<usi
 }
 
 /// What the change touches that no symbol covers.
-struct Uncovered {
+struct Uncovered<'diff> {
     changes: Vec<UncoveredChange>,
-    unanchored: Vec<UnanchoredSymbol>,
+    /// Base symbol identity paired with the diff's destination path.
+    unanchored: Vec<(UnanchoredSymbol, &'diff str)>,
     lower_bound: bool,
     note: String,
 }
@@ -469,15 +470,15 @@ struct Uncovered {
 /// working-tree coordinates. The old side cannot be: the graph never held
 /// the base state. It is re-extracted from the base blob instead, which is
 /// also the only way to name a symbol the change deleted.
-fn scan_uncovered(
+fn scan_uncovered<'diff>(
     store: &GraphStore,
     root: &Path,
     runner: &GitRunner,
     base_ref: Option<&str>,
-    file_diffs: &[FileDiff],
-) -> Result<Uncovered, BoxError> {
+    file_diffs: &'diff [FileDiff],
+) -> Result<Uncovered<'diff>, BoxError> {
     let mut changes: Vec<UncoveredChange> = Vec::new();
-    let mut unanchored: Vec<UnanchoredSymbol> = Vec::new();
+    let mut unanchored = Vec::new();
     let mut seen_uids: BTreeSet<String> = BTreeSet::new();
     let mut notes: Vec<String> = Vec::new();
     let mut base_reads = 0usize;
@@ -586,12 +587,15 @@ fn scan_uncovered(
                 // a file that is gone.
                 let gone = fd.status == FileStatus::Deleted || store.symbol_by_uid(uid)?.is_none();
                 if gone && seen_uids.insert(uid.clone()) {
-                    unanchored.push(UnanchoredSymbol {
-                        uid: uid.clone(),
-                        name: sym.name.clone(),
-                        path: fd.old_path.clone(),
-                        old_lines: [sym.start_line, sym.end_line],
-                    });
+                    unanchored.push((
+                        UnanchoredSymbol {
+                            uid: uid.clone(),
+                            name: sym.name.clone(),
+                            path: fd.old_path.clone(),
+                            old_lines: [sym.start_line, sym.end_line],
+                        },
+                        fd.path.as_str(),
+                    ));
                 }
             }
         }
@@ -893,7 +897,7 @@ pub(crate) fn detect_diffs(
     // A deleted symbol has no edges left; its former callers are the
     // unresolved sites that still write its name.
     let mut file_symbols: HashMap<i64, Vec<SymbolRow>> = HashMap::default();
-    for gone in &uncovered.unanchored {
+    for (gone, destination_path) in &uncovered.unanchored {
         for site in store.unresolved_named(&gone.name)? {
             let symbols = match file_symbols.entry(site.file_id) {
                 Entry::Occupied(entry) => entry.into_mut(),
@@ -903,7 +907,7 @@ pub(crate) fn detect_diffs(
             let path = file_path_by_id(store, site.file_id)?;
             consumers.insert(Consumer {
                 of: gone.uid.clone(),
-                same_file: path == gone.path,
+                same_file: path == *destination_path,
                 path,
                 line: site.site_line,
                 caller: caller.map(|s| s.uid.clone()),
@@ -925,7 +929,11 @@ pub(crate) fn detect_diffs(
         suggested_tests_lower_bound,
         suggested_tests_note,
         uncovered_changes: uncovered.changes,
-        unanchored: uncovered.unanchored,
+        unanchored: uncovered
+            .unanchored
+            .into_iter()
+            .map(|(gone, _)| gone)
+            .collect(),
         uncovered_lower_bound: uncovered.lower_bound,
         uncovered_note: uncovered.note,
     })
