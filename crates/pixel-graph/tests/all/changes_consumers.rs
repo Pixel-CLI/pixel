@@ -216,6 +216,13 @@ fn a_deleted_function_lists_the_unresolved_sites_still_naming_it() {
             keep_consumer(),
         ]
     );
+    assert_eq!(r.envelope.unresolved_same_name, 1);
+    assert!(r.envelope.lower_bound);
+    assert_eq!(
+        r.envelope_note,
+        "lower bound: unresolved same-name call sites exist for gone"
+    );
+    assert_eq!(r.risk, "MEDIUM");
     let _ = std::fs::remove_dir_all(root);
 }
 
