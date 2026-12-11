@@ -52,6 +52,7 @@ pub struct RawSymbol {
 
 #[derive(Debug, Clone)]
 pub struct RawCall {
+    pub site_byte: Option<u32>,
     pub callee_name: String,
     pub receiver: Option<String>,
     pub site_line: u32,
@@ -376,31 +377,9 @@ pub fn extract_file(path_rel: &str, content: &[u8]) -> Option<FileExtraction> {
     if is_generated_blob(content) {
         return None;
     }
-    let mut extraction =
-        std::panic::catch_unwind(AssertUnwindSafe(|| extract_inner(lang, content)))
-            .ok()
-            .flatten()?;
-    if lang == "ruby" {
-        let end_line = u32::try_from(content.iter().filter(|byte| **byte == b'\n').count())
-            .unwrap_or(u32::MAX)
-            .saturating_add(1);
-        extraction.symbols.push(RawSymbol {
-            name: path_rel.to_string(),
-            qualified: path_rel.to_string(),
-            kind: SymbolKind::Script,
-            start_line: 1,
-            end_line,
-            sig: path_rel.to_string(),
-            trait_impl: false,
-            module_decl: false,
-            sig_is_definition: false,
-        });
-        if ruby_routes::is_routes_file(path_rel) {
-            push_route_references(&mut extraction, content);
-        }
-        assign_enclosing(&mut extraction);
-    }
-    Some(extraction)
+    std::panic::catch_unwind(AssertUnwindSafe(|| extract_inner(lang, path_rel, content)))
+        .ok()
+        .flatten()
 }
 
 /// A Rails route's handler, referenced from the routes file: the action
@@ -447,7 +426,7 @@ fn language_for(lang: &str) -> Option<Language> {
     })
 }
 
-fn extract_inner(lang: &'static str, content: &[u8]) -> Option<FileExtraction> {
+fn extract_inner(lang: &'static str, path_rel: &str, content: &[u8]) -> Option<FileExtraction> {
     let language = language_for(lang)?;
     let mut parser = Parser::new();
     parser.set_language(&language).ok()?;
@@ -463,6 +442,8 @@ fn extract_inner(lang: &'static str, content: &[u8]) -> Option<FileExtraction> {
         in_trait_impl: false,
         use_scopes: rustc_hash::FxHashMap::default(),
         generated: Vec::new(),
+        ruby_blocks: Vec::new(),
+        ruby_block_owner: None,
         mixins: Vec::new(),
         script: is_script(lang),
     };
@@ -495,16 +476,35 @@ fn extract_inner(lang: &'static str, content: &[u8]) -> Option<FileExtraction> {
             js_assignments::Facts::default()
         },
     };
-    assign_enclosing(&mut fx);
+    if lang == "ruby" {
+        let end_line = u32::try_from(content.iter().filter(|byte| **byte == b'\n').count())
+            .unwrap_or(u32::MAX)
+            .saturating_add(1);
+        fx.symbols.push(RawSymbol {
+            name: path_rel.to_string(),
+            qualified: path_rel.to_string(),
+            kind: SymbolKind::Script,
+            start_line: 1,
+            end_line,
+            sig: path_rel.to_string(),
+            trait_impl: false,
+            module_decl: false,
+            sig_is_definition: false,
+        });
+        if ruby_routes::is_routes_file(path_rel) {
+            push_route_references(&mut fx, content);
+        }
+    }
+    assign_enclosing(&mut fx, &w.ruby_blocks);
     Some(fx)
 }
 
 /// Index of the smallest of `symbols` whose line range contains `line`, the
 /// first on a tie.
-fn smallest_containing(symbols: &[RawSymbol], line: u32) -> Option<usize> {
+fn smallest_containing(symbols: &[RawSymbol], line: u32, ruby_blocks: &[usize]) -> Option<usize> {
     let mut best: Option<(usize, u32)> = None;
     for (i, s) in symbols.iter().enumerate() {
-        if s.start_line <= line && line <= s.end_line {
+        if s.start_line <= line && line <= s.end_line && ruby_blocks.binary_search(&i).is_err() {
             let span = s.end_line - s.start_line;
             if best.is_none_or(|(_, b)| span < b) {
                 best = Some((i, span));
@@ -515,8 +515,8 @@ fn smallest_containing(symbols: &[RawSymbol], line: u32) -> Option<usize> {
 }
 
 /// Smallest symbol whose line range contains the call/reference site.
-fn assign_enclosing(fx: &mut FileExtraction) {
-    let best = |line: u32| smallest_containing(&fx.symbols, line);
+fn assign_enclosing(fx: &mut FileExtraction, ruby_blocks: &[usize]) {
+    let best = |line: u32| smallest_containing(&fx.symbols, line, ruby_blocks);
     // A call placed by its extractor keeps its symbol: a Ruby block that runs
     // on an instance shares its first line with the DSL call evaluated in the
     // class body (`ruby_instance_blocks`).
@@ -554,6 +554,9 @@ struct Walker<'a> {
     /// Indices in `symbols` of the Ruby methods a declaration generated
     /// (`attr_reader`, `delegate`, ...), for `ruby_generated::drop_overridden`.
     generated: Vec<usize>,
+    /// Sorted indices of Ruby DSL block symbols, which have AST-only ownership.
+    ruby_blocks: Vec<usize>,
+    ruby_block_owner: Option<usize>,
     /// Ruby ancestors declared so far (`ruby_mixins`).
     mixins: Vec<RawMixin>,
     /// A TypeScript or JavaScript file: a member passed as a value records
@@ -625,14 +628,25 @@ impl<'a> Walker<'a> {
     }
 
     fn push_call(&mut self, callee: String, receiver: Option<String>, node: Node) {
+        self.push_call_at(callee, receiver, node, None);
+    }
+
+    fn push_call_at(
+        &mut self,
+        callee: String,
+        receiver: Option<String>,
+        node: Node,
+        callee_node: Option<Node>,
+    ) {
         if callee.is_empty() {
             return;
         }
         self.calls.push(RawCall {
+            site_byte: callee_node.and_then(|n| u32::try_from(n.start_byte()).ok()),
             callee_name: callee,
             receiver,
             site_line: line_start(node),
-            enclosing_index: None,
+            enclosing_index: self.ruby_block_owner,
         });
     }
 
@@ -646,7 +660,7 @@ impl<'a> Walker<'a> {
         }
         self.references.push(RawReference {
             name,
-            enclosing_index: None,
+            enclosing_index: self.ruby_block_owner,
             site_line: line_start(call_node),
             arg_of,
         });
@@ -694,7 +708,7 @@ impl<'a> Walker<'a> {
     }
 }
 
-fn line_start(n: Node) -> u32 {
+pub(crate) fn line_start(n: Node) -> u32 {
     n.start_position().row as u32 + 1
 }
 fn line_end(n: Node) -> u32 {
@@ -2514,6 +2528,10 @@ fn walk_ruby(w: &mut Walker, locals: &mut RubyLocals, node: Node, role: RubyIden
     let mut pushed = false;
     let mut walked = false;
     let scope = ruby_scope_of(node.kind());
+    let enclosing_block = w.ruby_block_owner;
+    if scope == Some(RubyScope::Gate) {
+        w.ruby_block_owner = None;
+    }
     if let Some(scope) = scope {
         let value_is_self = node
             .child_by_field_name("value")
@@ -2583,7 +2601,7 @@ fn walk_ruby(w: &mut Walker, locals: &mut RubyLocals, node: Node, role: RubyIden
                 pushed = true;
             }
             if let Some(block) = instance_block {
-                ruby_instance_blocks::walk(w, locals, node, &block, depth);
+                ruby_instance_blocks::walk(w, locals, node, block, depth);
                 walked = true;
             }
         }
@@ -2596,7 +2614,7 @@ fn walk_ruby(w: &mut Walker, locals: &mut RubyLocals, node: Node, role: RubyIden
                 let name = w.text(node);
                 if !locals.is_local(&name) {
                     locals.visibility(&name);
-                    w.push_call(name, None, node);
+                    w.push_call_at(name, None, node, Some(node));
                 }
             }
             RubyIdent::Name => {}
@@ -2613,7 +2631,7 @@ fn walk_ruby(w: &mut Walker, locals: &mut RubyLocals, node: Node, role: RubyIden
             if let Some(key) = field_text(w, node, "key")
                 && !locals.is_local(&key)
             {
-                w.push_call(key, None, node);
+                w.push_call_at(key, None, node, node.child_by_field_name("key"));
             }
         }
         _ => {}
@@ -2627,12 +2645,36 @@ fn walk_ruby(w: &mut Walker, locals: &mut RubyLocals, node: Node, role: RubyIden
         let child_role = ruby_identifier_role(node.kind(), field);
         walk_ruby(w, locals, child, child_role, depth + 1);
     }
+    w.ruby_block_owner = enclosing_block;
     if scope.is_some() {
         locals.close();
     }
     if pushed {
         w.stack.pop();
     }
+}
+
+/// Whether a Ruby identifier can be a written callee at an asserted offset.
+pub(crate) fn ruby_callee_token(node: Node) -> bool {
+    let Some(parent) = node.parent() else {
+        return false;
+    };
+    if parent.kind() == "call" && parent.child_by_field_name("method") == Some(node) {
+        return true;
+    }
+    node.kind() == "identifier"
+        && each_child(parent)
+            .into_iter()
+            .enumerate()
+            .any(|(i, child)| {
+                child == node
+                    && ruby_identifier_role(
+                        parent.kind(),
+                        u32::try_from(i)
+                            .ok()
+                            .and_then(|i| parent.field_name_for_child(i)),
+                    ) == RubyIdent::Expr
+            })
 }
 
 /// A Ruby `call` node: an import, a generated-method declaration or a call,
@@ -2642,7 +2684,8 @@ fn walk_ruby(w: &mut Walker, locals: &mut RubyLocals, node: Node, role: RubyIden
 #[inline(never)]
 fn walk_ruby_call(w: &mut Walker, locals: &mut RubyLocals, node: Node) {
     let mut callee_name: Option<String> = None;
-    if let Some(name) = field_text(w, node, "method") {
+    if let Some(method) = node.child_by_field_name("method") {
+        let name = w.text(method);
         let recv = ruby_receiver(w, locals, node);
         callee_name = Some(name.clone());
         // `module_function()` and `public()` set the mode as the
@@ -2685,9 +2728,9 @@ fn walk_ruby_call(w: &mut Walker, locals: &mut RubyLocals, node: Node) {
                 Some("assignment") => w.push_call(format!("{name}="), recv, node),
                 Some(_) => {
                     w.push_call(format!("{name}="), recv.clone(), node);
-                    w.push_call(name, recv, node);
+                    w.push_call_at(name, recv, node, Some(method));
                 }
-                None => w.push_call(name, recv, node),
+                None => w.push_call_at(name, recv, node, Some(method)),
             }
         }
     }
@@ -3278,6 +3321,7 @@ mod tests {
 
     fn call(site_line: u32) -> RawCall {
         RawCall {
+            site_byte: None,
             callee_name: "f".to_string(),
             receiver: None,
             site_line,
@@ -3305,7 +3349,7 @@ mod tests {
             mixins: vec![],
             js_assignments: Default::default(),
         };
-        assign_enclosing(&mut fx);
+        assign_enclosing(&mut fx, &[]);
         let owners: Vec<Option<usize>> = fx.calls.iter().map(|c| c.enclosing_index).collect();
         assert_eq!(owners, vec![Some(1), Some(0), Some(2), None]);
     }

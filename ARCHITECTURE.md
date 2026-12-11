@@ -865,8 +865,12 @@ envelope talks to the daemon socket directly.
   `pixel-graph/src/extract/ruby_instance_blocks.rs`) and encloses the
   block's calls and references, so every resolver path decides them from
   an instance's `self`. The DSL call and its arguments keep the class, even
-  on the block's line; other blocks (`included do`, `class_methods do`,
-  `scope` lambdas) keep `self` the class.
+  on the block's line. AST traversal assigns the block's sites; sibling
+  statements keep their enclosing scope. Recognition requires a literal
+  ActiveSupport test superclass or an enclosing `RSpec.describe` or
+  `RSpec.context` block. Ruby call rows carry the written callee's byte offset
+  through resolution and replay so rename can verify and edit the individual
+  occurrence.
 - Ruby ancestors are stored as declared, in the graph's `ruby_mixins` table
   (owner, `superclass`/`include`/`prepend`/`extend`, `included:`-prefixed
   inside a concern's `included do`, the constant as written, its line;

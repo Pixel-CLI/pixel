@@ -10740,6 +10740,7 @@ mod tests {
                     kind: EdgeKind::References,
                     tier: Tier::Probable,
                     site_line: 11 + i,
+                    site_byte: None,
                     receiver: Some("on".to_string()),
                     callee: None,
                 })
@@ -10776,6 +10777,7 @@ mod tests {
                 kind: EdgeKind::References,
                 tier: Tier::Probable,
                 site_line: 106,
+                site_byte: None,
                 receiver: None,
                 callee: None,
             })
@@ -11806,6 +11808,7 @@ mod tests {
             kind: EdgeKind::Calls,
             tier: Tier::Exact,
             site_line: 3,
+            site_byte: None,
             receiver: None,
             callee: None,
         };

@@ -109,6 +109,76 @@ class Order < ApplicationRecord
 end
 ";
 
+const CLASS_DSL: &str = "\
+class LocalDsl
+  def self.setup; yield; end
+  def self.configure; end
+  def configure; end
+  setup { configure() }
+end
+
+class FrameworkTest < ActiveSupport::TestCase
+  def self.register; end
+  def register; end
+  def prepare; end
+  setup { prepare() }; register()
+end
+
+class OverrideTest < ActiveSupport::TestCase
+  def self.setup; yield; end
+  def self.configure; end
+  def configure; end
+  setup { configure() }
+end
+
+class InheritedDsl < LocalDsl
+  def self.configure; end
+  def configure; end
+  setup { configure() }
+end
+";
+
+#[test]
+fn setup_should_keep_ordinary_dsls_and_same_line_siblings_on_the_class() {
+    let root = tempfile::tempdir().unwrap();
+    write(root.path(), "class_dsl.rb", CLASS_DSL);
+    let db = build(root.path());
+
+    for (name, qualified, expected) in [
+        ("configure", "LocalDsl.configure", edges(&[("LocalDsl", 5)])),
+        ("configure", "LocalDsl#configure", BTreeSet::new()),
+        (
+            "register",
+            "FrameworkTest.register",
+            edges(&[("FrameworkTest", 12)]),
+        ),
+        ("register", "FrameworkTest#register", BTreeSet::new()),
+        (
+            "prepare",
+            "FrameworkTest#prepare",
+            edges(&[("FrameworkTest#setup block", 12)]),
+        ),
+        (
+            "configure",
+            "OverrideTest.configure",
+            edges(&[("OverrideTest", 19)]),
+        ),
+        ("configure", "OverrideTest#configure", BTreeSet::new()),
+        (
+            "configure",
+            "InheritedDsl.configure",
+            edges(&[("InheritedDsl", 25)]),
+        ),
+        ("configure", "InheritedDsl#configure", BTreeSet::new()),
+    ] {
+        assert_eq!(
+            callers(&db, name, qualified),
+            (expected, BTreeSet::new()),
+            "{qualified}"
+        );
+    }
+}
+
 /// `Calls` edges as (caller's qualified name, tier, line).
 type Edges = BTreeSet<(String, &'static str, u32)>;
 
@@ -348,4 +418,100 @@ fn rename_should_rewrite_the_helper_calls_of_test_blocks() {
         [("alert_test.rb", vec![3, 7, 19])]
     );
     assert_eq!(plan.skipped.len(), 0);
+}
+
+#[test]
+fn rename_should_edit_only_the_resolved_callee_when_class_and_instance_calls_share_a_line() {
+    use pixel_graph::rename::SiteKind;
+
+    let source = "\
+class SeedTest < ActiveSupport::TestCase
+  def self.seed; end
+  def seed; end
+  test(label(seed())) { seed() }
+end
+";
+    let external = "def run; SeedTest.seed(); end\n";
+    let root = tempfile::tempdir().unwrap();
+    write(root.path(), "seed_test.rb", source);
+    write(root.path(), "runner.rb", external);
+    let db = build(root.path());
+    let check = || {
+        let store = GraphStore::open(&db).unwrap();
+        let rename = |qualified: &str| {
+            let uid = format!("seed_test.rb#{qualified}#method");
+            let target = store.symbol_by_uid(&uid).unwrap().unwrap();
+            let plan = pixel_graph::rename::plan(&store, root.path(), &target, "prepare").unwrap();
+            assert!(plan.skipped.is_empty());
+            plan.files
+                .into_iter()
+                .map(|(path, edits)| {
+                    let spans = edits
+                        .into_iter()
+                        .map(|e| (e.kind, e.line, e.start_byte..e.end_byte))
+                        .collect();
+                    (path, spans)
+                })
+                .collect::<std::collections::BTreeMap<_, Vec<_>>>()
+        };
+
+        let body = source.find("seed() }").unwrap();
+        let instance_def = source.find("def seed").unwrap() + "def ".len();
+        assert_eq!(
+            rename("SeedTest#seed"),
+            [(
+                "seed_test.rb".into(),
+                vec![
+                    (SiteKind::Definition, 3, instance_def..instance_def + 4),
+                    (SiteKind::Call, 4, body..body + 4),
+                ]
+            )]
+            .into()
+        );
+
+        let argument = source.find("seed()))").unwrap();
+        let class_def = source.find("seed;").unwrap();
+        let outside = external.find("seed()").unwrap();
+        assert_eq!(
+            rename("SeedTest.seed"),
+            [
+                (
+                    "seed_test.rb".into(),
+                    vec![
+                        (SiteKind::Definition, 2, class_def..class_def + 4),
+                        (SiteKind::Call, 4, argument..argument + 4),
+                    ]
+                ),
+                (
+                    "runner.rb".into(),
+                    vec![(SiteKind::Call, 1, outside..outside + 4)]
+                ),
+            ]
+            .into()
+        );
+    };
+    check();
+
+    // Rewriting the target demotes and retries the incoming call in runner.rb.
+    write(root.path(), "seed_test.rb", &format!("{source}# touched\n"));
+    update_file(root.path(), &db, "seed_test.rb").unwrap();
+    check();
+
+    // A competing definition forces reconsideration, then unresolved retry.
+    write(
+        root.path(),
+        "reopened.rb",
+        "class SeedTest\n  def seed; end\nend\n",
+    );
+    update_file(root.path(), &db, "reopened.rb").unwrap();
+    assert_eq!(
+        callers(&db, "seed", "SeedTest#seed"),
+        (
+            BTreeSet::new(),
+            BTreeSet::from([("seed_test.rb".to_string(), 4)])
+        )
+    );
+    fs::remove_file(root.path().join("reopened.rb")).unwrap();
+    update_file(root.path(), &db, "reopened.rb").unwrap();
+    check();
 }

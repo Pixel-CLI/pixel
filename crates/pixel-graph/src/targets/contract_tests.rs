@@ -30,6 +30,7 @@ fn call(store: &GraphStore, src: i64, dst: i64) {
             kind: EdgeKind::Calls,
             tier: Tier::Exact,
             site_line: 1,
+            site_byte: None,
             receiver: None,
             callee: None,
         })

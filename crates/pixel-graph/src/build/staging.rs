@@ -122,14 +122,15 @@ pub(super) fn stage_call(
     call: &PendingCall,
 ) -> Result<(), StoreError> {
     store.conn().exec_cached(
-        "INSERT INTO pending_calls (file_id, name, enclosing_symbol_id, site_line, receiver)
-         VALUES (?1, ?2, ?3, ?4, ?5)",
+        "INSERT INTO pending_calls (file_id, name, enclosing_symbol_id, site_line, receiver, site_byte)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         params![
             file_id,
             call.callee_name,
             call.enclosing_symbol_id,
             call.site_line,
-            call.receiver
+            call.receiver,
+            call.site_byte
         ],
     )?;
     Ok(())
@@ -261,7 +262,7 @@ pub(super) fn resolve_staged(
         let (groups, last) = next_batch(
             store,
             limits,
-            "SELECT id, file_id, name, enclosing_symbol_id, site_line, receiver
+            "SELECT id, file_id, name, enclosing_symbol_id, site_line, receiver, site_byte
                FROM pending_calls WHERE id > ?1 ORDER BY id LIMIT ?2",
             after,
             |r| {
@@ -270,6 +271,7 @@ pub(super) fn resolve_staged(
                     enclosing_symbol_id: r.get(3)?,
                     site_line: r.get(4)?,
                     receiver: r.get(5)?,
+                    site_byte: r.get(6)?,
                 })
             },
         )?;

@@ -228,7 +228,8 @@ pub const EXTRACTOR_VERSION_KEY: &str = "extractor_version";
 ///    `setup`, `teardown`, RSpec's `it`, `before`, `let`, `subject`…) is an
 ///    instance-method symbol of the class (`Klass#test_x`) that encloses the
 ///    block's calls, so they reach the class's instance methods (#1531).
-pub const EXTRACTOR_VERSION: &str = "43";
+/// 44: Ruby call callee offsets and AST-owned blocks in recognized test DSLs.
+pub const EXTRACTOR_VERSION: &str = "44";
 
 /// True iff the graph's rows were written by the current extractor, from
 /// the Rust and Ruby sources the switches ask for now
@@ -1174,6 +1175,7 @@ fn pending_calls_of(fx: &mut FileExtraction, symbol_ids: &[i64]) -> Vec<PendingC
             callee_name: c.callee_name,
             enclosing_symbol_id: c.enclosing_index.map(|ix| symbol_ids[ix]),
             site_line: c.site_line,
+            site_byte: c.site_byte,
             receiver: c.receiver,
         })
         .collect()
@@ -2142,10 +2144,10 @@ fn stage_file(
         }
         // One query for the file: each incoming edge with its site's
         // file, which the edge row does not carry.
-        let demoted: Vec<(i64, String, i64, u32, Option<String>, String)> = {
+        let demoted: Vec<_> = {
             let mut stmt = store.conn().prepare_cached(
                 "SELECT src.file_id, COALESCE(e.callee, dst.name), e.src_id, e.site_line,
-                        e.receiver, e.kind
+                        e.receiver, e.kind, e.site_byte
                    FROM symbols dst
                    JOIN edges e ON e.dst_id = dst.id
                    JOIN symbols src ON src.id = e.src_id
@@ -2159,23 +2161,23 @@ fn stage_file(
             let rows = stmt.query_map(rusqlite::params![old.id], |r| {
                 Ok((
                     r.get(0)?,
-                    r.get(1)?,
+                    r.get::<_, String>(1)?,
                     r.get(2)?,
-                    r.get(3)?,
-                    r.get(4)?,
-                    r.get(5)?,
+                    (r.get(3)?, r.get(6)?),
+                    r.get::<_, Option<String>>(4)?,
+                    r.get::<_, String>(5)?,
                 ))
             })?;
             rows.collect::<std::result::Result<_, _>>()?
         };
-        for (src_file, name, src_id, site_line, receiver, kind) in demoted {
+        for (src_file, name, src_id, site, receiver, kind) in demoted {
             st.affected.replayed.insert(name.clone());
             st.affected.rows_moved.insert(src_file);
-            store.insert_unresolved_call(
+            store.insert_unresolved_at(
                 src_file,
                 &name,
                 Some(src_id),
-                site_line,
+                site,
                 receiver.as_deref(),
                 &kind,
             )?;
@@ -5201,7 +5203,7 @@ mod tests {
             ),
             (
                 "edges",
-                "SELECT a.uid, b.uid, e.kind, e.tier, e.site_line, e.receiver, e.callee FROM edges e \
+                "SELECT a.uid, b.uid, e.kind, e.tier, e.site_line, e.receiver, e.callee, e.site_byte FROM edges e \
                  LEFT JOIN symbols a ON a.id = e.src_id LEFT JOIN symbols b ON b.id = e.dst_id",
             ),
             (
@@ -5211,7 +5213,7 @@ mod tests {
             ),
             (
                 "unresolved_calls",
-                "SELECT f.path, u.name, s.uid, u.site_line, u.receiver, u.kind FROM unresolved_calls u \
+                "SELECT f.path, u.name, s.uid, u.site_line, u.receiver, u.kind, u.site_byte FROM unresolved_calls u \
                  LEFT JOIN files f ON f.id = u.file_id LEFT JOIN symbols s ON s.id = u.enclosing_symbol_id",
             ),
             (

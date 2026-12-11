@@ -133,10 +133,10 @@ const TABLES: &str = "
 CREATE TABLE IF NOT EXISTS ruby_hybrid_edges (
   op TEXT NOT NULL, src_id INTEGER NOT NULL, dst_id INTEGER NOT NULL, kind TEXT NOT NULL,
   tier TEXT NOT NULL, site_line INTEGER NOT NULL, receiver TEXT, callee TEXT,
-  file_id INTEGER NOT NULL);
+  file_id INTEGER NOT NULL, site_byte INTEGER);
 CREATE TABLE IF NOT EXISTS ruby_hybrid_unresolved (
   op TEXT NOT NULL, file_id INTEGER NOT NULL, name TEXT NOT NULL, enclosing_symbol_id INTEGER,
-  site_line INTEGER NOT NULL, receiver TEXT, kind TEXT NOT NULL);";
+  site_line INTEGER NOT NULL, receiver TEXT, kind TEXT NOT NULL, site_byte INTEGER);";
 
 fn has_tables(store: &GraphStore) -> Result<bool, StoreError> {
     let n: i64 = store.conn().query_row(
@@ -167,7 +167,7 @@ pub fn apply(store: &GraphStore, plan: &RubyPlan) -> Result<(), StoreError> {
     for (id, file) in plan.remove_edges.iter().zip(&plan.remove_edge_files) {
         conn.exec_cached(
             "INSERT INTO ruby_hybrid_edges
-               SELECT 'removed', src_id, dst_id, kind, tier, site_line, receiver, callee, ?2
+               SELECT 'removed', src_id, dst_id, kind, tier, site_line, receiver, callee, ?2, site_byte
                  FROM edges WHERE id = ?1",
             params![id, file],
         )?;
@@ -176,7 +176,7 @@ pub fn apply(store: &GraphStore, plan: &RubyPlan) -> Result<(), StoreError> {
     for id in &plan.remove_unresolved {
         conn.exec_cached(
             "INSERT INTO ruby_hybrid_unresolved
-               SELECT 'removed', file_id, name, enclosing_symbol_id, site_line, receiver, kind
+               SELECT 'removed', file_id, name, enclosing_symbol_id, site_line, receiver, kind, site_byte
                  FROM unresolved_calls WHERE id = ?1",
             params![id],
         )?;
@@ -185,7 +185,7 @@ pub fn apply(store: &GraphStore, plan: &RubyPlan) -> Result<(), StoreError> {
     for (e, file) in plan.add_edges.iter().zip(&plan.add_edge_files) {
         store.insert_edge(e)?;
         conn.exec_cached(
-            "INSERT INTO ruby_hybrid_edges VALUES ('added', ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            "INSERT INTO ruby_hybrid_edges VALUES ('added', ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
                 e.src_id,
                 e.dst_id,
@@ -194,28 +194,30 @@ pub fn apply(store: &GraphStore, plan: &RubyPlan) -> Result<(), StoreError> {
                 e.site_line,
                 e.receiver,
                 e.callee,
-                file
+                file,
+                e.site_byte
             ],
         )?;
     }
     for u in &plan.add_unresolved {
-        store.insert_unresolved_call(
+        store.insert_unresolved_at(
             u.file_id,
             &u.name,
             u.enclosing,
-            u.site_line,
+            (u.site_line, u.site_byte),
             u.receiver.as_deref(),
             u.kind,
         )?;
         conn.exec_cached(
-            "INSERT INTO ruby_hybrid_unresolved VALUES ('added', ?1, ?2, ?3, ?4, ?5, ?6)",
+            "INSERT INTO ruby_hybrid_unresolved VALUES ('added', ?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![
                 u.file_id,
                 u.name,
                 u.enclosing,
                 u.site_line,
                 u.receiver,
-                u.kind
+                u.kind,
+                u.site_byte
             ],
         )?;
     }
@@ -249,7 +251,7 @@ fn recorded(store: &GraphStore) -> Result<Undo, StoreError> {
     let mut undo = Undo::default();
     let mut stmt = conn.prepare(
         "SELECT h.op, f.path, h.src_id, h.dst_id, h.kind, h.tier, h.site_line, h.receiver, h.callee,
-                h.file_id
+                h.file_id, h.site_byte
            FROM ruby_hybrid_edges h LEFT JOIN files f ON f.id = h.file_id ORDER BY h.rowid",
     )?;
     let rows = stmt.query_map([], |r| {
@@ -263,6 +265,7 @@ fn recorded(store: &GraphStore) -> Result<Undo, StoreError> {
                 kind: EdgeKind::parse(&r.get::<_, String>(4)?),
                 tier: Tier::parse(&r.get::<_, String>(5)?),
                 site_line: r.get(6)?,
+                site_byte: r.get(10)?,
                 receiver: r.get(7)?,
                 callee: r.get(8)?,
             },
@@ -273,7 +276,7 @@ fn recorded(store: &GraphStore) -> Result<Undo, StoreError> {
     }
     let mut stmt = conn.prepare(
         "SELECT h.op, f.path, h.file_id, h.name, h.enclosing_symbol_id, h.site_line, h.receiver,
-                h.kind
+                h.kind, h.site_byte
            FROM ruby_hybrid_unresolved h LEFT JOIN files f ON f.id = h.file_id ORDER BY h.rowid",
     )?;
     let rows = stmt.query_map([], |r| {
@@ -287,6 +290,7 @@ fn recorded(store: &GraphStore) -> Result<Undo, StoreError> {
                 name: r.get(3)?,
                 enclosing: r.get(4)?,
                 site_line: r.get(5)?,
+                site_byte: r.get(8)?,
                 receiver: r.get(6)?,
                 kind: if kind == "references" {
                     "references"
@@ -323,7 +327,7 @@ pub fn restore(store: &GraphStore) -> Result<Undo, StoreError> {
             "DELETE FROM edges WHERE id = (SELECT e.id FROM edges e, ruby_hybrid_edges h
                WHERE h.rowid = ?1 AND e.src_id = h.src_id AND e.dst_id = h.dst_id
                  AND e.kind = h.kind AND e.tier = h.tier AND e.site_line = h.site_line
-                 AND e.receiver IS h.receiver AND e.callee IS h.callee
+                 AND e.receiver IS h.receiver AND e.callee IS h.callee AND e.site_byte IS h.site_byte
                ORDER BY e.id DESC LIMIT 1)",
             params![at],
         )?;
@@ -334,17 +338,17 @@ pub fn restore(store: &GraphStore) -> Result<Undo, StoreError> {
                     ruby_hybrid_unresolved h
                WHERE h.rowid = ?1 AND u.file_id = h.file_id AND u.name = h.name
                  AND u.enclosing_symbol_id IS h.enclosing_symbol_id
-                 AND u.site_line = h.site_line AND u.receiver IS h.receiver AND u.kind = h.kind
+                 AND u.site_line = h.site_line AND u.receiver IS h.receiver AND u.kind = h.kind AND u.site_byte IS h.site_byte
                ORDER BY u.id DESC LIMIT 1)",
             params![at],
         )?;
     }
     conn.execute_batch(
-        "INSERT INTO edges (src_id, dst_id, kind, tier, site_line, receiver, callee)
-           SELECT src_id, dst_id, kind, tier, site_line, receiver, callee
+        "INSERT INTO edges (src_id, dst_id, kind, tier, site_line, receiver, callee, site_byte)
+           SELECT src_id, dst_id, kind, tier, site_line, receiver, callee, site_byte
              FROM ruby_hybrid_edges WHERE op = 'removed';
-         INSERT INTO unresolved_calls (file_id, name, enclosing_symbol_id, site_line, receiver, kind)
-           SELECT file_id, name, enclosing_symbol_id, site_line, receiver, kind
+         INSERT INTO unresolved_calls (file_id, name, enclosing_symbol_id, site_line, receiver, kind, site_byte)
+           SELECT file_id, name, enclosing_symbol_id, site_line, receiver, kind, site_byte
              FROM ruby_hybrid_unresolved WHERE op = 'removed';
          DELETE FROM ruby_hybrid_edges;
          DELETE FROM ruby_hybrid_unresolved;",
@@ -401,10 +405,10 @@ pub fn prints(store: &GraphStore) -> Result<Prints, StoreError> {
     let mut prints = Prints::default();
     let mut buf = Vec::new();
     for sql in [
-        "SELECT s.file_id, 'e', e.src_id, e.dst_id, e.kind, e.tier, e.site_line, e.receiver, e.callee
+        "SELECT s.file_id, 'e', e.src_id, e.dst_id, e.kind, e.tier, e.site_line, e.receiver, e.callee, e.site_byte
            FROM edges e JOIN symbols s ON s.id = e.src_id JOIN files f ON f.id = s.file_id
           WHERE f.lang = 'ruby'",
-        "SELECT u.file_id, 'u', u.name, u.enclosing_symbol_id, u.site_line, u.receiver, u.kind
+        "SELECT u.file_id, 'u', u.name, u.enclosing_symbol_id, u.site_line, u.receiver, u.kind, u.site_byte
            FROM unresolved_calls u JOIN files f ON f.id = u.file_id WHERE f.lang = 'ruby'",
     ] {
         let mut stmt = conn.prepare(sql)?;
@@ -456,7 +460,7 @@ fn reapply(store: &GraphStore, undo: &Undo, keep: impl Fn(&str) -> bool) -> Resu
             conn.exec_cached(
                 "DELETE FROM edges WHERE id = (SELECT id FROM edges
                    WHERE src_id = ?1 AND dst_id = ?2 AND kind = ?3 AND tier = ?4
-                     AND site_line = ?5 AND receiver IS ?6 AND callee IS ?7
+                     AND site_line = ?5 AND receiver IS ?6 AND callee IS ?7 AND site_byte IS ?8
                    ORDER BY id DESC LIMIT 1)",
                 params![
                     e.src_id,
@@ -465,12 +469,13 @@ fn reapply(store: &GraphStore, undo: &Undo, keep: impl Fn(&str) -> bool) -> Resu
                     e.tier.as_str(),
                     e.site_line,
                     e.receiver,
-                    e.callee
+                    e.callee,
+                    e.site_byte
                 ],
             )?;
         }
         conn.exec_cached(
-            "INSERT INTO ruby_hybrid_edges VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            "INSERT INTO ruby_hybrid_edges VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![
                 if r.added { "added" } else { "removed" },
                 e.src_id,
@@ -480,18 +485,19 @@ fn reapply(store: &GraphStore, undo: &Undo, keep: impl Fn(&str) -> bool) -> Resu
                 e.site_line,
                 e.receiver,
                 e.callee,
-                r.file_id
+                r.file_id,
+                e.site_byte
             ],
         )?;
     }
     for r in undo.unresolved.iter().filter(|r| kept(&r.path)) {
         let u = &r.row;
         if r.added {
-            store.insert_unresolved_call(
+            store.insert_unresolved_at(
                 u.file_id,
                 &u.name,
                 u.enclosing,
-                u.site_line,
+                (u.site_line, u.site_byte),
                 u.receiver.as_deref(),
                 u.kind,
             )?;
@@ -499,7 +505,7 @@ fn reapply(store: &GraphStore, undo: &Undo, keep: impl Fn(&str) -> bool) -> Resu
             conn.exec_cached(
                 "DELETE FROM unresolved_calls WHERE id = (SELECT id FROM unresolved_calls
                    WHERE file_id = ?1 AND name = ?2 AND enclosing_symbol_id IS ?3
-                     AND site_line = ?4 AND receiver IS ?5 AND kind = ?6
+                     AND site_line = ?4 AND receiver IS ?5 AND kind = ?6 AND site_byte IS ?7
                    ORDER BY id DESC LIMIT 1)",
                 params![
                     u.file_id,
@@ -507,12 +513,13 @@ fn reapply(store: &GraphStore, undo: &Undo, keep: impl Fn(&str) -> bool) -> Resu
                     u.enclosing,
                     u.site_line,
                     u.receiver,
-                    u.kind
+                    u.kind,
+                    u.site_byte
                 ],
             )?;
         }
         conn.exec_cached(
-            "INSERT INTO ruby_hybrid_unresolved VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            "INSERT INTO ruby_hybrid_unresolved VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
                 if r.added { "added" } else { "removed" },
                 u.file_id,
@@ -520,7 +527,8 @@ fn reapply(store: &GraphStore, undo: &Undo, keep: impl Fn(&str) -> bool) -> Resu
                 u.enclosing,
                 u.site_line,
                 u.receiver,
-                u.kind
+                u.kind,
+                u.site_byte
             ],
         )?;
     }
@@ -604,9 +612,9 @@ mod audited_contract_tests {
         store.conn().execute_batch("INSERT INTO files(id,path,blob_oid,lang) VALUES(1,'a.rb','oid','ruby');
           INSERT INTO symbols(id,uid,file_id,name,qualified,kind,start_line,end_line) VALUES
           (1,'a.rb#a',1,'a','A#a','method',1,5),(2,'a.rb#b',1,'b','A#b','method',6,8);
-          INSERT INTO edges(id,src_id,dst_id,kind,tier,site_line,receiver,callee) VALUES(1,1,2,'calls','probable',2,'self','b');").unwrap();
+          INSERT INTO edges(id,src_id,dst_id,kind,tier,site_line,receiver,callee,site_byte) VALUES(1,1,2,'calls','probable',2,'self','b',18);").unwrap();
         store
-            .insert_unresolved_call(1, "missing", Some(1), 3, None, "calls")
+            .insert_unresolved_at(1, "missing", Some(1), (3, Some(33)), None, "calls")
             .unwrap();
         store
     }
@@ -625,6 +633,7 @@ mod audited_contract_tests {
                 kind: EdgeKind::References,
                 tier: Tier::Exact,
                 site_line: 4,
+                site_byte: None,
                 receiver: None,
                 callee: Some("b".into()),
             }],
@@ -634,6 +643,7 @@ mod audited_contract_tests {
                 name: "unknown".into(),
                 enclosing: Some(1),
                 site_line: 5,
+                site_byte: None,
                 receiver: Some("other".into()),
                 kind: "references",
             }],

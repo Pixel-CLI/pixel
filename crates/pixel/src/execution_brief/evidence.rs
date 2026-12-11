@@ -2763,6 +2763,7 @@ mod tests {
                 kind: pixel_graph::EdgeKind::Calls,
                 tier: Tier::Exact,
                 site_line: 4,
+                site_byte: None,
                 receiver: None,
                 callee: None,
             })

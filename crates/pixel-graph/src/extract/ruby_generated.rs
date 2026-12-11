@@ -479,6 +479,7 @@ pub(super) fn drop_overridden(w: &mut Walker) {
     for call in &mut w.calls {
         call.enclosing_index = call.enclosing_index.and_then(|i| new_index[i]);
     }
+    w.ruby_blocks = w.ruby_blocks.iter().filter_map(|&i| new_index[i]).collect();
     let mut index = 0;
     w.symbols.retain(|_| {
         let keep = !drop[index];

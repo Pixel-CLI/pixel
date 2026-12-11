@@ -92,6 +92,7 @@ pub struct ResolveStats {
 /// One extracted call site awaiting resolution (symbol ids already assigned).
 #[derive(Debug, Clone)]
 pub struct PendingCall {
+    pub site_byte: Option<u32>,
     pub callee_name: String,
     pub enclosing_symbol_id: Option<i64>,
     pub site_line: u32,
@@ -822,7 +823,7 @@ impl ResolveIndex {
         caller_symbol_id: i64,
         name: &str,
     ) -> Option<i64> {
-        let caller_owner = ruby_owner(self.qualified_of.get(&caller_symbol_id)?)?;
+        let caller_owner = self.ruby_self_side(caller_symbol_id)?;
         let same_owner: Vec<Candidate> = self
             .by_name
             .get(name)?
@@ -1369,11 +1370,11 @@ pub fn resolve_calls_in(
                     stats.unresolved += 1;
                     continue;
                 }
-                store.insert_unresolved_call(
+                store.insert_unresolved_at(
                     fc.file_id,
                     &call.callee_name,
                     None,
-                    call.site_line,
+                    (call.site_line, call.site_byte),
                     call.receiver.as_deref(),
                     "calls",
                 )?;
@@ -1394,6 +1395,7 @@ pub fn resolve_calls_in(
                         kind: EdgeKind::Calls,
                         tier: Tier::Exact,
                         site_line: call.site_line,
+                        site_byte: call.site_byte,
                         receiver: call.receiver.clone(),
                         callee: Some(call.callee_name.clone()),
                     })?;
@@ -1406,6 +1408,7 @@ pub fn resolve_calls_in(
                         kind: EdgeKind::Calls,
                         tier: Tier::Probable,
                         site_line: call.site_line,
+                        site_byte: call.site_byte,
                         receiver: call.receiver.clone(),
                         callee: Some(call.callee_name.clone()),
                     })?;
@@ -1419,11 +1422,11 @@ pub fn resolve_calls_in(
                     stats.unresolved += 1;
                 }
                 Decision::Unresolved => {
-                    store.insert_unresolved_call(
+                    store.insert_unresolved_at(
                         fc.file_id,
                         &call.callee_name,
                         Some(src_id),
-                        call.site_line,
+                        (call.site_line, call.site_byte),
                         call.receiver.as_deref(),
                         "calls",
                     )?;
@@ -1497,6 +1500,7 @@ pub fn resolve_references_in(
                         kind: EdgeKind::References,
                         tier: Tier::Probable,
                         site_line: r#ref.site_line,
+                        site_byte: None,
                         receiver: r#ref.arg_of.clone(),
                         callee: Some(r#ref.name.clone()),
                     })?;
@@ -1689,6 +1693,7 @@ pub struct Definition {
 }
 
 struct RetryRow {
+    site_byte: Option<u32>,
     id: i64,
     file_id: i64,
     name: String,
@@ -1699,7 +1704,7 @@ struct RetryRow {
 }
 
 const RETRY_COLUMNS: &str =
-    "SELECT u.id, u.file_id, u.name, u.enclosing_symbol_id, u.site_line, u.receiver, u.kind
+    "SELECT u.id, u.file_id, u.name, u.enclosing_symbol_id, u.site_line, u.receiver, u.kind, u.site_byte
        FROM unresolved_calls u
        JOIN symbols s ON s.id = u.enclosing_symbol_id
       WHERE u.enclosing_symbol_id IS NOT NULL";
@@ -1719,6 +1724,7 @@ fn retry_rows(
             name: r.get(2)?,
             enclosing: r.get(3)?,
             site_line: r.get(4)?,
+            site_byte: r.get(7)?,
             receiver: r.get(5)?,
             kind: r
                 .get::<_, Option<String>>(6)?
@@ -1902,6 +1908,7 @@ fn retry(
             kind: edge_kind,
             tier,
             site_line: row.site_line,
+            site_byte: row.site_byte,
             receiver: row.receiver.clone(),
             callee: Some(row.name.clone()),
         })?;
@@ -1931,6 +1938,7 @@ pub fn reconsider_resolved_calls(
     affected: &mut Affected,
 ) -> Result<(), StoreError> {
     struct ResolvedCall {
+        site_byte: Option<u32>,
         file_id: i64,
         name: String,
         enclosing: i64,
@@ -1946,7 +1954,7 @@ pub fn reconsider_resolved_calls(
     if !affected.constants.is_empty() {
         let mut stmt = store.conn().prepare(&format!(
             "SELECT e.id, src.file_id, COALESCE(e.callee, dst.name), e.src_id,
-                    e.site_line, e.receiver, e.kind
+                    e.site_line, e.receiver, e.kind, e.site_byte
                FROM edges e JOIN symbols src ON src.id=e.src_id
                JOIN symbols dst ON dst.id=e.dst_id JOIN files f ON f.id=src.file_id
               WHERE (f.lang='ruby'
@@ -1961,6 +1969,7 @@ pub fn reconsider_resolved_calls(
                     name: row.get(2)?,
                     enclosing: row.get(3)?,
                     site_line: row.get(4)?,
+                    site_byte: row.get(7)?,
                     receiver: row.get(5)?,
                     kind: row.get(6)?,
                 },
@@ -1980,7 +1989,7 @@ pub fn reconsider_resolved_calls(
     if affected.ruby_ancestors {
         let mut stmt = store.conn().prepare(
             "SELECT e.id, src.file_id, COALESCE(e.callee, dst.name), e.src_id,
-                    e.site_line, e.receiver, e.kind
+                    e.site_line, e.receiver, e.kind, e.site_byte
                FROM edges e JOIN symbols src ON src.id=e.src_id
                JOIN symbols dst ON dst.id=e.dst_id JOIN files f ON f.id=src.file_id
               WHERE f.lang='ruby'
@@ -1997,6 +2006,7 @@ pub fn reconsider_resolved_calls(
                     name: row.get(2)?,
                     enclosing: row.get(3)?,
                     site_line: row.get(4)?,
+                    site_byte: row.get(7)?,
                     receiver: row.get(5)?,
                     kind: row.get(6)?,
                 },
@@ -2019,7 +2029,7 @@ pub fn reconsider_resolved_calls(
     for name in &affected.names {
         let found: Vec<ResolvedCall> = {
             let mut stmt = store.conn().prepare(
-                "SELECT src.file_id, COALESCE(e.callee, dst.name), e.src_id, e.site_line, e.receiver, e.kind
+                "SELECT src.file_id, COALESCE(e.callee, dst.name), e.src_id, e.site_line, e.receiver, e.kind, e.site_byte
                    FROM edges e
                    JOIN symbols src ON src.id = e.src_id
                    JOIN symbols dst ON dst.id = e.dst_id
@@ -2031,6 +2041,7 @@ pub fn reconsider_resolved_calls(
                     name: row.get(1)?,
                     enclosing: row.get(2)?,
                     site_line: row.get(3)?,
+                    site_byte: row.get(6)?,
                     receiver: row.get(4)?,
                     kind: row.get(5)?,
                 })
@@ -2048,11 +2059,11 @@ pub fn reconsider_resolved_calls(
     for call in calls {
         affected.replayed.insert(call.name.clone());
         affected.rows_moved.insert(call.file_id);
-        store.insert_unresolved_call(
+        store.insert_unresolved_at(
             call.file_id,
             &call.name,
             Some(call.enclosing),
-            call.site_line,
+            (call.site_line, call.site_byte),
             call.receiver.as_deref(),
             &call.kind,
         )?;
@@ -2160,6 +2171,7 @@ mod tests {
     fn resolve_calls_counts_every_decision() {
         let (store, local_file, local_f, _, _) = fixture();
         let call = |name: &str, src: Option<i64>, receiver: Option<&str>| PendingCall {
+            site_byte: None,
             callee_name: name.into(),
             enclosing_symbol_id: src,
             site_line: 1,

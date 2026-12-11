@@ -49,6 +49,7 @@ use crate::store::{EdgeKind, EdgeRow, GraphStore, Tier};
 /// row when `edge` is `None`.
 #[derive(Debug, Clone)]
 pub struct V1Row {
+    pub site_byte: Option<u32>,
     /// The row's id in its table (`edges` or `unresolved_calls`).
     pub id: i64,
     pub file_id: i64,
@@ -302,9 +303,18 @@ pub fn merge(
         for (row, _) in &edges {
             counts_of(&mut plan, row.kind, row.receiver.as_deref()).v1 += 1;
         }
+        // The hybrid groups by line and name. Distinct positioned calls
+        // in that group cannot be paired safely with its line-only targets.
+        let first = rows[0];
+        let distinct_callees = first.kind == EdgeKind::Calls
+            && rows.iter().any(|row| row.site_byte != first.site_byte);
         let Some(group) = paired.get(key).and_then(|k| {
             used.insert(k);
-            theirs.get(k)
+            if distinct_callees {
+                None
+            } else {
+                theirs.get(k)
+            }
         }) else {
             plan.sites.no_site += 1;
             for (row, _) in &edges {
@@ -313,7 +323,6 @@ pub fn merge(
             continue;
         };
         let targets = group.targets();
-        let first = rows[0];
         let src = edges
             .first()
             .map_or(first.enclosing, |(_, e)| Some(e.src_id));
@@ -323,6 +332,7 @@ pub fn merge(
             kind: first.kind,
             tier: tier_of(first.kind),
             site_line: first.line,
+            site_byte: first.site_byte,
             receiver: first.receiver.clone(),
             callee: Some(first.callee.clone()),
         };
@@ -407,6 +417,7 @@ pub fn merge(
                 name: first.callee.clone(),
                 enclosing: src,
                 site_line: first.line,
+                site_byte: first.site_byte,
                 receiver: first.receiver.clone(),
                 kind: super::unresolved_kind(first.kind),
             });
@@ -439,6 +450,7 @@ pub fn merge(
                 kind: site.kind,
                 tier: tier_of(site.kind),
                 site_line: site.line,
+                site_byte: None,
                 receiver: site.receiver.clone(),
                 callee: Some(site.callee.clone()),
             });
@@ -486,13 +498,13 @@ impl Scope<'_> {
 
 const V1_EDGES: &str =
     "SELECT e.id, s.file_id, e.src_id, e.dst_id, e.kind, e.tier, e.site_line, e.receiver,
-        coalesce(e.callee, d.name)
+        coalesce(e.callee, d.name), e.site_byte
    FROM edges e JOIN symbols s ON s.id = e.src_id JOIN files f ON f.id = s.file_id
    JOIN symbols d ON d.id = e.dst_id
   WHERE f.lang = 'ruby' AND e.kind IN ('calls', 'references')";
 
 const V1_OPEN: &str =
-    "SELECT u.id, u.file_id, u.name, u.enclosing_symbol_id, u.site_line, u.receiver, u.kind
+    "SELECT u.id, u.file_id, u.name, u.enclosing_symbol_id, u.site_line, u.receiver, u.kind, u.site_byte
    FROM unresolved_calls u JOIN files f ON f.id = u.file_id WHERE f.lang = 'ruby'";
 
 fn v1_edge(r: &rusqlite::Row<'_>) -> rusqlite::Result<V1Row> {
@@ -505,6 +517,7 @@ fn v1_edge(r: &rusqlite::Row<'_>) -> rusqlite::Result<V1Row> {
         kind,
         tier: Tier::parse(&r.get::<_, String>(5)?),
         site_line: r.get(6)?,
+        site_byte: r.get(9)?,
         receiver: receiver.clone(),
         callee: Some(callee.clone()),
     };
@@ -513,6 +526,7 @@ fn v1_edge(r: &rusqlite::Row<'_>) -> rusqlite::Result<V1Row> {
         file_id: r.get(1)?,
         kind,
         line: edge.site_line,
+        site_byte: edge.site_byte,
         name: site_name(kind, receiver.as_deref(), &callee),
         enclosing: Some(edge.src_id),
         receiver,
@@ -530,6 +544,7 @@ fn v1_open(r: &rusqlite::Row<'_>) -> rusqlite::Result<V1Row> {
         file_id: r.get(1)?,
         kind,
         line: r.get(4)?,
+        site_byte: r.get(7)?,
         name: site_name(kind, receiver.as_deref(), &callee),
         enclosing: r.get(3)?,
         receiver,
@@ -810,6 +825,7 @@ mod tests {
 
     fn edge_row(id: i64, line: u32, name: &str, src: i64, dst: i64, tier: Tier) -> V1Row {
         V1Row {
+            site_byte: None,
             id,
             file_id: FILE,
             kind: EdgeKind::Calls,
@@ -824,6 +840,7 @@ mod tests {
                 kind: EdgeKind::Calls,
                 tier,
                 site_line: line,
+                site_byte: None,
                 receiver: None,
                 callee: Some(name.to_string()),
             }),
@@ -832,6 +849,7 @@ mod tests {
 
     fn open_row(id: i64, line: u32, name: &str, enclosing: i64) -> V1Row {
         V1Row {
+            site_byte: None,
             id,
             file_id: FILE,
             kind: EdgeKind::Calls,

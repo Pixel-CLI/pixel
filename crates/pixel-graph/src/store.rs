@@ -278,6 +278,9 @@ pub struct UnresolvedRow {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EdgeRow {
+    /// Byte offset of the written callee, when extraction identifies its token.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub site_byte: Option<u32>,
     pub src_id: i64,
     pub dst_id: i64,
     pub kind: EdgeKind,
@@ -954,8 +957,8 @@ impl GraphStore {
 
     pub fn insert_edge(&self, e: &EdgeRow) -> Result<()> {
         self.conn.exec_cached(
-            "INSERT INTO edges (src_id, dst_id, kind, tier, site_line, receiver, callee)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            "INSERT INTO edges (src_id, dst_id, kind, tier, site_line, receiver, callee, site_byte)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
                 e.src_id,
                 e.dst_id,
@@ -963,7 +966,8 @@ impl GraphStore {
                 e.tier.as_str(),
                 e.site_line,
                 e.receiver,
-                e.callee
+                e.callee,
+                e.site_byte
             ],
         )?;
         Ok(())
@@ -981,10 +985,30 @@ impl GraphStore {
         receiver: Option<&str>,
         kind: &str,
     ) -> Result<()> {
+        self.insert_unresolved_at(
+            file_id,
+            name,
+            enclosing_symbol_id,
+            (site_line, None),
+            receiver,
+            kind,
+        )
+    }
+
+    /// Keep a call's callee offset when writing or replaying an unresolved site.
+    pub(crate) fn insert_unresolved_at(
+        &self,
+        file_id: i64,
+        name: &str,
+        enclosing_symbol_id: Option<i64>,
+        site: (u32, Option<u32>),
+        receiver: Option<&str>,
+        kind: &str,
+    ) -> Result<()> {
         self.conn.exec_cached(
-            "INSERT INTO unresolved_calls (file_id, name, enclosing_symbol_id, site_line, receiver, kind)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![file_id, name, enclosing_symbol_id, site_line, receiver, kind],
+            "INSERT INTO unresolved_calls (file_id, name, enclosing_symbol_id, site_line, receiver, kind, site_byte)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![file_id, name, enclosing_symbol_id, site.0, receiver, kind, site.1],
         )?;
         Ok(())
     }
@@ -1664,24 +1688,30 @@ impl GraphStore {
         let col = if outgoing { "src_id" } else { "dst_id" };
         let sql = match kind {
             Some(_) => format!(
-                "SELECT src_id, dst_id, kind, tier, site_line, receiver, callee FROM edges
+                "SELECT * FROM edges
                  WHERE {col} = ?1 AND kind = ?2"
             ),
             None => {
-                format!(
-                    "SELECT src_id, dst_id, kind, tier, site_line, receiver, callee FROM edges WHERE {col} = ?1"
-                )
+                format!("SELECT * FROM edges WHERE {col} = ?1")
             }
         };
         let map = |r: &rusqlite::Row<'_>| -> rusqlite::Result<EdgeRow> {
             Ok(EdgeRow {
-                src_id: r.get(0)?,
-                dst_id: r.get(1)?,
-                kind: EdgeKind::parse(&r.get::<_, String>(2)?),
-                tier: Tier::parse(&r.get::<_, String>(3)?),
-                site_line: r.get(4)?,
-                receiver: r.get(5)?,
-                callee: r.get(6)?,
+                src_id: r.get("src_id")?,
+                dst_id: r.get("dst_id")?,
+                kind: EdgeKind::parse(&r.get::<_, String>("kind")?),
+                tier: Tier::parse(&r.get::<_, String>("tier")?),
+                site_line: r.get("site_line")?,
+                // Read-only handles can still see graphs made before this column.
+                site_byte: r
+                    .as_ref()
+                    .column_index("site_byte")
+                    .ok()
+                    .map(|column| r.get::<_, Option<u32>>(column))
+                    .transpose()?
+                    .flatten(),
+                receiver: r.get("receiver")?,
+                callee: r.get("callee")?,
             })
         };
         let mut out = Vec::new();
@@ -1991,7 +2021,8 @@ CREATE TABLE IF NOT EXISTS edges (
   tier TEXT NOT NULL,
   site_line INTEGER NOT NULL DEFAULT 0,
   receiver TEXT,
-  callee TEXT
+  callee TEXT,
+  site_byte INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_edges_src ON edges(src_id);
 CREATE INDEX IF NOT EXISTS idx_edges_dst ON edges(dst_id);
@@ -2001,7 +2032,8 @@ CREATE TABLE IF NOT EXISTS unresolved_calls (
   name TEXT NOT NULL,
   enclosing_symbol_id INTEGER,
   site_line INTEGER NOT NULL DEFAULT 0,
-  receiver TEXT
+  receiver TEXT,
+  site_byte INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_unresolved_name ON unresolved_calls(name);
 -- replace_file/remove_file delete a file's unresolved calls by file_id once
@@ -2135,7 +2167,8 @@ CREATE TABLE IF NOT EXISTS pending_calls (
   name TEXT NOT NULL,
   enclosing_symbol_id INTEGER,
   site_line INTEGER NOT NULL,
-  receiver TEXT
+  receiver TEXT,
+  site_byte INTEGER
 );
 CREATE TABLE IF NOT EXISTS pending_refs (
   id INTEGER PRIMARY KEY,
@@ -2170,6 +2203,22 @@ fn migrate(conn: &Connection) -> Result<()> {
         }
         Ok(false)
     };
+    for table in ["edges", "unresolved_calls", "pending_calls"] {
+        if !has_column(table, "site_byte")? {
+            conn.execute(
+                &format!("ALTER TABLE {table} ADD COLUMN site_byte INTEGER"),
+                [],
+            )?;
+        }
+    }
+    for table in ["ruby_hybrid_edges", "ruby_hybrid_unresolved"] {
+        if has_column(table, "op")? && !has_column(table, "site_byte")? {
+            conn.execute(
+                &format!("ALTER TABLE {table} ADD COLUMN site_byte INTEGER"),
+                [],
+            )?;
+        }
+    }
     if !has_column("unresolved_calls", "receiver")? {
         conn.execute("ALTER TABLE unresolved_calls ADD COLUMN receiver TEXT", [])?;
     }

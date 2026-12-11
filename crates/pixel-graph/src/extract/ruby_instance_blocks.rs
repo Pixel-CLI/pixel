@@ -31,34 +31,67 @@ use tree_sitter::Node;
 use crate::store::SymbolKind;
 
 use super::{
-    RubyDefs, RubyLocals, Walker, each_child, field_text, ruby_first_string_argument,
-    ruby_identifier_role, smallest_containing, walk_ruby,
+    RubyDefs, RubyLocals, RubyScope, Walker, each_child, field_text, ruby_first_string_argument,
+    ruby_identifier_role, ruby_scope_of, too_deep, walk_ruby,
 };
 
-/// The receiverless calls whose block runs on an instance of the class whose
-/// body declares them.
-const INSTANCE_BLOCK_METHODS: &[&str] = &[
-    "test", "setup", "teardown", "it", "specify", "example", "before", "after", "around", "let",
-    "let!", "subject", "subject!",
+const ACTIVE_SUPPORT_DSL: &[&str] = &["test", "setup", "teardown"];
+const RSPEC_DSL: &[&str] = &[
+    "it", "specify", "example", "before", "after", "around", "let", "let!", "subject", "subject!",
 ];
 
-/// A block [`open`] gave a symbol: where its symbol and the calls and
-/// references of its DSL call start in the walker.
-pub(super) struct InstanceBlock {
-    symbol: usize,
-    calls: usize,
-    references: usize,
+/// Recognize a literal framework context within the current lexical scope.
+fn framework_call(w: &Walker, call: Node, method: &str) -> bool {
+    let active_support = ACTIVE_SUPPORT_DSL.contains(&method);
+    if !active_support && !RSPEC_DSL.contains(&method) {
+        return false;
+    }
+    let mut ancestor = call.parent();
+    while let Some(node) = ancestor {
+        if ruby_scope_of(node.kind()) == Some(RubyScope::Gate) {
+            return active_support
+                && node.kind() == "class"
+                && node
+                    .child_by_field_name("superclass")
+                    .and_then(|superclass| superclass.named_child(0))
+                    .is_some_and(|base| {
+                        matches!(
+                            w.text(base).trim_start_matches("::"),
+                            "ActiveSupport::TestCase"
+                                | "ActionController::TestCase"
+                                | "ActionDispatch::IntegrationTest"
+                                | "ActionDispatch::SystemTestCase"
+                                | "ActionMailer::TestCase"
+                                | "ActiveJob::TestCase"
+                                | "ActionCable::Channel::TestCase"
+                                | "ActionMailbox::TestCase"
+                        )
+                    });
+        }
+        if !active_support
+            && matches!(node.kind(), "block" | "do_block")
+            && node.parent().is_some_and(|group| {
+                group.kind() == "call"
+                    && group.child_by_field_name("block") == Some(node)
+                    && matches!(
+                        field_text(w, group, "receiver").as_deref(),
+                        Some("RSpec" | "::RSpec")
+                    )
+                    && matches!(
+                        field_text(w, group, "method").as_deref(),
+                        Some("describe" | "context")
+                    )
+            })
+        {
+            return true;
+        }
+        ancestor = node.parent();
+    }
+    false
 }
 
-/// Push the symbol of the block `call` passes when `call` is one of
-/// [`INSTANCE_BLOCK_METHODS`], without receiver, written where `self` is a
-/// class or module whose `def`s are instance methods (its body, or a block
-/// there such as RSpec's `describe`). `None`, and nothing pushed, otherwise:
-/// in a `def` or in another instance block, `test` is not the DSL.
-///
-/// Call before the walker records the DSL call, so that [`walk`] can tell
-/// it from the calls of the block.
-pub(super) fn open(w: &mut Walker, locals: &RubyLocals, call: Node) -> Option<InstanceBlock> {
+/// Give a receiverless framework block its own instance-method symbol.
+pub(super) fn open(w: &mut Walker, locals: &RubyLocals, call: Node) -> Option<usize> {
     if w.stack.is_empty()
         || locals.instance_self()
         || locals.current_defs() != RubyDefs::Instance
@@ -68,75 +101,47 @@ pub(super) fn open(w: &mut Walker, locals: &RubyLocals, call: Node) -> Option<In
         return None;
     }
     let method = field_text(w, call, "method")?;
-    if !INSTANCE_BLOCK_METHODS.contains(&method.as_str()) {
+    if !framework_call(w, call, &method) {
         return None;
     }
-    let block = InstanceBlock {
-        symbol: w.symbols.len(),
-        calls: w.calls.len(),
-        references: w.references.len(),
-    };
+    let owner = w.stack.join("::");
+    let singleton = format!("{owner}.{method}");
+    if w.symbols.iter().any(|symbol| symbol.qualified == singleton) {
+        return None;
+    }
+    let index = w.symbols.len();
     let name = block_name(w, call, &method);
-    let qualified = format!("{}#{name}", w.stack.join("::"));
+    let qualified = format!("{owner}#{name}");
     w.push_symbol(name, qualified, SymbolKind::Method, call);
-    Some(block)
+    w.ruby_blocks.push(index);
+    Some(index)
 }
 
-/// Walk the children of the DSL `call` that [`open`] accepted, its block as
-/// an instance frame, then place what they recorded: the calls and
-/// references of the block (outside a `def` nested in it) on the block's
-/// symbol, the others on the symbol around the DSL call.
+/// Traverse the block with instance ownership and its DSL arguments with
+/// the surrounding ownership.
 pub(super) fn walk(
     w: &mut Walker,
     locals: &mut RubyLocals,
     call: Node,
-    block: &InstanceBlock,
+    block: usize,
     depth: usize,
 ) {
+    if too_deep(depth + 1) {
+        return;
+    }
     let body = call.child_by_field_name("block");
-    let mut calls = 0..0;
-    let mut references = 0..0;
     for (index, child) in each_child(call).into_iter().enumerate() {
         let field = u32::try_from(index)
             .ok()
             .and_then(|index| call.field_name_for_child(index));
         let role = ruby_identifier_role(call.kind(), field);
+        let outer = w.ruby_block_owner;
         if Some(child) == body {
-            let (call_start, reference_start) = (w.calls.len(), w.references.len());
             locals.enter_instance_block();
-            walk_ruby(w, locals, child, role, depth + 1);
-            calls = call_start..w.calls.len();
-            references = reference_start..w.references.len();
-        } else {
-            walk_ruby(w, locals, child, role, depth + 1);
+            w.ruby_block_owner = Some(block);
         }
-    }
-    let outer = |w: &Walker, line: u32| smallest_containing(&w.symbols[..block.symbol], line);
-    let inner = |w: &Walker, line: u32| {
-        let nested = w.symbols[block.symbol + 1..]
-            .iter()
-            .any(|s| s.start_line <= line && line <= s.end_line);
-        (!nested).then_some(block.symbol)
-    };
-    for index in block.calls..w.calls.len() {
-        if w.calls[index].enclosing_index.is_none() {
-            let line = w.calls[index].site_line;
-            w.calls[index].enclosing_index = if calls.contains(&index) {
-                inner(w, line)
-            } else {
-                outer(w, line)
-            };
-        }
-    }
-    for index in block.references..w.references.len() {
-        if w.references[index].enclosing_index.is_none() {
-            let line = w.references[index].site_line;
-            w.references[index].enclosing_index = if references.contains(&index) {
-                inner(w, line)
-            } else {
-                outer(w, line)
-            };
-        }
+        walk_ruby(w, locals, child, role, depth + 1);
+        w.ruby_block_owner = outer;
     }
 }
 
