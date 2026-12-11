@@ -847,9 +847,10 @@ envelope talks to the daemon socket directly.
   `delegate`, `scope`) are method symbols spanning that declaration
   (`pixel-graph/src/extract/ruby_generated.rs`); a `def` of the same method
   in the file replaces the generated one. Each accessor's signature is its
-  own declaration (`attr_reader :a` out of `attr_reader :a, :b`), its whole
-  definition (`RawSymbol::sig_is_definition`): `changes` reports a name
-  added to the line, not the others it shares. An alias or delegator stores a
+  own declaration with its visibility (`attr_reader :a` out of `attr_reader
+  :a, :b`, `private attr_reader :a` under a `private` section, inline or
+  after `private :a`), its whole definition (`RawSymbol::sig_is_definition`):
+  `changes` reports a name added to the line, not the others it shares. An alias or delegator stores a
   `references` edge to its own owner's target (`arg_of` `:alias` /
   `:delegate`), never to the delegate's method, whose type is unknown.
   A Ruby `alias` with a parser-inserted missing name is ignored: it defines

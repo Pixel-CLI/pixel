@@ -168,6 +168,52 @@ fn ruby_accessors_should_each_carry_their_own_declaration_as_signature() {
     assert_eq!(sig("Admin::Account#status"), ("def status", false));
 }
 
+/// An accessor's signature carries its visibility, from a section word, an
+/// inline `private attr_reader` or a later `private :name`: a private reader
+/// breaks its outside callers, so the change report must see it change.
+#[test]
+fn ruby_accessor_signatures_should_carry_their_visibility() {
+    let source = "\
+class Box
+  attr_reader :open
+  private attr_reader :inline
+  protected attr_writer :guarded
+  attr_reader :later
+  private :later
+  included do
+    private
+    attr_reader :in_block
+  end
+  attr_reader :after_block
+  private
+  attr_accessor :hidden
+  public
+  attr_reader :shown
+end
+";
+    let fx = extract_file("app/box.rb", source.as_bytes()).unwrap();
+    let sigs: Vec<(&str, &str)> = fx
+        .symbols
+        .iter()
+        .filter(|s| s.sig_is_definition)
+        .map(|s| (s.qualified.as_str(), s.sig.as_str()))
+        .collect();
+    assert_eq!(
+        sigs,
+        [
+            ("Box#open", "attr_reader :open"),
+            ("Box#inline", "private attr_reader :inline"),
+            ("Box#guarded=", "protected attr_writer :guarded"),
+            ("Box#later", "private attr_reader :later"),
+            ("Box#in_block", "private attr_reader :in_block"),
+            ("Box#after_block", "attr_reader :after_block"),
+            ("Box#hidden", "private attr_accessor :hidden"),
+            ("Box#hidden=", "private attr_accessor :hidden"),
+            ("Box#shown", "attr_reader :shown"),
+        ]
+    );
+}
+
 fn edges_into(store: &GraphStore, uid: &str, kind: EdgeKind) -> Vec<(String, Tier)> {
     let target = store
         .symbol_by_uid(uid)

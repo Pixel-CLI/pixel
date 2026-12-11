@@ -2364,6 +2364,10 @@ struct RubyFrame {
     /// `self` is an instance here (a `def` body, or a block inside one), not
     /// the class or module being defined.
     instance_self: bool,
+    /// The visibility a bare `private`/`protected`/`public` gave the methods
+    /// declared after it in this body; a block starts with its enclosing
+    /// frame's. Only accessor signatures read it (`ruby_generated`).
+    visibility: ruby_generated::Visibility,
 }
 
 /// What a `def name` written in a frame's body defines.
@@ -2388,6 +2392,8 @@ impl RubyLocals {
         let enclosing = self.frames.last();
         let enclosing_defs = enclosing.map_or(RubyDefs::Instance, |f| f.defs);
         let enclosing_instance = enclosing.is_some_and(|f| f.instance_self);
+        let enclosing_visibility =
+            enclosing.map_or(ruby_generated::Visibility::Public, |f| f.visibility);
         let (defs, instance_self) = match kind {
             "block" | "do_block" | "lambda" => (enclosing_defs, enclosing_instance),
             "method" => (RubyDefs::Instance, true),
@@ -2405,6 +2411,10 @@ impl RubyLocals {
             defs,
             module: kind == "module",
             instance_self,
+            visibility: match kind {
+                "block" | "do_block" | "lambda" => enclosing_visibility,
+                _ => ruby_generated::Visibility::Public,
+            },
         });
     }
 
@@ -2436,6 +2446,14 @@ impl RubyLocals {
         self.frames.last().map_or(RubyDefs::Instance, |f| f.defs)
     }
 
+    /// The visibility a declaration in the innermost frame's body gets from
+    /// the bare visibility words before it.
+    fn current_visibility(&self) -> ruby_generated::Visibility {
+        self.frames
+            .last()
+            .map_or(ruby_generated::Visibility::Public, |f| f.visibility)
+    }
+
     /// The qualification of a `def` whose own frame is the innermost one:
     /// the frame around it decides.
     fn enclosing_defs(&self) -> RubyDefs {
@@ -2445,10 +2463,17 @@ impl RubyLocals {
             .map_or(RubyDefs::Instance, |i| self.frames[i].defs)
     }
 
-    /// A bare visibility word written directly in a `module` body:
-    /// `module_function` makes the following `def`s module functions, and
-    /// `public`/`private`/`protected` end that mode.
+    /// A bare visibility word: `public`/`private`/`protected` sets the
+    /// visibility of what the body declares after it; directly in a `module`
+    /// body, `module_function` makes the following `def`s module functions,
+    /// and the other three end that mode.
     fn visibility(&mut self, word: &str) {
+        if let (Some(frame), Some(visibility)) = (
+            self.frames.last_mut(),
+            ruby_generated::Visibility::from_word(word),
+        ) {
+            frame.visibility = visibility;
+        }
         let Some(frame) = self.frames.last_mut().filter(|f| f.module) else {
             return;
         };
@@ -2611,7 +2636,16 @@ fn walk_ruby_call(w: &mut Walker, locals: &mut RubyLocals, node: Node) {
             // A declaration that generated methods defines them; it is not
             // a call of the class body.
             let declared = recv.is_none()
-                && ruby_generated::walk_declaration(w, node, &name, locals.current_defs());
+                && ruby_generated::walk_declaration(
+                    w,
+                    node,
+                    &name,
+                    locals.current_defs(),
+                    locals.current_visibility(),
+                );
+            if recv.is_none() {
+                ruby_generated::walk_visibility_call(w, node, &name, locals.current_defs());
+            }
             // Covers paren-less Rails DSL (`has_many :spots`,
             // `before_action :auth`) and receiver calls (`user.save`).
             // An assignment to `recv.name` calls the writer `name=`;

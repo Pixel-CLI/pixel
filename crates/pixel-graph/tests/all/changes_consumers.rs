@@ -548,3 +548,55 @@ fn reordered_attr_reader_names_change_nothing() {
     assert_eq!(r.risk, "LOW");
     let _ = std::fs::remove_dir_all(root);
 }
+
+/// Making the readers private breaks their outside callers: each is
+/// modified with its signature, not skipped as an unchanged declaration.
+#[test]
+fn an_attr_reader_made_private_inline_modifies_every_name() {
+    let root_dir = ruby_repo("attr-private-inline");
+    let root = root_dir.path();
+    std::fs::write(
+        root.join("app/order.rb"),
+        order_v1().replace("  attr_reader :pick", "  private attr_reader :pick"),
+    )
+    .unwrap();
+    let r = report(root, Some("HEAD"));
+    assert_eq!(
+        method_changes(&r),
+        [
+            ("headers".into(), "modified".into(), Some(true)),
+            ("params".into(), "modified".into(), Some(true)),
+            ("pick".into(), "modified".into(), Some(true)),
+        ]
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// A `private` section inserted above a line the diff also edits makes the
+/// readers on it private: each is modified with its signature, beside the
+/// name the edit added. (A line the diff leaves alone is not touched, so
+/// the section alone reports nothing there: #1549.)
+#[test]
+fn a_private_section_above_an_edited_attr_reader_line_modifies_every_name() {
+    let root_dir = ruby_repo("attr-private-section");
+    let root = root_dir.path();
+    std::fs::write(
+        root.join("app/order.rb"),
+        order_v1().replace(
+            "  attr_reader :pick, :params, :headers",
+            "  private\n  attr_reader :pick, :params, :headers, :token",
+        ),
+    )
+    .unwrap();
+    let r = report(root, Some("HEAD"));
+    assert_eq!(
+        method_changes(&r),
+        [
+            ("headers".into(), "modified".into(), Some(true)),
+            ("params".into(), "modified".into(), Some(true)),
+            ("pick".into(), "modified".into(), Some(true)),
+            ("token".into(), "added".into(), None),
+        ]
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
