@@ -476,6 +476,9 @@ pub(super) fn drop_overridden(w: &mut Walker) {
     for reference in &mut w.references {
         reference.enclosing_index = reference.enclosing_index.and_then(|i| new_index[i]);
     }
+    for call in &mut w.calls {
+        call.enclosing_index = call.enclosing_index.and_then(|i| new_index[i]);
+    }
     let mut index = 0;
     w.symbols.retain(|_| {
         let keep = !drop[index];
