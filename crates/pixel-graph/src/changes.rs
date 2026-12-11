@@ -643,19 +643,26 @@ fn symbol_key(qualified: &str, kind: &str) -> String {
 }
 
 /// The base side's symbols of `old_path`, keyed by [`symbol_key`] to their
-/// signature; `None` when the blob cannot be read or parsed.
+/// signature and whether that signature is their whole definition
+/// (`RawSymbol::sig_is_definition`); `None` when the blob cannot be read or
+/// parsed.
 fn base_signatures(
     runner: &GitRunner,
     base_ref: Option<&str>,
     old_path: &str,
-) -> Option<HashMap<String, String>> {
+) -> Option<HashMap<String, (String, bool)>> {
     let content = base_blob(runner, base_ref, old_path)?;
     let extraction = extract_file(old_path, &content)?;
     Some(
         extraction
             .symbols
             .into_iter()
-            .map(|s| (symbol_key(&s.qualified, s.kind.as_str()), s.sig))
+            .map(|s| {
+                (
+                    symbol_key(&s.qualified, s.kind.as_str()),
+                    (s.sig, s.sig_is_definition),
+                )
+            })
             .collect(),
     )
 }
@@ -663,22 +670,31 @@ fn base_signatures(
 /// How a symbol the diff touched changed: `(change, change_basis,
 /// signature_changed)`. A modified file's symbols are judged against its
 /// base symbols when they are known; otherwise the file status stands in.
+/// `None` when the symbol did not change: its base signature is its whole
+/// definition and the diff left it equal, so the touched line belongs to
+/// another symbol that shares it (`attr_reader :a, :b` gaining `, :c`).
 fn classify(
     status: &FileStatus,
-    base: Option<&HashMap<String, String>>,
+    base: Option<&HashMap<String, (String, bool)>>,
     key: &str,
     sig: &str,
-) -> (&'static str, &'static str, Option<bool>) {
+) -> Option<(&'static str, &'static str, Option<bool>)> {
     let words = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
-    match (status, base) {
+    Some(match (status, base) {
         (FileStatus::Added, _) => ("added", "file", None),
         (FileStatus::Deleted, _) => ("deleted", "file", None),
         (FileStatus::Modified, None) => ("modified", "file", None),
         (FileStatus::Modified, Some(base)) => match base.get(key) {
             None => ("added", "symbol", None),
-            Some(old) => ("modified", "symbol", Some(words(old) != words(sig))),
+            Some((old, definition)) => {
+                let changed = words(old) != words(sig);
+                if *definition && !changed {
+                    return None;
+                }
+                ("modified", "symbol", Some(changed))
+            }
         },
-    }
+    })
 }
 
 /// The innermost symbol whose span holds `line`, the first on a tie.
@@ -817,12 +833,14 @@ pub(crate) fn detect_diffs(
             if !hit {
                 continue;
             }
-            let (change, change_basis, signature_changed) = classify(
+            let Some((change, change_basis, signature_changed)) = classify(
                 &fd.status,
                 base.as_ref(),
                 &symbol_key(&sym.qualified, sym.kind.as_str()),
                 &sym.sig,
-            );
+            ) else {
+                continue;
+            };
             let procs = processes_for_symbol(store, sym.id)?;
             for p in &procs {
                 proc_set.insert(p.clone());
@@ -1460,37 +1478,64 @@ mod tests {
 
     #[test]
     fn classify_should_judge_a_modified_file_symbol_against_its_base() {
-        let base: HashMap<String, String> = HashMap::from_iter([(
+        let base: HashMap<String, (String, bool)> = HashMap::from_iter([(
             "keep#function".to_string(),
-            "export function keep(n: number):  number {".to_string(),
+            (
+                "export function keep(n: number):  number {".to_string(),
+                false,
+            ),
         )]);
         let same_sig = "export function keep(n: number): number {";
         let new_sig = "export function keep(n: number, m: number): number {";
         let modified = FileStatus::Modified;
         assert_eq!(
             classify(&modified, Some(&base), "keep#function", same_sig),
-            ("modified", "symbol", Some(false)),
-            "whitespace alone is no signature change"
+            Some(("modified", "symbol", Some(false))),
+            "whitespace alone is no signature change, and the body may have changed"
         );
         assert_eq!(
             classify(&modified, Some(&base), "keep#function", new_sig),
-            ("modified", "symbol", Some(true))
+            Some(("modified", "symbol", Some(true)))
         );
         assert_eq!(
             classify(&modified, Some(&base), "fresh#function", same_sig),
-            ("added", "symbol", None)
+            Some(("added", "symbol", None))
         );
         assert_eq!(
             classify(&modified, None, "keep#function", same_sig),
-            ("modified", "file", None)
+            Some(("modified", "file", None))
         );
         assert_eq!(
             classify(&FileStatus::Added, Some(&base), "keep#function", same_sig),
-            ("added", "file", None)
+            Some(("added", "file", None))
         );
         assert_eq!(
             classify(&FileStatus::Deleted, Some(&base), "keep#function", same_sig),
-            ("deleted", "file", None)
+            Some(("deleted", "file", None))
+        );
+    }
+
+    /// A symbol whose signature is its whole definition (one accessor of
+    /// `attr_reader :a, :b`) has nothing else that could have changed: an
+    /// equal signature means unchanged, a different one is still modified.
+    #[test]
+    fn classify_should_find_a_definition_signature_left_equal_unchanged() {
+        let base: HashMap<String, (String, bool)> = HashMap::from_iter([(
+            "C#a#method".to_string(),
+            ("attr_reader :a".to_string(), true),
+        )]);
+        let modified = FileStatus::Modified;
+        assert_eq!(
+            classify(&modified, Some(&base), "C#a#method", "attr_reader :a"),
+            None
+        );
+        assert_eq!(
+            classify(&modified, Some(&base), "C#a#method", "attr_accessor :a"),
+            Some(("modified", "symbol", Some(true)))
+        );
+        assert_eq!(
+            classify(&modified, Some(&base), "C#b#method", "attr_reader :b"),
+            Some(("added", "symbol", None))
         );
     }
 
