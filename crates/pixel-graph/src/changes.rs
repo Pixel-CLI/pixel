@@ -17,7 +17,7 @@ use crate::build::{Indexability, graph_file_cap, indexability, symbol_uids};
 use crate::concept::is_test_path;
 use crate::extract::{extract_file, lang_of};
 use crate::impact::{file_path_by_id, processes_for_symbol, symbol_by_id};
-use crate::store::{EdgeKind, GraphStore, SymbolRow};
+use crate::store::{EdgeKind, Envelope, GraphStore, SymbolRow};
 use pixel_git::GitRunner;
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
@@ -173,6 +173,11 @@ pub struct ChangesReport {
     /// and the unresolved same-name sites of every deleted one.
     pub consumers: Vec<Consumer>,
     pub risk: String,
+    /// The graph honesty header impact and uses carry: `lower_bound` when a
+    /// changed symbol's name has unresolved same-name call sites, with their
+    /// count. The one value `risk`'s raised step, `envelope_note`'s
+    /// `lower bound:` prefix and the daemon's `epistemics.lower_bound` read.
+    pub envelope: Envelope,
     pub envelope_note: String,
     /// Test files that exercise the changed symbols (empty unless
     /// `include_tests` was requested). Sorted by (depth, file).
@@ -724,6 +729,10 @@ pub fn detect(
                 affected_processes: Vec::new(),
                 consumers: Vec::new(),
                 risk: "LOW".to_string(),
+                envelope: Envelope {
+                    lower_bound: false,
+                    unresolved_same_name: 0,
+                },
                 envelope_note: "clean or non-git tree; no changes detected".to_string(),
                 suggested_tests: Vec::new(),
                 suggested_tests_lower_bound: false,
@@ -781,7 +790,7 @@ pub(crate) fn detect_diffs(
     let mut symbols: Vec<ChangedSymbol> = Vec::new();
     let mut proc_set: BTreeSet<String> = BTreeSet::new();
     let mut caller_ids: BTreeSet<i64> = BTreeSet::new();
-    let mut lower_bound_names: BTreeSet<String> = BTreeSet::new();
+    let mut lower_bound_names: BTreeMap<String, u64> = BTreeMap::new();
     // (symbol rowid, name, path) of every affected symbol — the seeds for
     // the upstream test-file walk when `include_tests` is set.
     let mut changed_seeds: Vec<(i64, String, String)> = Vec::new();
@@ -853,7 +862,7 @@ pub(crate) fn detect_diffs(
             }
             let env = store.envelope_for_name(&sym.name)?;
             if env.lower_bound {
-                lower_bound_names.insert(sym.name.clone());
+                lower_bound_names.insert(sym.name.clone(), env.unresolved_same_name);
             }
             if include_tests {
                 changed_seeds.push((sym.id, sym.name.clone(), fd.path.clone()));
@@ -873,22 +882,25 @@ pub(crate) fn detect_diffs(
     let affected_processes: Vec<String> = proc_set.into_iter().collect();
     let d1 = caller_ids.len();
     let nproc = affected_processes.len();
-    let lower_bound = !lower_bound_names.is_empty();
+    let envelope = Envelope {
+        lower_bound: !lower_bound_names.is_empty(),
+        unresolved_same_name: lower_bound_names.values().sum(),
+    };
     // No changed anchor means the graph cannot assess the diff. A clean
     // diff still has no work to assess and keeps its LOW verdict.
     let unassessed = !file_diffs.is_empty() && symbols.is_empty();
     let risk = if unassessed {
         "UNKNOWN".to_string()
     } else {
-        change_risk(d1, nproc, lower_bound)
+        change_risk(d1, nproc, envelope.lower_bound)
     };
     let envelope_note = if unassessed {
         "no changed symbols mapped; inspect uncovered_changes and unanchored before assessing risk"
             .to_string()
-    } else if lower_bound {
+    } else if envelope.lower_bound {
         format!(
             "lower bound: unresolved same-name call sites exist for {}",
-            lower_bound_names.into_iter().collect::<Vec<_>>().join(", ")
+            lower_bound_names.into_keys().collect::<Vec<_>>().join(", ")
         )
     } else {
         "all call sites for changed symbols resolved".to_string()
@@ -931,6 +943,7 @@ pub(crate) fn detect_diffs(
         affected_processes,
         consumers: consumers.into_iter().collect(),
         risk,
+        envelope,
         envelope_note,
         suggested_tests,
         suggested_tests_lower_bound,

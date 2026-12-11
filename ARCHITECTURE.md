@@ -541,6 +541,9 @@ review of the diff reads anyway; they stay listed in `consumers` with
 `same_file: true`. For a symbol removed during a rename, that flag uses the
 destination path, while the removed symbol keeps its base path and UID.
 `review-gate`'s `risk-climb` reads that same risk.
+Its result carries the same `envelope` (`lower_bound`, `unresolved_same_name`):
+unresolved same-name sites of a changed symbol's name raise `risk` one step,
+open `envelope_note` with `lower bound:` and set `epistemics.lower_bound`.
 
 Adding an op is one variant on `pixel_proto::Op`, one arm in
 `Service::dispatch` and one entry in `pixel_proto::SESSION_CAPABILITIES`.

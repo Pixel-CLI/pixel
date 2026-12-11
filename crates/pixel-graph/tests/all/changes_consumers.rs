@@ -381,3 +381,54 @@ fn callers_in_other_files_still_raise_the_risk() {
     assert_eq!(sites(&r), want);
     let _ = std::fs::remove_dir_all(root);
 }
+
+/// The risk step, the note and the envelope are one fact: unresolved
+/// same-name sites of a changed symbol's name. `produce` has two definitions
+/// and one importless call site, which stays unresolved; `helper` has one
+/// definition and no site. The envelope is what the daemon's
+/// `epistemics.lower_bound` reads, so it must say exactly what the risk
+/// step and the note say (#1528).
+#[test]
+fn unresolved_same_name_sites_raise_risk_note_and_envelope_together() {
+    let root_dir = tmpdir("same-name");
+    let root = root_dir.path();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    for (name, body) in [
+        ("a", "pub fn produce() -> i32 { 1 }\n"),
+        ("b", "pub fn produce() -> i32 { 2 }\n"),
+        ("c", "pub fn consumer() -> i32 { produce() }\n"),
+        ("d", "pub fn helper() -> i32 { 4 }\n"),
+    ] {
+        std::fs::write(root.join(format!("src/{name}.rs")), body).unwrap();
+    }
+    std::fs::write(
+        root.join("src/lib.rs"),
+        "pub mod a;\npub mod b;\npub mod c;\npub mod d;\n",
+    )
+    .unwrap();
+    git(root, &["init", "-q"]);
+    git(root, &["add", "."]);
+    git(root, &["commit", "-qm", "baseline"]);
+
+    std::fs::write(root.join("src/d.rs"), "pub fn helper() -> i32 { 5 }\n").unwrap();
+    let complete = report(root, None);
+    assert_eq!(complete.risk, "LOW");
+    assert_eq!(
+        complete.envelope_note,
+        "all call sites for changed symbols resolved"
+    );
+    assert!(!complete.envelope.lower_bound);
+    assert_eq!(complete.envelope.unresolved_same_name, 0);
+
+    git(root, &["checkout", "--", "src/d.rs"]);
+    std::fs::write(root.join("src/a.rs"), "pub fn produce() -> i32 { 3 }\n").unwrap();
+    let bounded = report(root, None);
+    assert_eq!(bounded.risk, "MEDIUM", "LOW raised one step");
+    assert_eq!(
+        bounded.envelope_note,
+        "lower bound: unresolved same-name call sites exist for produce"
+    );
+    assert!(bounded.envelope.lower_bound);
+    assert_eq!(bounded.envelope.unresolved_same_name, 1);
+    let _ = std::fs::remove_dir_all(root);
+}
