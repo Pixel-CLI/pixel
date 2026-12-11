@@ -39,25 +39,28 @@ use super::{
 /// describe of the same subject. A nested receiverless group subclasses
 /// its enclosing group. Only the block runs there: the receiver and
 /// arguments are walked before the group is opened.
-pub(super) fn open_group(w: &mut Walker, locals: &RubyLocals, block: Node) -> bool {
+pub(super) fn open_group(w: &mut Walker, locals: &mut RubyLocals, block: Node) -> bool {
     let Some(call) = block.parent().filter(|n| n.kind() == "call") else {
         return false;
     };
-    if !matches!(
-        field_text(w, call, "method").as_deref(),
-        Some("describe" | "context")
-    ) {
+    if call.child_by_field_name("block") != Some(block)
+        || !field_text(w, call, "method")
+            .is_some_and(|name| super::ruby_rspec::is_group_method(&name))
+    {
         return false;
     }
     let receiver = field_text(w, call, "receiver");
-    let nested = receiver.is_none() && w.stack.last().is_some_and(|s| is_group(s));
+    let nested = receiver.is_none() && in_group_body(w);
     match receiver.as_deref() {
         Some("RSpec" | "::RSpec") => {}
-        None if !locals.instance_self()
-            && (nested
-                || (w.stack.is_empty()
-                    && (w.path.ends_with("_spec.rb")
-                        || w.path.split('/').any(|p| p == "spec")))) => {}
+        None if nested
+            || (w.stack.is_empty()
+                && locals
+                    .frames
+                    .iter()
+                    .skip(1)
+                    .all(|frame| frame.scope == RubyScope::Block)
+                && (w.path.ends_with("_spec.rb") || w.path.split('/').any(|p| p == "spec"))) => {}
         _ => return false,
     }
     let location = call.start_position();
@@ -90,6 +93,12 @@ pub(super) fn open_group(w: &mut Walker, locals: &RubyLocals, block: Node) -> bo
     w.ruby_blocks.push(index);
     w.ruby_block_owner = Some(index);
     w.stack.push(name);
+    // RSpec evaluates the block on the new class. Locals stay captured,
+    // while method declarations use the group's own mode and visibility.
+    let frame = locals.frames.last_mut().expect("group block frame is open");
+    frame.instance_self = false;
+    frame.defs = RubyDefs::Instance;
+    frame.visibility = super::ruby_generated::Visibility::Public;
     true
 }
 
@@ -99,6 +108,14 @@ pub(crate) fn is_group(qualified: &str) -> bool {
         .rsplit("::")
         .next()
         .is_some_and(|name| name.starts_with("RSpec["))
+}
+
+/// A Ruby scope gate clears the block owner, including inside singleton methods.
+fn in_group_body(w: &Walker) -> bool {
+    w.ruby_block_owner.is_some_and(|id| {
+        let symbol = &w.symbols[id];
+        symbol.kind == SymbolKind::Class && is_group(&symbol.qualified)
+    })
 }
 
 const ACTIVE_SUPPORT_DSL: &[&str] = &["test", "setup", "teardown"];
@@ -113,13 +130,12 @@ fn framework_call(w: &Walker, call: Node, method: &str) -> bool {
         return false;
     }
     if !active_support {
-        return w.stack.last().is_some_and(|name| is_group(name));
+        return in_group_body(w);
     }
     let mut ancestor = call.parent();
     while let Some(node) = ancestor {
         if ruby_scope_of(node.kind()) == Some(RubyScope::Gate) {
-            return active_support
-                && node.kind() == "class"
+            return node.kind() == "class"
                 && node
                     .child_by_field_name("superclass")
                     .and_then(|superclass| superclass.named_child(0))
