@@ -592,7 +592,7 @@ impl ResolveIndex {
         match (kind, arg_of) {
             (ReferenceKind::Route, Some(arg_of)) => {
                 let controller = arg_of.trim_start_matches(ROUTE_REFERENCE);
-                return self.ruby_constants.route_action(controller, name);
+                return self.ruby_constants.instance_dispatch(controller, name);
             }
             (ReferenceKind::Association, Some(arg_of)) => {
                 let path = arg_of
