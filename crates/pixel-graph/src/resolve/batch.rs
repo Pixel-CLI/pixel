@@ -26,17 +26,18 @@ use rusqlite::params;
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use super::{
-    Candidate, GO_TEST_SUFFIX, ImportTarget, ResolveIndex, callable, go_directory, ruby,
+    Candidate, GO_TEST_SUFFIX, ImportTarget, ResolveIndex, callable, go_directory, is_script, ruby,
     rust_crate_depth, rust_module_path,
 };
 use crate::store::{GraphStore, StoreError, SymbolKind, decode_bindings, decode_scope};
 
 /// What a decision reads of a file other than the caller's: whether it is
-/// a Ruby file, a Rust file's module path and crate depth, and a Go file's
-/// directory with whether it is a `_test.go` one.
+/// a Ruby file or a TypeScript/JavaScript one, a Rust file's module path and
+/// crate depth, and a Go file's directory with whether it is a `_test.go` one.
 #[derive(Debug, Clone)]
 struct FileFacts {
     ruby: bool,
+    script: bool,
     rust: Option<(Vec<String>, Option<usize>)>,
     go: Option<(String, bool)>,
 }
@@ -45,6 +46,7 @@ impl FileFacts {
     fn of(lang: &str, path: &str) -> Self {
         Self {
             ruby: lang == "ruby",
+            script: is_script(lang),
             rust: (lang == "rust").then(|| (rust_module_path(path), rust_crate_depth(path))),
             go: (lang == "go").then(|| {
                 (
@@ -234,6 +236,7 @@ impl BatchResolver {
         let mut idx = ResolveIndex {
             by_name: HashMap::default(),
             ruby_files: HashSet::default(),
+            script_files: HashSet::default(),
             ruby_constants: Arc::clone(&self.ruby_constants),
             containers: HashSet::default(),
             qualified_of: HashMap::default(),
@@ -260,6 +263,9 @@ impl BatchResolver {
             let facts = FileFacts::of(&lang, &path);
             if facts.ruby {
                 idx.ruby_files.insert(file_id);
+            }
+            if facts.script {
+                idx.script_files.insert(file_id);
             }
             if let Some(module) = facts.rust {
                 idx.rust_modules.insert(file_id, module);
@@ -313,6 +319,9 @@ impl BatchResolver {
             for (file_id, facts) in &entry.files {
                 if facts.ruby {
                     idx.ruby_files.insert(*file_id);
+                }
+                if facts.script {
+                    idx.script_files.insert(*file_id);
                 }
                 if let Some(module) = &facts.rust {
                     idx.rust_modules

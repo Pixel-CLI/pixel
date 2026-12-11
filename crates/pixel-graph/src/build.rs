@@ -196,7 +196,13 @@ pub const EXTRACTOR_VERSION_KEY: &str = "extractor_version";
 ///    element: `…/foo/v2` is `foo` or `v2`, `gopkg.in/yaml.v3` is `yaml`,
 ///    `go-sqlite3` is `sqlite3`; `v0`/`v1` keep their name, for the package
 ///    calls and member arguments of 32 and 33 (#1476).
-pub const EXTRACTOR_VERSION: &str = "34";
+/// 35: a TS/JS call or passed name without receiver never links to a TS/JS
+///    method (`markYearly()` inside the method `markYearly` reaches the
+///    imported function), though such a method still makes the name
+///    ambiguous for the repo-wide tier (#1511). A member passed as a value
+///    (`run(this.format)`, `onClick={store.save}`) records its object in
+///    `arg_of` and is decided as the call `object.name()`.
+pub const EXTRACTOR_VERSION: &str = "35";
 
 /// True iff the graph's rows were written by the current extractor, from
 /// the Rust and Ruby sources the switches ask for now
