@@ -17,15 +17,13 @@
 //!   prepending or extending the other. A site outside any class (a script,
 //!   an RSpec block) can reach a module's method, which may be mixed into
 //!   anything (`config.include`), never a class's.
-//! - **A constant** (`Report`, `Report.new`): the constant's owner and the
+//! - **A constant** (`Report`, `Report.new` without a known override): the constant's owner and the
 //!   method's must share a chain; a constant the repository does not define
 //!   (`Stripe::Customer`) cannot reach its methods, and one it defines but
 //!   the site's line cannot place counts.
 //! - **Any other value** (`manager.owners_for`, `job.perform`): its type is
-//!   unknown, so it counts, except for methods nothing calls on a value:
-//!   `initialize` (private, run by `new`), a migration's `change`, `up` and
-//!   `down` (run by the migrator) and a controller's resource actions (run
-//!   by the router).
+//!   unknown. Keep it as a possible caller, including for Rails lifecycle
+//!   methods and an `initialize` whose visibility has been changed.
 //! - **A reference** (`before_action :name`, `send(:name)`, a delegator's
 //!   target, a bare name passed as an argument) is sent to `self`, as a call
 //!   without receiver; a route's, to the controller it names.
@@ -39,30 +37,11 @@ use super::ruby::{self, constant_path};
 use crate::extract::ruby_callbacks::ROUTE_REFERENCE;
 use crate::store::{GraphStore, StoreError, SymbolKind, SymbolRow};
 
-/// The resource actions Rails routes dispatch to a controller by name.
-/// <https://guides.rubyonrails.org/routing.html#crud-verbs-and-actions>
-const RESOURCE_ACTIONS: &[&str] = &[
-    "index", "show", "new", "create", "edit", "update", "destroy",
-];
-
-/// The methods of a migration the migrator runs.
-/// <https://guides.rubyonrails.org/active_record_migrations.html#writing-a-migration>
-const MIGRATION_METHODS: &[&str] = &["change", "up", "down"];
-
 /// Decides, for changed symbols, whether an unresolved site may reach them.
 /// The Ruby index is built on the first Ruby method asked about, once.
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub struct UnresolvedReach {
     ruby: Option<ruby::Index>,
-}
-
-/// A Ruby method: its owner, the side it is defined on (`#` instance, `.`
-/// singleton), its name and the file that defines it.
-struct RubyMethod<'a> {
-    owner: &'a str,
-    separator: char,
-    name: &'a str,
-    path: String,
 }
 
 /// One unresolved row of the method's name, as stored.
@@ -79,18 +58,23 @@ struct Site {
 impl UnresolvedReach {
     /// True when some unresolved site of `sym`'s name may be a caller of
     /// `sym` the graph missed (see the module documentation).
-    pub fn may_reach(&mut self, store: &GraphStore, sym: &SymbolRow) -> Result<bool, StoreError> {
-        if !store.envelope_for_name(&sym.name)?.lower_bound {
+    pub fn may_reach(
+        &mut self,
+        store: &GraphStore,
+        sym: &SymbolRow,
+        has_same_name_sites: bool,
+    ) -> Result<bool, StoreError> {
+        if !has_same_name_sites {
             return Ok(false);
         }
-        let Some(method) = ruby_method(store, sym)? else {
+        let Some(owner) = ruby_method_owner(store, sym)? else {
             return Ok(true);
         };
         let index = match &mut self.ruby {
             Some(index) => index,
             slot => slot.insert(ruby::Index::build(store)?),
         };
-        if !index.names_a_constant(method.owner) {
+        if !index.names_a_constant(owner) {
             // An owner the index does not know: no chain to judge by.
             return Ok(true);
         }
@@ -114,7 +98,7 @@ impl UnresolvedReach {
             })
         })?;
         for site in rows {
-            if may_call(index, &method, &site?) {
+            if may_call(index, owner, &site?) {
                 return Ok(true);
             }
         }
@@ -123,10 +107,10 @@ impl UnresolvedReach {
 }
 
 /// `sym` as a Ruby method, or `None` for any other symbol.
-fn ruby_method<'a>(
+fn ruby_method_owner<'a>(
     store: &GraphStore,
     sym: &'a SymbolRow,
-) -> Result<Option<RubyMethod<'a>>, StoreError> {
+) -> Result<Option<&'a str>, StoreError> {
     if sym.kind != SymbolKind::Method {
         return Ok(None);
     }
@@ -136,22 +120,14 @@ fn ruby_method<'a>(
     if file.lang != "ruby" {
         return Ok(None);
     }
-    Ok(
-        split_owner(&sym.qualified, &sym.name).map(|(owner, separator)| RubyMethod {
-            owner,
-            separator,
-            name: &sym.name,
-            path: file.path,
-        }),
-    )
+    Ok(split_owner(&sym.qualified, &sym.name))
 }
 
-/// `Admin::Report#run` with name `run` → (`Admin::Report`, `#`).
-fn split_owner<'a>(qualified: &'a str, name: &str) -> Option<(&'a str, char)> {
+/// `Admin::Report#run` with name `run` → `Admin::Report`.
+fn split_owner<'a>(qualified: &'a str, name: &str) -> Option<&'a str> {
     let head = qualified.strip_suffix(name)?;
-    let separator = head.chars().last().filter(|c| matches!(c, '#' | '.'))?;
-    let owner = &head[..head.len() - 1];
-    (!owner.is_empty()).then_some((owner, separator))
+    let owner = head.strip_suffix(['#', '.'])?;
+    (!owner.is_empty()).then_some(owner)
 }
 
 /// The class or module whose `self` a site runs with: the owner of its
@@ -159,13 +135,13 @@ fn split_owner<'a>(qualified: &'a str, name: &str) -> Option<(&'a str, char)> {
 fn site_owner(qualified: Option<String>, kind: Option<&str>, name: Option<&str>) -> Option<String> {
     let qualified = qualified?;
     match kind? {
-        "method" => split_owner(&qualified, name?).map(|(owner, _)| owner.to_string()),
+        "method" => split_owner(&qualified, name?).map(str::to_string),
         "class" | "module" => Some(qualified),
         _ => None,
     }
 }
 
-fn may_call(index: &ruby::Index, method: &RubyMethod<'_>, site: &Site) -> bool {
+fn may_call(index: &ruby::Index, target_owner: &str, site: &Site) -> bool {
     if site.lang != "ruby" {
         return false;
     }
@@ -176,34 +152,36 @@ fn may_call(index: &ruby::Index, method: &RubyMethod<'_>, site: &Site) -> bool {
         // `self`: a callback, `send(:name)`, an alias or delegator's target,
         // or a bare name passed as an argument.
         return match receiver.and_then(|arg_of| arg_of.strip_prefix(ROUTE_REFERENCE)) {
-            Some(controller) => related(index, controller, method.owner),
-            None => self_call(index, method, site),
+            Some(controller) => related(index, controller, target_owner),
+            None => self_call(index, target_owner, site),
         };
     }
     match receiver {
-        None | Some("self") => self_call(index, method, site),
+        None | Some("self") => self_call(index, target_owner, site),
         Some(receiver) => match constant_receiver(receiver) {
             Some(path) => match index.constant(site.file_id, path, Some(site.line)) {
-                Some(owner) => related(index, &owner, method.owner),
+                Some(owner) => {
+                    let factory = receiver.ends_with(".new") && index.overrides_new(&owner);
+                    factory || related(index, &owner, target_owner)
+                }
                 None => index.names_a_constant(path),
             },
-            None => !called_by_the_framework_only(method),
+            None => true,
         },
     }
 }
 
-fn self_call(index: &ruby::Index, method: &RubyMethod<'_>, site: &Site) -> bool {
+fn self_call(index: &ruby::Index, target_owner: &str, site: &Site) -> bool {
     match &site.owner {
-        Some(owner) => related(index, owner, method.owner),
-        None => index.is_module(method.owner),
+        Some(owner) => related(index, owner, target_owner),
+        None => index.is_module(target_owner),
     }
 }
 
-/// The constant a receiver names: `Report`, or `Report` in `Report.new` and
-/// `Job.set`, whose value is an instance, or a configured job, of it.
+/// The constant a receiver names directly or calls `new` on.
 fn constant_receiver(receiver: &str) -> Option<&str> {
     let path = match receiver.rsplit_once('.') {
-        Some((path, "new" | "set")) => path,
+        Some((path, "new")) => path,
         _ => receiver,
     };
     constant_path(path).then_some(path)
@@ -212,22 +190,4 @@ fn constant_receiver(receiver: &str) -> Option<&str> {
 /// True when one of `a` and `b` is on a lookup chain of the other.
 fn related(index: &ruby::Index, a: &str, b: &str) -> bool {
     index.reaches(a, b) || index.reaches(b, a)
-}
-
-/// Methods Ruby or Rails call by name, never application code on a value.
-/// <https://docs.ruby-lang.org/en/master/syntax/methods_rdoc.html#label-Visibility>
-fn called_by_the_framework_only(method: &RubyMethod<'_>) -> bool {
-    method.name == "initialize"
-        || (MIGRATION_METHODS.contains(&method.name) && is_migration(&method.path))
-        || (method.separator == '#'
-            && RESOURCE_ACTIONS.contains(&method.name)
-            && method.owner.ends_with("Controller"))
-}
-
-/// A file under `db/migrate/`, or a database's own `db/<name>_migrate/`.
-fn is_migration(path: &str) -> bool {
-    let segments: Vec<&str> = path.split('/').collect();
-    segments
-        .windows(2)
-        .any(|pair| pair[0] == "db" && (pair[1] == "migrate" || pair[1].ends_with("_migrate")))
 }

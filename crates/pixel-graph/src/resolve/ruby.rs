@@ -764,6 +764,11 @@ impl Index {
         }
     }
 
+    /// Whether a repository method overrides the default instance construction.
+    pub(super) fn overrides_new(&self, owner: &str) -> bool {
+        self.lookup(owner, '.', "new") != Lookup::NotFound
+    }
+
     /// True when `owner` is a named step of a lookup chain of `from`, on the
     /// instance or the singleton side: `from` is `owner`, inherits from it,
     /// or includes, prepends or extends it. An ancestor the graph cannot

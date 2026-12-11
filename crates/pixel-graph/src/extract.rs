@@ -2778,13 +2778,30 @@ fn ruby_assigned_through(call: Node) -> Option<&'static str> {
         .then_some(kind)
 }
 
-/// Preserve receiver text except AST-confirmed constant factories/configurators.
+/// Preserve receiver text except grouped self and constant factories/configurators.
 /// Arguments cannot change which constant `Foo.new(args)` or `Job.set(args)`
 /// names; keeping `Foo.new` / `Job.set` also survives stored-call replay.
 /// RSpec's `described_class` (not a local) is recorded as the constant its
 /// example group names ([`ruby_rspec::described_class`]).
 fn ruby_receiver(w: &Walker, locals: &RubyLocals, call: Node) -> Option<String> {
     let receiver = call.child_by_field_name("receiver")?;
+    let mut inner_receiver = receiver;
+    while inner_receiver.kind() == "parenthesized_statements" {
+        let mut cursor = inner_receiver.walk();
+        let mut expressions = inner_receiver
+            .named_children(&mut cursor)
+            .filter(|node| node.kind() != "comment");
+        let Some(inner) = expressions.next() else {
+            break;
+        };
+        if expressions.next().is_some() {
+            break;
+        }
+        inner_receiver = inner;
+    }
+    if inner_receiver.kind() == "self" {
+        return Some("self".to_string());
+    }
     if receiver.kind() == "call"
         && let Some(method) = field_text(w, receiver, "method")
         && matches!(method.as_str(), "new" | "set")

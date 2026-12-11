@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 //! Paired production impact queries; fixture creation is outside measurement.
+pub use pixel_graph::resolve;
 use pixel_graph::store;
 use std::{
     hint::black_box,
