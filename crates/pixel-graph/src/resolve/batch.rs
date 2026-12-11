@@ -341,7 +341,15 @@ impl BatchResolver {
                 }
                 idx.by_name.insert(
                     name.clone(),
-                    entry.candidates.iter().map(|(c, _)| *c).collect(),
+                    entry
+                        .candidates
+                        .iter()
+                        .filter(|(candidate, qualified)| {
+                            !(idx.ruby_files.contains(&candidate.file_id)
+                                && super::group_method(qualified))
+                        })
+                        .map(|(candidate, _)| *candidate)
+                        .collect(),
                 );
             }
             if entry.carried {

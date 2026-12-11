@@ -336,10 +336,7 @@ impl ResolveIndex {
                 }
                 // An anonymous group's methods are callable only through its
                 // own ancestry. Keep their names for reference prefiltering.
-                let scoped = ruby_files.contains(&cand.file_id)
-                    && ruby_owner(&qualified).is_some_and(|(owner, _)| {
-                        crate::extract::ruby_instance_blocks::is_group(owner)
-                    });
+                let scoped = ruby_files.contains(&cand.file_id) && group_method(&qualified);
                 qualified_of.insert(cand.symbol_id, qualified);
                 if callable(cand.kind) && !(walled && rust_modules.contains_key(&cand.file_id)) {
                     let candidates = by_name.entry(name.clone()).or_default();
@@ -1314,6 +1311,11 @@ fn ends_with_path(module: &[String], segments: &[&str]) -> bool {
 /// True iff `receiver` is a real receiver expression (not absent and not one
 /// of the self-pseudo-receivers). `self`/`Self`/`this`/`crate`/`super` resolve
 /// against the enclosing type/module, so they keep the normal tier.
+fn group_method(qualified: &str) -> bool {
+    ruby_owner(qualified)
+        .is_some_and(|(owner, _)| crate::extract::ruby_instance_blocks::is_group(owner))
+}
+
 fn ruby_owner(qualified: &str) -> Option<(&str, char)> {
     let separator = qualified.rfind(['#', '.'])?;
     Some((
