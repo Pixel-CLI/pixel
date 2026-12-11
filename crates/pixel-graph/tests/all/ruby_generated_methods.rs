@@ -134,6 +134,40 @@ fn ruby_declarations_outside_an_owner_body_should_generate_nothing() {
     );
 }
 
+/// Each accessor of a multi-name declaration has its own signature, the
+/// whole of its definition: outline, find-symbol and the change report show
+/// `attr_accessor :email` for `email`, not the line that also declares
+/// `name`. A declaration whose names forward together (`delegate`) keeps
+/// its text, which is not the whole definition when it spans lines.
+#[test]
+fn ruby_accessors_should_each_carry_their_own_declaration_as_signature() {
+    let fx = extract_file("app/models/admin/account.rb", ACCOUNT.as_bytes()).unwrap();
+    let sig = |q: &str| {
+        let s = fx
+            .symbols
+            .iter()
+            .find(|s| s.qualified == q)
+            .unwrap_or_else(|| panic!("{q} not extracted"));
+        (s.sig.as_str(), s.sig_is_definition)
+    };
+    for (qualified, expected) in [
+        ("Admin::Account#token", "attr_reader :token"),
+        ("Admin::Account#secret=", "attr_writer :secret"),
+        ("Admin::Account#name", "attr_accessor :name"),
+        ("Admin::Account#name=", "attr_accessor :name"),
+        ("Admin::Account#email", "attr_accessor :email"),
+        ("Admin::Account#email=", "attr_accessor :email"),
+        ("Admin::Account.registry=", "attr_accessor :registry"),
+    ] {
+        assert_eq!(sig(qualified), (expected, true), "{qualified}");
+    }
+    assert_eq!(
+        sig("Admin::Account#city"),
+        ("delegate :street, :city, to: :address", false)
+    );
+    assert_eq!(sig("Admin::Account#status"), ("def status", false));
+}
+
 fn edges_into(store: &GraphStore, uid: &str, kind: EdgeKind) -> Vec<(String, Tier)> {
     let target = store
         .symbol_by_uid(uid)

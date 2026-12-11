@@ -725,6 +725,7 @@ mod tests {
             sig: String::new(),
             trait_impl: false,
             module_decl: false,
+            sig_is_definition: false,
         }
     }
 

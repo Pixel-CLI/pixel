@@ -43,6 +43,11 @@ struct Generated {
     separator: char,
     /// `(arg_of, method)` of the reference every generated name carries.
     forwards_to: Option<(&'static str, String)>,
+    /// Each name's own signature, parallel to `names`, when one declaration
+    /// defines several names alike (`attr_reader :a, :b` is `attr_reader :a`
+    /// and `attr_reader :b`); empty when the declaration's text is every
+    /// name's signature.
+    sigs: Vec<String>,
 }
 
 /// Record the methods a receiver-less declaration `call` of `method` defines
@@ -61,9 +66,9 @@ pub(super) fn walk_declaration(w: &mut Walker, call: Node, method: &str, defs: R
         RubyDefs::Singleton => '.',
     };
     let generated = match method {
-        "attr_reader" => accessors(w, args, instance, &[""]),
-        "attr_writer" => accessors(w, args, instance, &["="]),
-        "attr_accessor" => accessors(w, args, instance, &["", "="]),
+        "attr_reader" => accessors(w, args, method, instance, &[""]),
+        "attr_writer" => accessors(w, args, method, instance, &["="]),
+        "attr_accessor" => accessors(w, args, method, instance, &["", "="]),
         "alias_method" => alias_method(w, args, instance),
         "delegate" => delegate(w, args, instance),
         // A scope is a class method of the model, whatever the frame.
@@ -98,6 +103,7 @@ pub(super) fn walk_alias_keyword(w: &mut Walker, node: Node, defs: RubyDefs) {
             names: vec![new],
             separator,
             forwards_to: Some((ALIAS_REFERENCE, old)),
+            sigs: Vec::new(),
         },
     );
 }
@@ -115,12 +121,23 @@ fn in_owner_body(node: Node) -> bool {
         .is_some_and(|n| matches!(n.kind(), "class" | "module" | "singleton_class"))
 }
 
-fn accessors(w: &Walker, args: Node, separator: char, suffixes: &[&str]) -> Option<Generated> {
+/// The accessors `method` (`attr_reader`, ...) defines. Each one's signature
+/// is `method` and its own name only: the kind and the name are the whole
+/// definition, so a name added to the line changes no other name's.
+fn accessors(
+    w: &Walker,
+    args: Node,
+    method: &str,
+    separator: char,
+    suffixes: &[&str],
+) -> Option<Generated> {
     let mut names = Vec::new();
+    let mut sigs = Vec::new();
     for arg in positional(args) {
         if let Some(name) = literal_name(w, arg) {
             for suffix in suffixes {
                 names.push(format!("{name}{suffix}"));
+                sigs.push(format!("{method} :{name}"));
             }
         }
     }
@@ -128,6 +145,7 @@ fn accessors(w: &Walker, args: Node, separator: char, suffixes: &[&str]) -> Opti
         names,
         separator,
         forwards_to: None,
+        sigs,
     })
 }
 
@@ -139,6 +157,7 @@ fn alias_method(w: &Walker, args: Node, separator: char) -> Option<Generated> {
         names: vec![literal_name(w, new)?],
         separator,
         forwards_to: Some((ALIAS_REFERENCE, literal_name(w, old)?)),
+        sigs: Vec::new(),
     })
 }
 
@@ -189,6 +208,7 @@ fn delegate(w: &Walker, args: Node, separator: char) -> Option<Generated> {
         names,
         separator,
         forwards_to,
+        sigs: Vec::new(),
     })
 }
 
@@ -204,6 +224,7 @@ fn scope(w: &Walker, args: Node) -> Option<Generated> {
         names: vec![literal_name(w, first)?],
         separator: '.',
         forwards_to: None,
+        sigs: Vec::new(),
     })
 }
 
@@ -268,11 +289,16 @@ fn is_method_name(name: &str) -> bool {
 fn push(w: &mut Walker, node: Node, generated: Generated) -> bool {
     let owner = w.stack.join("::");
     let any = !generated.names.is_empty();
+    let mut sigs = generated.sigs.into_iter();
     for name in generated.names {
         let qualified = format!("{owner}{}{name}", generated.separator);
         let index = w.symbols.len();
         w.generated.push(index);
         w.push_symbol(name, qualified, SymbolKind::Method, node);
+        if let (Some(sig), Some(symbol)) = (sigs.next(), w.symbols.last_mut()) {
+            symbol.sig = sig;
+            symbol.sig_is_definition = true;
+        }
         if let Some((arg_of, target)) = &generated.forwards_to {
             w.push_reference(target.clone(), node, Some((*arg_of).to_string()));
             if let Some(reference) = w.references.last_mut() {

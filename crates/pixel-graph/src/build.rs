@@ -219,7 +219,10 @@ pub const EXTRACTOR_VERSION_KEY: &str = "extractor_version";
 ///    is `Billing::Invoice.new`), so it links that class's method; a
 ///    `*_spec.rb` file is a test file, whose string concepts are skipped
 ///    (#1532).
-pub const EXTRACTOR_VERSION: &str = "40";
+/// 41: each Ruby accessor of a multi-name `attr_reader`/`attr_writer`/
+///    `attr_accessor` has its own signature (`attr_reader :a`), not the whole
+///    declaration's, so a name added to the line changes no other (#1530).
+pub const EXTRACTOR_VERSION: &str = "41";
 
 /// True iff the graph's rows were written by the current extractor, from
 /// the Rust and Ruby sources the switches ask for now
