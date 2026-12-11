@@ -91,6 +91,7 @@ fn keep_consumer() -> Consumer {
         caller: Some("src/use.ts#useKeep#function".into()),
         basis: "calls".into(),
         tier: Some("exact".into()),
+        same_file: false,
     }
 }
 
@@ -210,6 +211,7 @@ fn a_deleted_function_lists_the_unresolved_sites_still_naming_it() {
                 caller: Some("src/use.ts#useGone#function".into()),
                 basis: "unresolved_name".into(),
                 tier: None,
+                same_file: false,
             },
             keep_consumer(),
         ]
@@ -228,5 +230,102 @@ fn the_base_names_the_side_the_diff_compared_against() {
     .unwrap();
     assert_eq!(report(root, None).base, "index");
     assert_eq!(report(root, Some("HEAD")).base, "HEAD");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// Callers of a body edit to `Svc.helper`: `m0`..`m{internal - 1}` inside
+/// the class, then one function per file `src/use{i}.ts` for `external`.
+fn fan_in_repo(name: &str, internal: usize, external: usize) -> tempfile::TempDir {
+    let root_dir = tmpdir(name);
+    let root = root_dir.path();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(root.join("src/svc.ts"), svc(internal, "n + 1")).unwrap();
+    for i in 0..external {
+        let user = [
+            "import { Svc } from './svc'".to_string(),
+            format!("export function use{i}(): number {{"),
+            format!("  return new Svc().helper({i})"),
+            "}".to_string(),
+            String::new(),
+        ]
+        .join("\n");
+        std::fs::write(root.join(format!("src/use{i}.ts")), user).unwrap();
+    }
+    git(root, &["init", "-q"]);
+    git(root, &["add", "."]);
+    git(root, &["commit", "-qm", "baseline"]);
+    root_dir
+}
+
+/// `helper` on lines 2-4 with `body`, then `internal` methods calling it.
+fn svc(internal: usize, body: &str) -> String {
+    let mut lines = vec![
+        "export class Svc {".to_string(),
+        "  helper(n: number): number {".to_string(),
+        format!("    return {body}"),
+        "  }".to_string(),
+    ];
+    for i in 0..internal {
+        lines.push(format!("  m{i}(): number {{"));
+        lines.push(format!("    return this.helper({i})"));
+        lines.push("  }".to_string());
+    }
+    lines.push("}".to_string());
+    lines.push(String::new());
+    lines.join("\n")
+}
+
+/// `(of, path, same_file)` of every consumer, sorted.
+fn sites(r: &ChangesReport) -> Vec<(String, String, bool)> {
+    let mut sites: Vec<(String, String, bool)> = r
+        .consumers
+        .iter()
+        .map(|c| (c.of.clone(), c.path.clone(), c.same_file))
+        .collect();
+    sites.sort();
+    sites
+}
+
+const SVC: &str = "src/svc.ts#Svc#class";
+const HELPER: &str = "src/svc.ts#Svc.helper#method";
+
+fn site(of: &str, path: &str, same_file: bool) -> (String, String, bool) {
+    (of.to_string(), path.to_string(), same_file)
+}
+
+#[test]
+fn callers_in_the_changed_symbols_own_file_are_listed_but_do_not_raise_the_risk() {
+    let root_dir = fan_in_repo("same-file", 20, 1);
+    let root = root_dir.path();
+    std::fs::write(root.join("src/svc.ts"), svc(20, "n + 2")).unwrap();
+    let r = report(root, Some("HEAD"));
+    let changed: Vec<&str> = r.symbols.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(changed, vec!["Svc", "helper"]);
+    // The class's 20 readers of `helper` are read with the change; only
+    // `use0`, in another file, is blast radius: one caller, LOW.
+    assert_eq!(r.risk, "LOW", "{}", r.envelope_note);
+    let mut want = vec![site(HELPER, "src/svc.ts", true); 20];
+    want.push(site(HELPER, "src/use0.ts", false));
+    want.push(site(SVC, "src/use0.ts", false));
+    want.sort();
+    assert_eq!(sites(&r), want);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn callers_in_other_files_still_raise_the_risk() {
+    let root_dir = fan_in_repo("other-files", 0, 20);
+    let root = root_dir.path();
+    std::fs::write(root.join("src/svc.ts"), svc(0, "n + 2")).unwrap();
+    let r = report(root, Some("HEAD"));
+    assert_eq!(r.risk, "HIGH", "{}", r.envelope_note);
+    let mut want: Vec<(String, String, bool)> = (0..20)
+        .flat_map(|i| {
+            let path = format!("src/use{i}.ts");
+            [site(HELPER, &path, false), site(SVC, &path, false)]
+        })
+        .collect();
+    want.sort();
+    assert_eq!(sites(&r), want);
     let _ = std::fs::remove_dir_all(root);
 }

@@ -331,6 +331,9 @@ pub fn impact(
     let nproc = affected_processes.len();
     // Discovered processes are optional cached context populated by list-flows;
     // query history must not affect impact's structural risk assessment.
+    // Callers in the target's own file count here, unlike `what-changed`'s
+    // risk: impact answers before any edit, with no diff whose review is
+    // bound to read that file, so each of them is a site to revisit.
     let base = risk_level(d1, 0);
     // An upstream walk that resolved no caller cannot rank the change: an
     // empty caller set is as consistent with "unused" as with "reached only

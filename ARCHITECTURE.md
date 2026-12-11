@@ -536,6 +536,9 @@ remain separate from this traversal bound. Risk uses direct-call counts and
 the unresolved-call envelope, independently of the optional cached process
 context populated by `list-flows`. The shared risk helper still uses process
 counts for `what-changed`; that command's assessment is a separate contract.
+Its caller count leaves out callers in a changed symbol's own file, which the
+review of the diff reads anyway; they stay listed in `consumers` with
+`same_file: true`. `review-gate`'s `risk-climb` reads that same risk.
 
 Adding an op is one variant on `pixel_proto::Op`, one arm in
 `Service::dispatch` and one entry in `pixel_proto::SESSION_CAPABILITIES`.

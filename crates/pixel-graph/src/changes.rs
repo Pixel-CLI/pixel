@@ -3,8 +3,8 @@
 
 //! Change detection — `git diff --unified=0` hunk ranges mapped onto indexed
 //! symbols, each judged against its file's base symbols, with affected
-//! processes, the call sites that may be affected, and depth-1 upstream
-//! callers feeding risk.
+//! processes, the call sites that may be affected, and the depth-1 upstream
+//! callers outside each changed symbol's own file feeding risk.
 
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use std::collections::hash_map::Entry;
@@ -81,6 +81,10 @@ pub struct Consumer {
     /// Resolution tier of a "calls" edge; absent for an unresolved site.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tier: Option<String>,
+    /// Whether the site sits in the file of the symbol it depends on. A
+    /// review of the change reads that file anyway, so such a site stays
+    /// listed here but does not count toward the report's `risk`.
+    pub same_file: bool,
 }
 
 /// A test file suggested for the current working-tree change set, found by
@@ -739,9 +743,10 @@ fn call_site_removed(file_diffs: &[FileDiff], path: &str, line: u32) -> bool {
         .any(|fd| fd.old_path == path && fd.old_ranges.iter().any(|&(s, e)| line >= s && line <= e))
 }
 
-/// Risk label of a change set from its depth-1 caller count, the number of
-/// affected processes, and whether any call site stayed unresolved (which
-/// raises the level one step, capped at CRITICAL).
+/// Risk label of a change set from its depth-1 caller count (callers in a
+/// changed symbol's own file left out), the number of affected processes,
+/// and whether any call site stayed unresolved (which raises the level one
+/// step, capped at CRITICAL).
 fn change_risk(d1: usize, nproc: usize, lower_bound: bool) -> String {
     let d1 = u64::try_from(d1).unwrap_or(u64::MAX);
     crate::impact::risk_label(crate::impact::risk_level(d1, nproc), lower_bound)
@@ -804,13 +809,18 @@ pub(crate) fn detect_diffs(
             for p in &procs {
                 proc_set.insert(p.clone());
             }
-            // depth-1 upstream callers
+            // depth-1 upstream callers; only those outside the changed
+            // symbol's own file count toward risk (#1529)
             for e in store.edges_to(sym.id, Some(EdgeKind::Calls))? {
-                caller_ids.insert(e.src_id);
                 for p in processes_for_symbol(store, e.src_id)? {
                     proc_set.insert(p);
                 }
-                if let Some(caller) = symbol_by_id(store, e.src_id)? {
+                let caller = symbol_by_id(store, e.src_id)?;
+                if caller.as_ref().is_none_or(|c| c.file_id != file.id) {
+                    caller_ids.insert(e.src_id);
+                }
+                if let Some(caller) = caller {
+                    let same_file = caller.file_id == file.id;
                     let caller_path = file_path_by_id(store, caller.file_id)?;
                     // A `calls` edge whose site the diff removed is stale:
                     // the reference no longer exists in the working tree,
@@ -825,6 +835,7 @@ pub(crate) fn detect_diffs(
                             caller: Some(caller.uid),
                             basis: "calls".to_string(),
                             tier: Some(e.tier.as_str().to_string()),
+                            same_file,
                         });
                     }
                 }
@@ -889,9 +900,11 @@ pub(crate) fn detect_diffs(
                 Entry::Vacant(entry) => entry.insert(store.symbols_in_file(site.file_id)?),
             };
             let caller = innermost(symbols, site.site_line);
+            let path = file_path_by_id(store, site.file_id)?;
             consumers.insert(Consumer {
                 of: gone.uid.clone(),
-                path: file_path_by_id(store, site.file_id)?,
+                same_file: path == gone.path,
+                path,
                 line: site.site_line,
                 caller: caller.map(|s| s.uid.clone()),
                 basis: "unresolved_name".to_string(),
