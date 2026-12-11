@@ -291,6 +291,8 @@ fn a_change_in_a_file_no_grammar_reads_is_unsupported_language() {
 fn distant_hunks_in_an_unsupported_file_are_reported_one_range_each() {
     let root_dir = repo("distant-hunks");
     let root = root_dir.path();
+    // Even a user who groups distant edits for review should see only changed lines.
+    git(root, &["config", "diff.interHunkContext", "50"]);
     let lines = |edited: &[usize]| {
         (1..=60)
             .map(|n| {

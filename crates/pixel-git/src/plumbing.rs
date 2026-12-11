@@ -275,6 +275,7 @@ impl GitRunner {
             "core.quotepath=off",
             "diff",
             "--unified=0",
+            "--inter-hunk-context=0",
             "--src-prefix=a/",
             "--dst-prefix=b/",
             "--no-ext-diff",
