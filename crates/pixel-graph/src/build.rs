@@ -223,7 +223,8 @@ pub const EXTRACTOR_VERSION_KEY: &str = "extractor_version";
 ///    `attr_accessor` has its own signature (`attr_reader :a`), not the whole
 ///    declaration's, so a name added to the line changes no other; it
 ///    carries the accessor's visibility (`private attr_reader :a`) (#1530).
-pub const EXTRACTOR_VERSION: &str = "41";
+/// 42: store whether an accessor signature fully describes a standalone declaration (#1530).
+pub const EXTRACTOR_VERSION: &str = "42";
 
 /// True iff the graph's rows were written by the current extractor, from
 /// the Rust and Ruby sources the switches ask for now
@@ -1116,6 +1117,9 @@ fn store_file_rows(
             }
             if s.module_decl {
                 store.mark_module_decl(id)?;
+            }
+            if s.sig_is_definition {
+                store.mark_definition_signature(id)?;
             }
             ids.push(id);
             lines.push((s.start_line, s.end_line));

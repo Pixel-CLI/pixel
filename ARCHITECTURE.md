@@ -849,8 +849,10 @@ envelope talks to the daemon socket directly.
   in the file replaces the generated one. Each accessor's signature is its
   own declaration with its visibility (`attr_reader :a` out of `attr_reader
   :a, :b`, `private attr_reader :a` under a `private` section, inline or
-  after `private :a`), its whole definition (`RawSymbol::sig_is_definition`):
-  `changes` reports a name added to the line, not the others it shares. An alias or delegator stores a
+  after `private :a`). The graph stores whether the signature fully describes
+  a standalone declaration. When both sides qualify, `changes` skips equal
+  signatures on a touched line. A guarded declaration stays eligible for
+  impact reporting. An alias or delegator stores a
   `references` edge to its own owner's target (`arg_of` `:alias` /
   `:delegate`), never to the delegate's method, whose type is unknown.
   A Ruby `alias` with a parser-inserted missing name is ignored: it defines

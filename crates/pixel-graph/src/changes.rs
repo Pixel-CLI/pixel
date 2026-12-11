@@ -670,14 +670,15 @@ fn base_signatures(
 /// How a symbol the diff touched changed: `(change, change_basis,
 /// signature_changed)`. A modified file's symbols are judged against its
 /// base symbols when they are known; otherwise the file status stands in.
-/// `None` when the symbol did not change: its base signature is its whole
-/// definition and the diff left it equal, so the touched line belongs to
+/// `None` when both signatures are complete definitions and the diff left
+/// them equal, so the touched line belongs to
 /// another symbol that shares it (`attr_reader :a, :b` gaining `, :c`).
 fn classify(
     status: &FileStatus,
     base: Option<&HashMap<String, (String, bool)>>,
     key: &str,
     sig: &str,
+    sig_is_definition: bool,
 ) -> Option<(&'static str, &'static str, Option<bool>)> {
     let words = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
     Some(match (status, base) {
@@ -688,7 +689,7 @@ fn classify(
             None => ("added", "symbol", None),
             Some((old, definition)) => {
                 let changed = words(old) != words(sig);
-                if *definition && !changed {
+                if *definition && sig_is_definition && !changed {
                     return None;
                 }
                 ("modified", "symbol", Some(changed))
@@ -825,6 +826,18 @@ pub(crate) fn detect_diffs(
         } else {
             None
         };
+        let mut complete_signatures = HashSet::default();
+        if base
+            .as_ref()
+            .is_some_and(|base| base.values().any(|(_, complete)| *complete))
+        {
+            let mut stmt = store.conn().prepare_cached(
+                "SELECT id FROM symbols WHERE file_id = ?1 AND sig_is_definition = 1",
+            )?;
+            for id in stmt.query_map([file.id], |row| row.get::<_, i64>(0))? {
+                complete_signatures.insert(id?);
+            }
+        }
         for sym in in_file {
             let hit = match fd.status {
                 FileStatus::Deleted => true,
@@ -838,6 +851,7 @@ pub(crate) fn detect_diffs(
                 base.as_ref(),
                 &symbol_key(&sym.qualified, sym.kind.as_str()),
                 &sym.sig,
+                complete_signatures.contains(&sym.id),
             ) else {
                 continue;
             };
@@ -1489,28 +1503,40 @@ mod tests {
         let new_sig = "export function keep(n: number, m: number): number {";
         let modified = FileStatus::Modified;
         assert_eq!(
-            classify(&modified, Some(&base), "keep#function", same_sig),
+            classify(&modified, Some(&base), "keep#function", same_sig, false),
             Some(("modified", "symbol", Some(false))),
             "whitespace alone is no signature change, and the body may have changed"
         );
         assert_eq!(
-            classify(&modified, Some(&base), "keep#function", new_sig),
+            classify(&modified, Some(&base), "keep#function", new_sig, false),
             Some(("modified", "symbol", Some(true)))
         );
         assert_eq!(
-            classify(&modified, Some(&base), "fresh#function", same_sig),
+            classify(&modified, Some(&base), "fresh#function", same_sig, false),
             Some(("added", "symbol", None))
         );
         assert_eq!(
-            classify(&modified, None, "keep#function", same_sig),
+            classify(&modified, None, "keep#function", same_sig, false),
             Some(("modified", "file", None))
         );
         assert_eq!(
-            classify(&FileStatus::Added, Some(&base), "keep#function", same_sig),
+            classify(
+                &FileStatus::Added,
+                Some(&base),
+                "keep#function",
+                same_sig,
+                false
+            ),
             Some(("added", "file", None))
         );
         assert_eq!(
-            classify(&FileStatus::Deleted, Some(&base), "keep#function", same_sig),
+            classify(
+                &FileStatus::Deleted,
+                Some(&base),
+                "keep#function",
+                same_sig,
+                false
+            ),
             Some(("deleted", "file", None))
         );
     }
@@ -1526,15 +1552,21 @@ mod tests {
         )]);
         let modified = FileStatus::Modified;
         assert_eq!(
-            classify(&modified, Some(&base), "C#a#method", "attr_reader :a"),
+            classify(&modified, Some(&base), "C#a#method", "attr_reader :a", true),
             None
         );
         assert_eq!(
-            classify(&modified, Some(&base), "C#a#method", "attr_accessor :a"),
+            classify(
+                &modified,
+                Some(&base),
+                "C#a#method",
+                "attr_accessor :a",
+                true
+            ),
             Some(("modified", "symbol", Some(true)))
         );
         assert_eq!(
-            classify(&modified, Some(&base), "C#b#method", "attr_reader :b"),
+            classify(&modified, Some(&base), "C#b#method", "attr_reader :b", true),
             Some(("added", "symbol", None))
         );
     }
