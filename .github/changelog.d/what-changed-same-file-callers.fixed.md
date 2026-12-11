@@ -1,0 +1,1 @@
+**graph:** `what-changed` no longer counts callers in a changed symbol's own file toward `risk`, so a helper used throughout its own class stops turning a one-file edit into HIGH or CRITICAL (and `review-gate` into `risk-climb`). Those callers stay in `consumers`, marked `same_file: true`.
