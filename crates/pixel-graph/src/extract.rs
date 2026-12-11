@@ -20,6 +20,7 @@ pub mod js_assignments;
 pub(crate) mod ruby_associations;
 pub(crate) mod ruby_callbacks;
 pub(crate) mod ruby_generated;
+pub(crate) mod ruby_instance_blocks;
 pub(crate) mod ruby_mixins;
 pub mod ruby_routes;
 mod ruby_rspec;
@@ -498,21 +499,28 @@ fn extract_inner(lang: &'static str, content: &[u8]) -> Option<FileExtraction> {
     Some(fx)
 }
 
-/// Smallest symbol whose line range contains the call/reference site.
-fn assign_enclosing(fx: &mut FileExtraction) {
-    let best = |line: u32| -> Option<usize> {
-        let mut best: Option<(usize, u32)> = None;
-        for (i, s) in fx.symbols.iter().enumerate() {
-            if s.start_line <= line && line <= s.end_line {
-                let span = s.end_line - s.start_line;
-                if best.is_none_or(|(_, b)| span < b) {
-                    best = Some((i, span));
-                }
+/// Index of the smallest of `symbols` whose line range contains `line`, the
+/// first on a tie.
+fn smallest_containing(symbols: &[RawSymbol], line: u32) -> Option<usize> {
+    let mut best: Option<(usize, u32)> = None;
+    for (i, s) in symbols.iter().enumerate() {
+        if s.start_line <= line && line <= s.end_line {
+            let span = s.end_line - s.start_line;
+            if best.is_none_or(|(_, b)| span < b) {
+                best = Some((i, span));
             }
         }
-        best.map(|(i, _)| i)
-    };
-    for call in &mut fx.calls {
+    }
+    best.map(|(i, _)| i)
+}
+
+/// Smallest symbol whose line range contains the call/reference site.
+fn assign_enclosing(fx: &mut FileExtraction) {
+    let best = |line: u32| smallest_containing(&fx.symbols, line);
+    // A call placed by its extractor keeps its symbol: a Ruby block that runs
+    // on an instance shares its first line with the DSL call evaluated in the
+    // class body (`ruby_instance_blocks`).
+    for call in fx.calls.iter_mut().filter(|c| c.enclosing_index.is_none()) {
         call.enclosing_index = best(call.site_line);
     }
     // A reference placed by its extractor keeps its symbol: the methods one
@@ -2349,6 +2357,8 @@ fn ruby_scope_of(kind: &str) -> Option<RubyScope> {
 #[derive(Debug, Default)]
 struct RubyLocals {
     frames: Vec<RubyFrame>,
+    /// The next block opened runs on an instance (`ruby_instance_blocks`).
+    instance_block_next: bool,
 }
 
 /// One open Ruby scope: the locals it binds and how a `def` in its body is
@@ -2388,13 +2398,16 @@ impl RubyLocals {
     /// frame's `def` qualification and `self`, as a `def` in a block defines
     /// a method of the enclosing class.
     fn open(&mut self, scope: RubyScope, kind: &str, value_is_self: bool) {
+        let instance_block = std::mem::take(&mut self.instance_block_next);
         let enclosing = self.frames.last();
         let enclosing_defs = enclosing.map_or(RubyDefs::Instance, |f| f.defs);
         let enclosing_instance = enclosing.is_some_and(|f| f.instance_self);
         let enclosing_visibility =
             enclosing.map_or(ruby_generated::Visibility::Public, |f| f.visibility);
         let (defs, instance_self) = match kind {
-            "block" | "do_block" | "lambda" => (enclosing_defs, enclosing_instance),
+            "block" | "do_block" | "lambda" => {
+                (enclosing_defs, enclosing_instance || instance_block)
+            }
             "method" => (RubyDefs::Instance, true),
             // `class << self` names the class or module only where `self` is
             // one: in a `def` body it is an instance, whose own singleton the
@@ -2419,6 +2432,16 @@ impl RubyLocals {
 
     fn close(&mut self) {
         self.frames.pop();
+    }
+
+    /// Mark the block opened next as one that runs on an instance.
+    fn enter_instance_block(&mut self) {
+        self.instance_block_next = true;
+    }
+
+    /// Whether `self` is an instance in the innermost frame.
+    fn instance_self(&self) -> bool {
+        self.frames.last().is_some_and(|f| f.instance_self)
     }
 
     fn bind(&mut self, name: String) {
@@ -2489,6 +2512,7 @@ fn walk_ruby(w: &mut Walker, locals: &mut RubyLocals, node: Node, role: RubyIden
         return;
     }
     let mut pushed = false;
+    let mut walked = false;
     let scope = ruby_scope_of(node.kind());
     if let Some(scope) = scope {
         let value_is_self = node
@@ -2548,6 +2572,7 @@ fn walk_ruby(w: &mut Walker, locals: &mut RubyLocals, node: Node, role: RubyIden
             }
         }
         "call" => {
+            let instance_block = ruby_instance_blocks::open(w, locals, node);
             walk_ruby_call(w, locals, node);
             // `class_methods do ... end` defines the concern's `ClassMethods`
             // module, which the includer extends.
@@ -2556,6 +2581,10 @@ fn walk_ruby(w: &mut Walker, locals: &mut RubyLocals, node: Node, role: RubyIden
                 w.push_symbol("ClassMethods".to_string(), q, SymbolKind::Module, node);
                 w.stack.push("ClassMethods".to_string());
                 pushed = true;
+            }
+            if let Some(block) = instance_block {
+                ruby_instance_blocks::walk(w, locals, node, &block, depth);
+                walked = true;
             }
         }
         // A name read without receiver or parentheses (`target`, or the
@@ -2589,7 +2618,9 @@ fn walk_ruby(w: &mut Walker, locals: &mut RubyLocals, node: Node, role: RubyIden
         }
         _ => {}
     }
-    for (index, child) in each_child(node).into_iter().enumerate() {
+    // An instance block's DSL call has walked its own children.
+    let children = if walked { Vec::new() } else { each_child(node) };
+    for (index, child) in children.into_iter().enumerate() {
         let field = u32::try_from(index)
             .ok()
             .and_then(|index| node.field_name_for_child(index));
@@ -4089,6 +4120,115 @@ end
             .map(|call| call.callee_name.as_str())
             .collect();
         assert_eq!(names, ["shallow_call"]);
+    }
+
+    /// A test, hook or example block runs on an instance of the class whose
+    /// body declares it, so its calls belong to an instance-method symbol of
+    /// that class; the DSL call and its arguments, and every other block,
+    /// stay in the class body, even on the block's own line. The `def` that
+    /// overrides `attr_reader` drops a symbol before the blocks, whose calls
+    /// must follow their symbol's new index.
+    #[test]
+    fn ruby_instance_blocks_should_own_their_calls_while_the_class_body_keeps_its_own() {
+        let source = [
+            "class AlertTest < ActiveSupport::TestCase",
+            "  attr_reader :state",
+            "  def state",
+            "  end",
+            "  setup do",
+            "    helper",
+            "  end",
+            "  test \"shows  the\talert\" do",
+            "    helper",
+            "  end",
+            "  teardown { helper }",
+            "  test label(helper) do",
+            "  end",
+            "  helper",
+            "  scope :open, -> { helper }",
+            "  included do",
+            "    helper",
+            "  end",
+            "  def run",
+            "    test \"nested\" do",
+            "      helper",
+            "    end",
+            "  end",
+            "end",
+            "module Billing",
+            "  RSpec.describe Invoice do",
+            "    let(:invoice) { helper }",
+            "    subject { helper }",
+            "    before(:each) { helper }",
+            "    describe \"#total\" do",
+            "      it \"sums v1.2 #lines\" do",
+            "        helper",
+            "        before { helper }",
+            "        Class.new do",
+            "          def call",
+            "            helper",
+            "          end",
+            "        end",
+            "      end",
+            "    end",
+            "  end",
+            "  class << self",
+            "    it(\"singleton\") { helper }",
+            "  end",
+            "end",
+            "",
+        ]
+        .join("\n");
+        assert_eq!(
+            ruby_callers_of(&source, "helper"),
+            [
+                "AlertTest#setup block",
+                "AlertTest#test_shows_the_alert",
+                "AlertTest#teardown block",
+                "AlertTest",
+                "AlertTest",
+                "AlertTest.open",
+                "AlertTest",
+                "AlertTest#run",
+                "Billing#let :invoice",
+                "Billing#subject block",
+                "Billing#before :each",
+                "Billing#it \"sums v1_2 _lines\"",
+                "Billing#it \"sums v1_2 _lines\"",
+                "Billing#call",
+                "Billing",
+            ]
+        );
+        assert_eq!(
+            ruby_callers_of(&source, "let"),
+            ["Billing"],
+            "the DSL call shares its line with the block it passes"
+        );
+        assert_eq!(
+            ruby_callers_of(&source, "test"),
+            ["AlertTest", "AlertTest", "AlertTest#run"]
+        );
+        let extraction = extract_file("app/svc.rb", source.as_bytes()).unwrap();
+        let block = extraction
+            .symbols
+            .iter()
+            .find(|symbol| symbol.qualified == "AlertTest#test_shows_the_alert")
+            .unwrap();
+        assert_eq!(
+            (
+                block.name.as_str(),
+                block.kind,
+                block.start_line,
+                block.end_line
+            ),
+            ("test_shows_the_alert", SymbolKind::Method, 8, 10)
+        );
+        assert!(
+            extraction.symbols.iter().all(|symbol| {
+                !symbol.qualified.contains("nested") && symbol.qualified != "Billing#before block"
+            }),
+            "`test` in a `def` body and `before` in an example are calls on the instance, not the DSL"
+        );
     }
 
     #[test]

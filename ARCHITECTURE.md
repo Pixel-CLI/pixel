@@ -857,6 +857,16 @@ envelope talks to the daemon socket directly.
   `:delegate`), never to the delegate's method, whose type is unknown.
   A Ruby `alias` with a parser-inserted missing name is ignored: it defines
   no method and cannot take ownership of an earlier declaration's reference.
+- A Ruby block that a class-body DSL runs on an instance (ActiveSupport's
+  `test "x" do`, `setup`, `teardown`; RSpec's `it`, `specify`, `example`,
+  `before`, `after`, `around`, `let`, `let!`, `subject`, `subject!`) is an
+  instance-method symbol of the class spanning the DSL call
+  (`Klass#test_x`, `Klass#before block`, `Klass#let :user`;
+  `pixel-graph/src/extract/ruby_instance_blocks.rs`) and encloses the
+  block's calls and references, so every resolver path decides them from
+  an instance's `self`. The DSL call and its arguments keep the class, even
+  on the block's line; other blocks (`included do`, `class_methods do`,
+  `scope` lambdas) keep `self` the class.
 - Ruby ancestors are stored as declared, in the graph's `ruby_mixins` table
   (owner, `superclass`/`include`/`prepend`/`extend`, `included:`-prefixed
   inside a concern's `included do`, the constant as written, its line;

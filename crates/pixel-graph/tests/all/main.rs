@@ -28,6 +28,7 @@ mod ruby_bare_calls;
 mod ruby_callbacks;
 mod ruby_constant_receivers;
 mod ruby_generated_methods;
+mod ruby_instance_blocks;
 mod ruby_projects;
 mod ruby_rspec_described_class;
 mod ruby_source_switch;

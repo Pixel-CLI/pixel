@@ -224,7 +224,11 @@ pub const EXTRACTOR_VERSION_KEY: &str = "extractor_version";
 ///    declaration's, so a name added to the line changes no other; it
 ///    carries the accessor's visibility (`private attr_reader :a`) (#1530).
 /// 42: store whether an accessor signature fully describes a standalone declaration (#1530).
-pub const EXTRACTOR_VERSION: &str = "42";
+/// 43: a Ruby block a class-body DSL runs on an instance (`test "x" do`,
+///    `setup`, `teardown`, RSpec's `it`, `before`, `let`, `subject`…) is an
+///    instance-method symbol of the class (`Klass#test_x`) that encloses the
+///    block's calls, so they reach the class's instance methods (#1531).
+pub const EXTRACTOR_VERSION: &str = "43";
 
 /// True iff the graph's rows were written by the current extractor, from
 /// the Rust and Ruby sources the switches ask for now
