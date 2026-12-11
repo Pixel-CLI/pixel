@@ -469,6 +469,7 @@ mod tests {
                 kind: EdgeKind::Calls,
                 tier: Tier::Exact,
                 site_line: 1,
+                site_byte: None,
                 receiver: None,
                 callee: None,
             })
@@ -483,6 +484,7 @@ mod tests {
                 kind: EdgeKind::References,
                 tier: Tier::Probable,
                 site_line: 1,
+                site_byte: None,
                 receiver: Some("on".to_string()),
                 callee: None,
             })
@@ -590,6 +592,7 @@ mod tests {
                 kind: EdgeKind::References,
                 tier: Tier::Probable,
                 site_line: 12,
+                site_byte: None,
                 receiver: Some("on".to_string()),
                 callee: None,
             })
@@ -823,6 +826,7 @@ mod tests {
                     kind: EdgeKind::Calls,
                     tier,
                     site_line: line as u32 + 1,
+                    site_byte: None,
                     receiver: None,
                     callee: None,
                 })

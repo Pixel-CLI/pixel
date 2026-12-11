@@ -86,6 +86,7 @@ struct Site {
     /// Repo-relative path.
     path: String,
     line: u32,
+    site_byte: Option<u32>,
     kind: SiteKind,
     /// For `Import`: the import's spec text, used to find the right
     /// statement when a file has several, and the path it resolved, which
@@ -130,6 +131,7 @@ pub fn plan(
     let mut sites: Vec<Site> = vec![Site {
         path: def_path.clone(),
         line: sym.start_line,
+        site_byte: None,
         kind: SiteKind::Definition,
         spec: None,
     }];
@@ -162,6 +164,7 @@ pub fn plan(
             sites.push(Site {
                 path: path.clone(),
                 line: edge.site_line,
+                site_byte: edge.site_byte,
                 kind: site_kind,
                 spec: None,
             });
@@ -181,6 +184,7 @@ pub fn plan(
         sites.push(Site {
             path: path.clone(),
             line: 0, // located by spec text, not a stored line
+            site_byte: None,
             kind: SiteKind::Import,
             spec: Some((import.spec, import.path)),
         });
@@ -343,10 +347,43 @@ fn verify_site(
                 edits.push(edit_of(node, site));
             }
         }
+        SiteKind::Call if let Some(byte) = site.site_byte => {
+            let start = byte as usize;
+            let end = start + sym.name.len();
+            let found = tree
+                .root_node()
+                .named_descendant_for_byte_range(start, end)
+                .filter(|node| {
+                    node.start_byte() == start
+                        && node.end_byte() == end
+                        && is_identifier_named(*node, &sym.name, content)
+                        && !in_text_node(*node)
+                        && extract::ruby_callee_token(*node)
+                });
+            if let Some(node) = found {
+                edits.push(edit_of(node, site));
+            } else {
+                skip(
+                    plan,
+                    "callee no longer matches the stored byte offset (stale graph?)",
+                );
+            }
+        }
         _ => {
             let candidates = identifier_nodes_on_line(tree, content, site.line, &sym.name);
             let chosen = match site.kind {
                 SiteKind::Definition => pick_definition(&candidates),
+                // Older and hybrid-only Ruby edges may know just the line.
+                SiteKind::Call
+                    if candidates.len() > 1
+                        && extract::lang_of_file(path, content) == Some("ruby") =>
+                {
+                    skip(
+                        plan,
+                        "several Ruby identifiers match this call without a stored byte offset",
+                    );
+                    return;
+                }
                 SiteKind::Call => pick_callee(&candidates),
                 SiteKind::Reference => pick_reference(&candidates),
                 SiteKind::Import => unreachable!(),
@@ -367,7 +404,9 @@ fn verify_site(
 
 fn edit_of(node: Node, site: &Site) -> RenameEdit {
     RenameEdit {
-        line: site.line,
+        line: site
+            .site_byte
+            .map_or(site.line, |_| extract::line_start(node)),
         start_byte: node.start_byte(),
         end_byte: node.end_byte(),
         kind: site.kind,

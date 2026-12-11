@@ -215,11 +215,11 @@ pub fn apply_in(store: &GraphStore, rows: &RustRows, scope: Scope<'_>) -> Result
         store.insert_edge(edge)?;
     }
     for u in &rows.unresolved {
-        store.insert_unresolved_call(
+        store.insert_unresolved_at(
             u.file_id,
             &u.name,
             u.enclosing,
-            u.site_line,
+            (u.site_line, u.site_byte),
             u.receiver.as_deref(),
             u.kind,
         )?;
@@ -414,6 +414,7 @@ pub struct RustRows {
 /// One `unresolved_calls` row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Unresolved {
+    pub site_byte: Option<u32>,
     pub file_id: i64,
     pub name: String,
     pub enclosing: Option<i64>,
@@ -830,6 +831,7 @@ pub fn rust_rows_in(
                     name: callee,
                     enclosing: src,
                     site_line: edge.line,
+                    site_byte: None,
                     receiver,
                     kind: unresolved_kind(kind),
                 });
@@ -854,6 +856,7 @@ pub fn rust_rows_in(
                 Tier::Probable
             },
             site_line: edge.line,
+            site_byte: None,
             receiver: if kind == EdgeKind::Calls {
                 receiver
             } else {

@@ -106,6 +106,7 @@ pub fn compare(
                     kind: crate::store::EdgeKind::Calls,
                     tier: crate::store::Tier::Exact,
                     site_line: r.get(2)?,
+                    site_byte: None,
                     receiver: None,
                     callee: None,
                 })

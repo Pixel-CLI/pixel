@@ -296,6 +296,7 @@ mod tests {
                     kind: EdgeKind::Calls,
                     tier: Tier::Exact,
                     site_line: 2,
+                    site_byte: None,
                     receiver: None,
                     callee: None,
                 })

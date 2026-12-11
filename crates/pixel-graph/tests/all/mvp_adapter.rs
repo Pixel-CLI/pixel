@@ -170,6 +170,7 @@ fn path_join_is_left_unresolved_where_the_name_only_resolver_links_a_repo_join()
         "{rows:?}"
     );
     assert!(rows.unresolved.contains(&Unresolved {
+        site_byte: None,
         file_id: file_id(&store, "src/lib.rs"),
         name: "join".to_string(),
         enclosing: Some(run),

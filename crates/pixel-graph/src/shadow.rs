@@ -236,6 +236,7 @@ pub fn compare(store: &GraphStore, rows: &RustRows, examples: usize) -> Result<S
                 kind: EdgeKind::parse(&r.get::<_, String>(2)?),
                 tier: Tier::parse(&r.get::<_, String>(3)?),
                 site_line: r.get(4)?,
+                site_byte: None,
                 receiver: r.get(5)?,
                 callee: r.get(6)?,
             })
@@ -382,6 +383,7 @@ mod tests {
             kind: EdgeKind::Calls,
             tier: Tier::Exact,
             site_line: line,
+            site_byte: None,
             receiver: None,
             callee: None,
         }

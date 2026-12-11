@@ -698,6 +698,7 @@ mod tests {
                     kind: EdgeKind::Calls,
                     tier,
                     site_line: u32::try_from(10 * from + 3).unwrap(),
+                    site_byte: None,
                     receiver: None,
                     callee: None,
                 })
@@ -888,6 +889,7 @@ mod tests {
                 kind: EdgeKind::HasMethod,
                 tier: Tier::Exact,
                 site_line: 3,
+                site_byte: None,
                 receiver: None,
                 callee: None,
             })
@@ -1179,6 +1181,7 @@ mod tests {
                 kind: EdgeKind::Calls,
                 tier: Tier::Exact,
                 site_line: 3,
+                site_byte: None,
                 receiver: None,
                 callee: None,
             })
@@ -1190,6 +1193,7 @@ mod tests {
                 kind: EdgeKind::Calls,
                 tier: Tier::Exact,
                 site_line: 9,
+                site_byte: None,
                 receiver: None,
                 callee: None,
             })
