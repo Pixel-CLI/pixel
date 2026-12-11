@@ -204,7 +204,10 @@ pub const EXTRACTOR_VERSION_KEY: &str = "extractor_version";
 ///    `arg_of` and is decided as the call `object.name()`.
 /// 36: a bare TS/JS import resolves through the nearest `tsconfig.json`'s
 ///    `paths` and `baseUrl` (`@/lib/x`), so its names bind at T1 (#1513).
-pub const EXTRACTOR_VERSION: &str = "36";
+/// 37: a bare TS/JS import resolves through a local package's `exports`,
+///    else its `types`, `module` or `main` entry (`@acme/shared/server`)
+///    (#1514).
+pub const EXTRACTOR_VERSION: &str = "37";
 
 /// True iff the graph's rows were written by the current extractor, from
 /// the Rust and Ruby sources the switches ask for now
@@ -422,16 +425,17 @@ pub fn indexability(root: &Path, rel: &str) -> Indexability {
 }
 
 /// True iff the graph walks read `rel`: a file of a supported language, a
-/// binstub whose shebang [`lang_of_file`] reads, a `Gemfile.lock` or a
-/// `tsconfig*.json` ([`js_projects::is_manifest`]). The
+/// binstub whose shebang [`lang_of_file`] reads, a `Gemfile.lock`, a
+/// `tsconfig*.json` or a `package.json` ([`js_projects::is_manifest`]). The
 /// build, the freshness walks and [`indexability`] all filter through it, so
 /// they see one file set; a binstub that is not Ruby is walked and hashed,
 /// then extraction drops it, as it drops a generated blob. A lockfile is
 /// never extracted either, but it decides which `require`s name an external
 /// gem, so it is hashed into the freshness signature: a lockfile edited
 /// while no watcher ran makes the graph stale, and the delta that applies it
-/// re-resolves every Ruby import. A `tsconfig*.json` is hashed the same way
-/// for the TS/JS imports its `paths` and `baseUrl` bind.
+/// re-resolves every Ruby import. A `tsconfig*.json` and a `package.json`
+/// are hashed the same way for the TS/JS imports their `paths`, `baseUrl`,
+/// `name`, `exports` and dependencies bind.
 fn is_graph_candidate(rel: &str) -> bool {
     lang_of(rel).is_some()
         || is_binstub_candidate(rel)
@@ -1936,7 +1940,8 @@ fn write_rows_in(
     let ruby_inputs = files.iter().any(|&(rel, _)| {
         ruby_projects::is_manifest(rel) || lang_of(rel) == Some("ruby") || is_binstub_candidate(rel)
     });
-    // A `tsconfig*.json` can rebind any TS/JS import of its tree.
+    // A `tsconfig*.json` or a `package.json` can rebind any TS/JS import
+    // of its tree.
     let script_inputs = files.iter().any(|&(rel, _)| js_projects::is_manifest(rel));
     if paths_changed || ruby_inputs || script_inputs {
         let paths: Vec<String> = store.files()?.into_iter().map(|f| f.path).collect();

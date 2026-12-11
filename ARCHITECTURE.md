@@ -867,9 +867,14 @@ envelope talks to the daemon socket directly.
   merged in: `compilerOptions.paths` (exact pattern first, then the longest
   wildcard prefix, targets in order), then `baseUrl`. A nearest config that
   exists but cannot be read resolves nothing rather than letting an
-  ancestor's answer; packages and `jsconfig.json` stay unresolved. The
-  configs are read from disk at each build and update. Every
-  `tsconfig*.json` (`is_manifest`) is, like a `Gemfile.lock`, never stored
+  ancestor's answer; `jsconfig.json` stays unresolved. A specifier no alias
+  maps then names a local package (`package.json` `name`, unique in the
+  tree) only when the importer reaches it: from inside it, through a
+  `workspace:`/`file:`/`link:` dependency above the importer, or as a
+  `workspaces` member; two existing `exports` or entry targets that differ
+  leave it unresolved. The manifests are read from disk at each build and
+  update. Every `tsconfig*.json` and `package.json` (`is_manifest`) is, like
+  a `Gemfile.lock`, never stored
   as a graph file but hashed into the freshness signature
   (`is_graph_candidate`), and an update carrying one re-resolves every TS/JS
   import; a config reached through `extends` under another name is read but
