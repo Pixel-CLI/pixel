@@ -22,6 +22,7 @@ pub(crate) mod ruby_callbacks;
 pub(crate) mod ruby_generated;
 pub(crate) mod ruby_mixins;
 pub mod ruby_routes;
+mod ruby_rspec;
 
 pub use ruby_mixins::RawMixin;
 
@@ -2579,7 +2580,7 @@ fn walk_ruby(w: &mut Walker, locals: &mut RubyLocals, node: Node, role: RubyIden
 fn walk_ruby_call(w: &mut Walker, locals: &mut RubyLocals, node: Node) {
     let mut callee_name: Option<String> = None;
     if let Some(name) = field_text(w, node, "method") {
-        let recv = ruby_receiver(w, node);
+        let recv = ruby_receiver(w, locals, node);
         callee_name = Some(name.clone());
         // `module_function()` and `public()` set the mode as the
         // bare words do; with arguments they only touch the methods
@@ -2647,17 +2648,32 @@ fn ruby_assigned_through(call: Node) -> Option<&'static str> {
 /// Preserve receiver text except AST-confirmed constant factories/configurators.
 /// Arguments cannot change which constant `Foo.new(args)` or `Job.set(args)`
 /// names; keeping `Foo.new` / `Job.set` also survives stored-call replay.
-fn ruby_receiver(w: &Walker, call: Node) -> Option<String> {
+/// RSpec's `described_class` (not a local) is recorded as the constant its
+/// example group names ([`ruby_rspec::described_class`]).
+fn ruby_receiver(w: &Walker, locals: &RubyLocals, call: Node) -> Option<String> {
     let receiver = call.child_by_field_name("receiver")?;
     if receiver.kind() == "call"
         && let Some(method) = field_text(w, receiver, "method")
         && matches!(method.as_str(), "new" | "set")
         && let Some(owner) = receiver.child_by_field_name("receiver")
-        && matches!(owner.kind(), "constant" | "scope_resolution")
     {
-        return Some(format!("{}.{method}", w.text(owner)));
+        if matches!(owner.kind(), "constant" | "scope_resolution") {
+            return Some(format!("{}.{method}", w.text(owner)));
+        }
+        if let Some(described) = described_class(w, locals, owner) {
+            return Some(format!("{described}.{method}"));
+        }
     }
-    Some(w.text(receiver))
+    described_class(w, locals, receiver).or_else(|| Some(w.text(receiver)))
+}
+
+/// The constant `node` names when it is RSpec's bare `described_class`.
+fn described_class(w: &Walker, locals: &RubyLocals, node: Node) -> Option<String> {
+    (node.kind() == "identifier"
+        && w.text(node) == "described_class"
+        && !locals.is_local("described_class"))
+    .then(|| ruby_rspec::described_class(w, node))
+    .flatten()
 }
 
 /// What `resolve_import` resolves for a Ruby load of `spec` through

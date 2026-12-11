@@ -214,7 +214,12 @@ pub const EXTRACTOR_VERSION_KEY: &str = "extractor_version";
 /// 39: `Klass.call` / `Klass.call!` on a class whose chain includes the
 ///    `interactor` gem's `Interactor` or `Interactor::Organizer` links
 ///    `Klass#call` at `Probable`, as Rails job dispatch does (#1533).
-pub const EXTRACTOR_VERSION: &str = "39";
+/// 40: a Ruby call on RSpec's `described_class` records, as its receiver,
+///    the constant its example group names (`described_class.new(1).total`
+///    is `Billing::Invoice.new`), so it links that class's method; a
+///    `*_spec.*` file is a test file, whose string concepts are skipped
+///    (#1532).
+pub const EXTRACTOR_VERSION: &str = "40";
 
 /// True iff the graph's rows were written by the current extractor, from
 /// the Rust and Ruby sources the switches ask for now
