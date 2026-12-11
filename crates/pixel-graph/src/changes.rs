@@ -904,7 +904,7 @@ pub(crate) fn detect_diffs(
             uncovered
                 .unanchored
                 .iter()
-                .map(|symbol| symbol.name.as_str()),
+                .map(|(symbol, _)| symbol.name.as_str()),
         )
         .collect();
     let mut lower_bound_names = Vec::new();
