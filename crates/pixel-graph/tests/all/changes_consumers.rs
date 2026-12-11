@@ -439,3 +439,112 @@ fn unresolved_same_name_sites_raise_risk_note_and_envelope_together() {
     assert_eq!(bounded.envelope.unresolved_same_name, 1);
     let _ = std::fs::remove_dir_all(root);
 }
+
+/// `total` calls `pick`, a reader of the multi-name declaration on line 2.
+fn order_v1() -> String {
+    [
+        "class Order",
+        "  attr_reader :pick, :params, :headers",
+        "",
+        "  def total",
+        "    pick",
+        "  end",
+        "end",
+        "",
+    ]
+    .join("\n")
+}
+
+fn ruby_repo(name: &str) -> tempfile::TempDir {
+    let root_dir = tmpdir(name);
+    let root = root_dir.path();
+    std::fs::create_dir_all(root.join("app")).unwrap();
+    std::fs::write(root.join("app/order.rb"), order_v1()).unwrap();
+    git(root, &["init", "-q"]);
+    git(root, &["add", "."]);
+    git(root, &["commit", "-qm", "baseline"]);
+    root_dir
+}
+
+fn method_changes(r: &ChangesReport) -> Vec<(String, String, Option<bool>)> {
+    let mut got: Vec<_> = r
+        .symbols
+        .iter()
+        .filter(|s| s.uid.ends_with("#method"))
+        .map(|s| (s.name.clone(), s.change.clone(), s.signature_changed))
+        .collect();
+    got.sort();
+    got
+}
+
+/// Appending a name to an `attr_reader` line adds that reader and changes
+/// no other: `pick` keeps its definition, so `total`, which calls it, is no
+/// consumer of the change and the risk stays where the new reader puts it.
+#[test]
+fn a_name_appended_to_an_attr_reader_line_is_the_only_change() {
+    let root_dir = ruby_repo("attr-append");
+    let root = root_dir.path();
+    std::fs::write(
+        root.join("app/order.rb"),
+        order_v1().replace(":params, :headers", ":params, :headers, :token"),
+    )
+    .unwrap();
+    let r = report(root, Some("HEAD"));
+    assert_eq!(method_changes(&r), [("token".into(), "added".into(), None)]);
+    assert_eq!(r.consumers, Vec::<Consumer>::new());
+    assert_eq!(r.risk, "LOW");
+    assert!(r.unanchored.is_empty(), "{:?}", r.unanchored);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// Turning a reader into an accessor changes what every name on the line
+/// defines: each reader is modified with its signature, and keeps its
+/// callers as consumers.
+#[test]
+fn an_attr_reader_turned_accessor_modifies_every_name() {
+    let root_dir = ruby_repo("attr-kind");
+    let root = root_dir.path();
+    std::fs::write(
+        root.join("app/order.rb"),
+        order_v1().replace("attr_reader :pick", "attr_accessor :pick"),
+    )
+    .unwrap();
+    let r = report(root, Some("HEAD"));
+    assert_eq!(
+        method_changes(&r),
+        [
+            ("headers".into(), "modified".into(), Some(true)),
+            ("headers=".into(), "added".into(), None),
+            ("params".into(), "modified".into(), Some(true)),
+            ("params=".into(), "added".into(), None),
+            ("pick".into(), "modified".into(), Some(true)),
+            ("pick=".into(), "added".into(), None),
+        ]
+    );
+    assert_eq!(
+        r.consumers
+            .iter()
+            .map(|c| c.of.as_str())
+            .collect::<Vec<_>>(),
+        ["app/order.rb#Order#pick#method"]
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// Reordering the names changes no definition: no reader is reported, so
+/// none brings its callers in.
+#[test]
+fn reordered_attr_reader_names_change_nothing() {
+    let root_dir = ruby_repo("attr-reorder");
+    let root = root_dir.path();
+    std::fs::write(
+        root.join("app/order.rb"),
+        order_v1().replace(":pick, :params, :headers", ":headers, :pick, :params"),
+    )
+    .unwrap();
+    let r = report(root, Some("HEAD"));
+    assert_eq!(method_changes(&r), []);
+    assert_eq!(r.consumers, Vec::<Consumer>::new());
+    assert_eq!(r.risk, "LOW");
+    let _ = std::fs::remove_dir_all(root);
+}
