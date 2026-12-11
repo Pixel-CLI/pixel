@@ -212,3 +212,44 @@ fn a_package_type_should_not_take_a_same_named_class_and_an_alias_should_reach_i
         boot(&format!("after an update of {path}"));
     }
 }
+
+const BARREL: &str = "export { UserService } from './user.service';\n";
+const BILLING: &str = "\
+import { UserService } from './user';
+
+export class Billing {
+  constructor(private readonly users: UserService) {}
+
+  charge(): void {
+    this.users.findById('me');
+  }
+}
+";
+
+#[test]
+fn a_type_imported_through_a_barrel_should_still_reach_its_class() {
+    let root = tempfile::tempdir().unwrap();
+    let src = root.path().join("src");
+    fs::create_dir_all(src.join("user")).unwrap();
+    fs::write(src.join("user/user.service.ts"), USERS).unwrap();
+    fs::write(src.join("user/index.ts"), BARREL).unwrap();
+    // A second `findById` keeps the method name alone ambiguous.
+    fs::write(src.join("orders.ts"), ORDERS).unwrap();
+    fs::write(src.join("billing.ts"), BILLING).unwrap();
+    let db = root.path().join(".pixel/graph.db");
+    fs::create_dir_all(db.parent().unwrap()).unwrap();
+    build_graph(root.path(), &db).unwrap();
+    let edges: Vec<_> = call_edges(&GraphStore::open(&db).unwrap())
+        .into_iter()
+        .filter(|e| e.0 == "Billing.charge")
+        .collect();
+    assert_eq!(
+        edges,
+        vec![(
+            "Billing.charge".to_string(),
+            "src/user/user.service.ts".to_string(),
+            "UserService.findById".to_string(),
+            Tier::Probable,
+        )]
+    );
+}

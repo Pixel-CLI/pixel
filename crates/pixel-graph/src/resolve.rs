@@ -948,8 +948,12 @@ impl ResolveIndex {
         // `import_tier` answers only `Exact`: a `Probable` here is T2.
         let class = match self.decide_raw(caller_file_id, ty, site_line) {
             Decision::Exact(class) => class,
+            // A binding that resolved to a file (a barrel re-export) is not a package's.
             Decision::Probable(class)
-                if !self.bound.contains(&(caller_file_id, ty.to_string())) =>
+                if !self.bound.contains(&(caller_file_id, ty.to_string()))
+                    || self
+                        .import_bindings
+                        .contains_key(&(caller_file_id, ty.to_string())) =>
             {
                 class
             }
