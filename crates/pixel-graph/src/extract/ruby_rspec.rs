@@ -15,6 +15,7 @@
 
 use tree_sitter::Node;
 
+use super::ruby_generated::literal_name;
 use super::ruby_mixins::constant_text;
 use super::{Walker, each_child, field_text};
 
@@ -44,10 +45,11 @@ const SHARED_METHODS: &[&str] = &["shared_examples", "shared_examples_for", "sha
 /// constant would then resolve in another lexical scope than the one the
 /// group's argument was evaluated in.
 pub(super) fn described_class(w: &Walker, node: Node) -> Option<String> {
+    let mut candidate = None;
     let mut current = node.parent();
     while let Some(n) = current {
         match n.kind() {
-            "class" | "module" | "singleton_class" => return None,
+            "class" | "module" | "singleton_class" => break,
             "block" | "do_block" => {
                 if redefines(w, n) {
                     return None;
@@ -60,11 +62,12 @@ pub(super) fn described_class(w: &Walker, node: Node) -> Option<String> {
                     if SHARED_METHODS.contains(&method.as_str()) {
                         return None;
                     }
-                    if GROUP_METHODS.contains(&method.as_str()) {
+                    if candidate.is_none() && GROUP_METHODS.contains(&method.as_str()) {
                         match first_description(call) {
                             None => {}
                             Some(arg) if matches!(arg.kind(), "string" | "chained_string") => {}
-                            Some(arg) => return constant_text(w, arg),
+                            // Outer groups can still supply an inherited helper override.
+                            Some(arg) => candidate = Some(constant_text(w, arg)?),
                         }
                     }
                 }
@@ -73,7 +76,7 @@ pub(super) fn described_class(w: &Walker, node: Node) -> Option<String> {
         }
         current = n.parent();
     }
-    None
+    candidate
 }
 
 /// True iff a statement of `block`'s body redefines `described_class`: a
@@ -92,8 +95,14 @@ fn redefines(w: &Walker, block: Node) -> bool {
                     })
                     && statement
                         .child_by_field_name("arguments")
-                        .and_then(|args| each_child(args).into_iter().find(Node::is_named))
-                        .is_some_and(|arg| w.text(arg) == ":described_class")
+                        .and_then(|args| {
+                            each_child(args)
+                                .into_iter()
+                                .find(|n| n.is_named() && n.kind() != "comment")
+                        })
+                        .and_then(|arg| literal_name(w, arg))
+                        .as_deref()
+                        == Some("described_class")
             }
             _ => false,
         })
@@ -185,6 +194,41 @@ mod tests {
                 (13, "Billing::Invoice.set"),
                 (17, "Ledger"),
                 (20, "described_class"),
+            ])
+        );
+    }
+
+    #[test]
+    fn inherited_and_string_named_helpers_should_prevent_false_class_edges() {
+        let source = [
+            "module Billing",
+            "  RSpec.describe Invoice do",
+            "    let(:described_class) { Fake }",
+            "    describe Ledger do",
+            "      it { described_class.total }",
+            "    end",
+            "  end",
+            "  RSpec.describe Invoice do",
+            "    subject('described_class') { Fake }",
+            "    it { described_class.total }",
+            "  end",
+            "  RSpec.describe Invoice do",
+            "    let(\"described_class\") { Fake }",
+            "    it { described_class.total }",
+            "  end",
+            "  RSpec.describe Ledger do",
+            "    it { described_class.total }",
+            "  end",
+            "end",
+        ]
+        .join("\n");
+        assert_eq!(
+            receivers(&source, "total"),
+            want(&[
+                (5, "described_class"),
+                (10, "described_class"),
+                (14, "described_class"),
+                (17, "Ledger"),
             ])
         );
     }
