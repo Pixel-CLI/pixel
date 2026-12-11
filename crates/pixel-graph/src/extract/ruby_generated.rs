@@ -33,6 +33,36 @@ pub(crate) const ALIAS_REFERENCE: &str = ":alias";
 /// `arg_of` of a delegator's reference to its `to:` method.
 pub(crate) const DELEGATE_REFERENCE: &str = ":delegate";
 
+/// A Ruby method's visibility, as `public`, `private` and `protected` set it.
+/// <https://docs.ruby-lang.org/en/master/Module.html#method-i-private>
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Visibility {
+    Public,
+    Private,
+    Protected,
+}
+
+impl Visibility {
+    pub(super) fn from_word(word: &str) -> Option<Self> {
+        match word {
+            "public" => Some(Self::Public),
+            "private" => Some(Self::Private),
+            "protected" => Some(Self::Protected),
+            _ => None,
+        }
+    }
+
+    /// An accessor's signature with this visibility: `private attr_reader
+    /// :a`, or the declaration alone when public.
+    fn sign(self, declaration: &str) -> String {
+        match self {
+            Self::Public => declaration.to_string(),
+            Self::Private => format!("private {declaration}"),
+            Self::Protected => format!("protected {declaration}"),
+        }
+    }
+}
+
 /// The generated method names a declaring `call` defines, with the method it
 /// forwards to on the same owner, if any.
 struct Generated {
@@ -52,12 +82,20 @@ struct Generated {
 
 /// Record the methods a receiver-less declaration `call` of `method` defines
 /// in the current class or module body. `defs` is how a `def` written at that
-/// point is qualified, which an accessor follows. True iff it generated at
-/// least one method.
-pub(super) fn walk_declaration(w: &mut Walker, call: Node, method: &str, defs: RubyDefs) -> bool {
+/// point is qualified, which an accessor follows, and `section` the
+/// visibility the bare words before it set, which an inline `private
+/// attr_reader :a` overrides. True iff it generated at least one method.
+pub(super) fn walk_declaration(
+    w: &mut Walker,
+    call: Node,
+    method: &str,
+    defs: RubyDefs,
+    section: Visibility,
+) -> bool {
     if w.stack.is_empty() || !in_owner_body(call) {
         return false;
     }
+    let visibility = inline_visibility(w, call).unwrap_or(section);
     let Some(args) = call.child_by_field_name("arguments") else {
         return false;
     };
@@ -66,9 +104,9 @@ pub(super) fn walk_declaration(w: &mut Walker, call: Node, method: &str, defs: R
         RubyDefs::Singleton => '.',
     };
     let generated = match method {
-        "attr_reader" => accessors(w, args, method, instance, &[""]),
-        "attr_writer" => accessors(w, args, method, instance, &["="]),
-        "attr_accessor" => accessors(w, args, method, instance, &["", "="]),
+        "attr_reader" => accessors(w, args, method, visibility, instance, &[""]),
+        "attr_writer" => accessors(w, args, method, visibility, instance, &["="]),
+        "attr_accessor" => accessors(w, args, method, visibility, instance, &["", "="]),
         "alias_method" => alias_method(w, args, instance),
         "delegate" => delegate(w, args, instance),
         // A scope is a class method of the model, whatever the frame.
@@ -108,6 +146,65 @@ pub(super) fn walk_alias_keyword(w: &mut Walker, node: Node, defs: RubyDefs) {
     );
 }
 
+/// The visibility of a receiver-less `private`/`protected`/`public` call
+/// whose argument `call` is: `private attr_reader :a` makes `a` private
+/// whatever the section says.
+fn inline_visibility(w: &Walker, call: Node) -> Option<Visibility> {
+    let wrapper = call
+        .parent()
+        .filter(|p| p.kind() == "argument_list")?
+        .parent()?;
+    if wrapper.kind() != "call" || wrapper.child_by_field_name("receiver").is_some() {
+        return None;
+    }
+    Visibility::from_word(&field_text(w, wrapper, "method")?)
+}
+
+/// `private :a, :b` (or `protected`, `public`) in an owner body: Ruby sets
+/// the visibility of the methods already defined under those names, so the
+/// accessors among them take it into their signature. A name defined by a
+/// `def` keeps its signature: visibility in `def` signatures is #1549's.
+pub(super) fn walk_visibility_call(w: &mut Walker, call: Node, method: &str, defs: RubyDefs) {
+    let Some(visibility) = Visibility::from_word(method) else {
+        return;
+    };
+    if w.stack.is_empty() || !in_owner_body(call) {
+        return;
+    }
+    let Some(args) = call.child_by_field_name("arguments") else {
+        return;
+    };
+    let separator = match defs {
+        RubyDefs::Instance => '#',
+        RubyDefs::Singleton => '.',
+    };
+    let owner = w.stack.join("::");
+    for arg in positional(args) {
+        let Some(name) = literal_name(w, arg) else {
+            continue;
+        };
+        let qualified = format!("{owner}{separator}{name}");
+        let Some(symbol) = w
+            .symbols
+            .iter_mut()
+            .rev()
+            .find(|s| s.qualified == qualified && s.kind == SymbolKind::Method)
+        else {
+            continue;
+        };
+        if !symbol.sig_is_definition {
+            continue;
+        }
+        let declaration = symbol
+            .sig
+            .strip_prefix("private ")
+            .or_else(|| symbol.sig.strip_prefix("protected "))
+            .unwrap_or(&symbol.sig)
+            .to_string();
+        symbol.sig = visibility.sign(&declaration);
+    }
+}
+
 /// True iff `node` sits in a class, module or `class << self` body, directly
 /// or through blocks (`included do`), not in a method body.
 fn in_owner_body(node: Node) -> bool {
@@ -122,12 +219,14 @@ fn in_owner_body(node: Node) -> bool {
 }
 
 /// The accessors `method` (`attr_reader`, ...) defines. Each one's signature
-/// is `method` and its own name only: the kind and the name are the whole
-/// definition, so a name added to the line changes no other name's.
+/// is its visibility, `method` and its own name only: together they are the
+/// whole definition, so a name added to the line changes no other name's,
+/// and making the accessor private changes its own.
 fn accessors(
     w: &Walker,
     args: Node,
     method: &str,
+    visibility: Visibility,
     separator: char,
     suffixes: &[&str],
 ) -> Option<Generated> {
@@ -137,7 +236,7 @@ fn accessors(
         if let Some(name) = literal_name(w, arg) {
             for suffix in suffixes {
                 names.push(format!("{name}{suffix}"));
-                sigs.push(format!("{method} :{name}"));
+                sigs.push(visibility.sign(&format!("{method} :{name}")));
             }
         }
     }
