@@ -437,17 +437,25 @@ fn base_blob(runner: &GitRunner, base_ref: Option<&str>, rel: &str) -> Option<Ve
     }
 }
 
-/// Cut `changes` down to `cap`, returning how many there were when it had
-/// to. `None` means the list is whole — and a list of exactly `cap` entries
-/// is whole, since nothing was dropped to reach that length. Separated from
-/// the scan so the boundary is stated once and can be read on its own: it
-/// decides whether the report calls itself a lower bound.
-fn truncate_to_cap(changes: &mut Vec<UncoveredChange>, cap: usize) -> Option<usize> {
-    let total = changes.len();
-    (total > cap).then(|| {
-        changes.truncate(cap);
-        total
-    })
+/// Keep the first ranges in report order and count the rest without
+/// allocating their paths.
+#[derive(Default)]
+struct UncoveredRanges {
+    entries: Vec<UncoveredChange>,
+    total: usize,
+}
+
+impl UncoveredRanges {
+    fn record(&mut self, entry: impl FnOnce() -> UncoveredChange) {
+        self.total += 1;
+        if self.entries.len() < UNCOVERED_CAP {
+            self.entries.push(entry());
+        }
+    }
+
+    fn truncated_total(&self) -> Option<usize> {
+        (self.total > self.entries.len()).then_some(self.total)
+    }
 }
 
 /// What the change touches that no symbol covers.
@@ -473,7 +481,7 @@ fn scan_uncovered<'diff>(
     base_ref: Option<&str>,
     file_diffs: &'diff [FileDiff],
 ) -> Result<Uncovered<'diff>, BoxError> {
-    let mut changes: Vec<UncoveredChange> = Vec::new();
+    let mut changes = UncoveredRanges::default();
     let mut unanchored = Vec::new();
     let mut seen_uids: BTreeSet<String> = BTreeSet::new();
     let mut notes: Vec<String> = Vec::new();
@@ -483,7 +491,7 @@ fn scan_uncovered<'diff>(
 
     for fd in file_diffs {
         if !fd.text {
-            changes.push(UncoveredChange {
+            changes.record(|| UncoveredChange {
                 path: fd.path.clone(),
                 motif: UncoveredMotif::NonTextChange,
                 old_lines: None,
@@ -493,7 +501,7 @@ fn scan_uncovered<'diff>(
         }
 
         // --- new side: the graph's own coordinates.
-        if fd.status != FileStatus::Deleted {
+        if !fd.added_ranges.is_empty() {
             match store.file_by_path(&fd.path)? {
                 Some(file) => {
                     let spans: Vec<(u32, u32)> = store
@@ -503,7 +511,7 @@ fn scan_uncovered<'diff>(
                         .collect();
                     for &(start, end) in &fd.added_ranges {
                         for (a, b) in residues(start, end, &spans) {
-                            changes.push(UncoveredChange {
+                            changes.record(|| UncoveredChange {
                                 path: fd.path.clone(),
                                 motif: UncoveredMotif::OutsideSymbol,
                                 old_lines: None,
@@ -515,7 +523,7 @@ fn scan_uncovered<'diff>(
                 None => {
                     let motif = absent_motif(root, &fd.path, cap_hit);
                     for &(start, end) in &fd.added_ranges {
-                        changes.push(UncoveredChange {
+                        changes.record(|| UncoveredChange {
                             path: fd.path.clone(),
                             motif,
                             old_lines: None,
@@ -530,9 +538,9 @@ fn scan_uncovered<'diff>(
         if fd.old_ranges.is_empty() {
             continue;
         }
-        let unexamined = |changes: &mut Vec<UncoveredChange>, motif| {
+        let unexamined = |changes: &mut UncoveredRanges, motif| {
             for &(start, end) in &fd.old_ranges {
-                changes.push(UncoveredChange {
+                changes.record(|| UncoveredChange {
                     path: fd.old_path.clone(),
                     motif,
                     old_lines: Some([start, end]),
@@ -572,7 +580,7 @@ fn scan_uncovered<'diff>(
                 .filter(|(s, _)| overlaps(&[(s.start_line, s.end_line)], start, end))
                 .collect();
             if hits.is_empty() {
-                changes.push(UncoveredChange {
+                changes.record(|| UncoveredChange {
                     path: fd.old_path.clone(),
                     motif: UncoveredMotif::OutsideSymbol,
                     old_lines: Some([start, end]),
@@ -600,7 +608,7 @@ fn scan_uncovered<'diff>(
         }
     }
 
-    let truncated = truncate_to_cap(&mut changes, UNCOVERED_CAP);
+    let truncated = changes.truncated_total();
     if let Some(total) = truncated {
         notes.push(format!(
             "lower bound: {total} uncovered ranges found, truncated to {UNCOVERED_CAP}"
@@ -615,7 +623,7 @@ fn scan_uncovered<'diff>(
     Ok(Uncovered {
         lower_bound: truncated.is_some() || base_capped > 0,
         note: notes.join("; "),
-        changes,
+        changes: changes.entries,
         unanchored,
     })
 }
@@ -1137,36 +1145,27 @@ mod tests {
     /// the boundary matters: a list of exactly `cap` entries lost nothing
     /// and must not be announced as truncated.
     #[test]
-    fn truncate_to_cap_only_reports_what_it_dropped() {
-        let entry = |line: u32| UncoveredChange {
-            path: "src/a.ts".to_string(),
-            motif: UncoveredMotif::OutsideSymbol,
-            old_lines: None,
-            new_lines: Some([line, line]),
-        };
-        let mut none: Vec<UncoveredChange> = Vec::new();
-        assert_eq!(truncate_to_cap(&mut none, 2), None);
-        assert!(none.is_empty());
-
-        let mut under = vec![entry(1)];
-        assert_eq!(truncate_to_cap(&mut under, 2), None);
-        assert_eq!(under.len(), 1);
-
-        let mut exactly = vec![entry(1), entry(2)];
+    fn uncovered_ranges_count_dropped_entries_without_constructing_them() {
+        let mut ranges = UncoveredRanges::default();
+        for index in 0..UNCOVERED_CAP {
+            ranges.record(|| UncoveredChange {
+                path: index.to_string(),
+                motif: UncoveredMotif::OutsideSymbol,
+                old_lines: None,
+                new_lines: None,
+            });
+            assert_eq!(ranges.truncated_total(), None);
+        }
+        for _ in 0..2 {
+            ranges.record(|| panic!("an entry past the cap must never be materialized"));
+        }
+        assert_eq!(ranges.truncated_total(), Some(UNCOVERED_CAP + 2));
+        let paths: Vec<_> = ranges.entries.into_iter().map(|u| u.path).collect();
         assert_eq!(
-            truncate_to_cap(&mut exactly, 2),
-            None,
-            "cap entries is whole"
-        );
-        assert_eq!(exactly.len(), 2);
-
-        let mut over = vec![entry(1), entry(2), entry(3)];
-        assert_eq!(truncate_to_cap(&mut over, 2), Some(3));
-        assert_eq!(over.len(), 2);
-        assert_eq!(
-            over[0].new_lines,
-            Some([1, 1]),
-            "the first entries are kept"
+            paths,
+            (0..UNCOVERED_CAP)
+                .map(|i| i.to_string())
+                .collect::<Vec<_>>()
         );
     }
 
