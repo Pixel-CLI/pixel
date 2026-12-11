@@ -529,7 +529,7 @@ end
 #[test]
 fn each_describe_should_own_its_helpers_and_pass_them_to_nested_groups() {
     let dir = tempfile::tempdir().unwrap();
-    let fixture = "RSpec.describe Item do\n  def build_item = nil\n  def only_here = nil\n  it { build_item }\n  context 'child' do\n    it { build_item }\n  end\nend\n";
+    let fixture = "RSpec.describe Item do\n  def build_item = nil\n  def only_here = nil\n  it { build_item }\n  xcontext 'child' do\n    it { build_item }\n  end\nend\n";
     for path in ["a_spec.rb", "b_spec.rb"] {
         let content = if path == "b_spec.rb" {
             fixture.replace("only_here", "other_helper")
@@ -587,5 +587,65 @@ fn classes_declared_inside_a_group_should_keep_their_lexical_namespace() {
             "Domain::RSpec[nested_spec%2Erb:2:3]::RSpec[3:5]#it block",
             7
         )])
+    );
+}
+
+#[test]
+fn explicit_groups_should_reset_self_and_definition_mode() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = [
+        "module Domain",
+        "  module_function",
+        "  RSpec.fdescribe Item do",
+        "    def helper = nil",
+        "    it { helper }",
+        "  end",
+        "  def register",
+        "    RSpec.describe Item do",
+        "      def helper = nil",
+        "      it { helper }",
+        "    end",
+        "  end",
+        "end",
+    ]
+    .join("\n");
+    write(dir.path(), "domain_spec.rb", &source);
+    let db = build(dir.path());
+    for (line, column, example) in [(3, 3, 5), (8, 5, 10)] {
+        let group = format!("Domain::RSpec[domain_spec%2Erb:{line}:{column}]");
+        assert_eq!(
+            callers(&db, "helper", &format!("{group}#helper")),
+            (
+                edges(&[(&format!("{group}#it block"), example)]),
+                BTreeSet::new()
+            )
+        );
+    }
+}
+
+#[test]
+fn receiverless_group_calls_should_stay_within_the_group_class_body() {
+    let source = [
+        "RSpec.describe Item do",
+        "  def self.configure",
+        "    context 'opaque' do",
+        "      it { helper }",
+        "    end",
+        "    it { helper }",
+        "  end",
+        "end",
+    ]
+    .join("\n");
+    let rows = pixel_graph::extract::extract_file("domain_spec.rb", source.as_bytes()).unwrap();
+    assert_eq!(
+        rows.symbols
+            .iter()
+            .filter(|s| s.qualified.contains("RSpec["))
+            .map(|s| s.qualified.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "RSpec[domain_spec%2Erb:1:1]",
+            "RSpec[domain_spec%2Erb:1:1].configure",
+        ]
     );
 }

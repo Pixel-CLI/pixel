@@ -34,6 +34,10 @@ const GROUP_METHODS: &[&str] = &[
     "xfeature",
 ];
 
+pub(super) fn is_group_method(name: &str) -> bool {
+    GROUP_METHODS.contains(&name)
+}
+
 /// The methods that declare shared examples: their body runs in whichever
 /// group includes them, so `described_class` there is that group's.
 const SHARED_METHODS: &[&str] = &["shared_examples", "shared_examples_for", "shared_context"];
@@ -62,7 +66,7 @@ pub(super) fn described_class(w: &Walker, node: Node) -> Option<String> {
                     if SHARED_METHODS.contains(&method.as_str()) {
                         return None;
                     }
-                    if candidate.is_none() && GROUP_METHODS.contains(&method.as_str()) {
+                    if candidate.is_none() && is_group_method(&method) {
                         match first_description(call) {
                             None => {}
                             Some(arg) if matches!(arg.kind(), "string" | "chained_string") => {}
