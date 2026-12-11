@@ -78,9 +78,11 @@ use crate::store::{
 };
 
 mod batch;
+mod reach;
 mod ruby;
 
 pub use batch::BatchResolver;
+pub use reach::UnresolvedReach;
 
 #[derive(Debug, Default, Clone)]
 pub struct ResolveStats {

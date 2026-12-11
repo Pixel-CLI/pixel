@@ -12,6 +12,7 @@ use std::str::FromStr;
 use rusqlite::params;
 use serde::Serialize;
 
+use crate::resolve::UnresolvedReach;
 use crate::store::{EdgeKind, Envelope, GraphStore, StoreError, SymbolRow, Tier};
 
 const PROCESS_LABELS_SQL: &str = "SELECT DISTINCT p.label FROM processes p
@@ -152,8 +153,9 @@ pub(crate) fn risk_level(d1: u64, nproc: usize) -> u8 {
     }
 }
 
-/// Label of a risk `level`, raised one step when call sites stayed
-/// unresolved (`lower_bound`); every level from 3 up reads CRITICAL.
+/// Label of a risk `level`, raised one step when an unresolved call site
+/// may reach the symbol (`lower_bound`, from `UnresolvedReach`); every level
+/// from 3 up reads CRITICAL.
 pub(crate) fn risk_label(level: u8, lower_bound: bool) -> String {
     let level = level.saturating_add(u8::from(lower_bound));
     match level {
@@ -345,7 +347,10 @@ pub fn impact(
     let (risk, risk_note) = if no_caller {
         (RISK_UNKNOWN.to_string(), Some(NO_CALLER_NOTE.to_string()))
     } else {
-        (risk_label(base, envelope.lower_bound), None)
+        // The step follows `what-changed`: only sites that may reach the
+        // target raise it; `envelope` still counts every same-name site.
+        let reachable = UnresolvedReach::default().may_reach(store, &target)?;
+        (risk_label(base, reachable), None)
     };
     let ref_suffix = if referenced_by_total != 0 {
         format!(

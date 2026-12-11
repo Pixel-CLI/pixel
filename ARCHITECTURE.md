@@ -543,8 +543,13 @@ destination path, while the removed symbol keeps its base path and UID.
 `review-gate`'s `risk-climb` reads that same risk.
 Its result carries the same `envelope` (`lower_bound`, `unresolved_same_name`):
 it counts unresolved call sites once per distinct affected name, including
-deleted symbols. A positive count raises assessed `risk` one step, opens
-`envelope_note` with `lower bound:` and sets `epistemics.lower_bound`.
+deleted symbols. A positive count opens `envelope_note` with `lower bound:`
+and sets `epistemics.lower_bound`. Both commands raise assessed risk one
+step for plausible unresolved callers. For Ruby methods, the check uses
+Ruby sites, receiver and owner evidence, and keeps unknown value receivers
+except ordinary explicit calls to the private instance method `initialize`.
+Other symbols, including deleted definitions without a graph owner, use
+the same-name count for the risk step.
 
 Adding an op is one variant on `pixel_proto::Op`, one arm in
 `Service::dispatch` and one entry in `pixel_proto::SESSION_CAPABILITIES`.

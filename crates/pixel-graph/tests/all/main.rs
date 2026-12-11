@@ -38,3 +38,4 @@ mod ts_bare_calls;
 mod ts_import_specifiers;
 mod ts_injected_receivers;
 mod unresolved_diagnostic;
+mod unresolved_reach;

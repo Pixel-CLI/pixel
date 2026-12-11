@@ -17,6 +17,7 @@ use crate::build::{Indexability, graph_file_cap, indexability, symbol_uids};
 use crate::concept::is_test_path;
 use crate::extract::{extract_file, lang_of};
 use crate::impact::{file_path_by_id, processes_for_symbol, symbol_by_id};
+use crate::resolve::UnresolvedReach;
 use crate::store::{EdgeKind, Envelope, GraphStore, SymbolRow};
 use pixel_git::GitRunner;
 
@@ -779,10 +780,7 @@ fn call_site_removed(file_diffs: &[FileDiff], path: &str, line: u32) -> bool {
         .any(|fd| fd.old_path == path && fd.old_ranges.iter().any(|&(s, e)| line >= s && line <= e))
 }
 
-/// Risk label of a change set from its depth-1 caller count (callers in a
-/// changed symbol's own file left out), the number of affected processes,
-/// and whether any call site stayed unresolved (which raises the level one
-/// step, capped at CRITICAL).
+/// Risk from external direct callers, affected processes, and plausible unresolved callers.
 fn change_risk(d1: usize, nproc: usize, lower_bound: bool) -> String {
     let d1 = u64::try_from(d1).unwrap_or(u64::MAX);
     crate::impact::risk_label(crate::impact::risk_level(d1, nproc), lower_bound)
@@ -806,6 +804,8 @@ pub(crate) fn detect_diffs(
     let mut symbols: Vec<ChangedSymbol> = Vec::new();
     let mut proc_set: BTreeSet<String> = BTreeSet::new();
     let mut caller_ids: BTreeSet<i64> = BTreeSet::new();
+    let mut reach = UnresolvedReach::default();
+    let mut reachable = false;
     // (symbol rowid, name, path) of every affected symbol — the seeds for
     // the upstream test-file walk when `include_tests` is set.
     let mut changed_seeds: Vec<(i64, String, String)> = Vec::new();
@@ -890,6 +890,7 @@ pub(crate) fn detect_diffs(
                     }
                 }
             }
+            reachable |= reach.may_reach(store, &sym)?;
             if include_tests {
                 changed_seeds.push((sym.id, sym.name.clone(), fd.path.clone()));
             }
@@ -911,6 +912,8 @@ pub(crate) fn detect_diffs(
     let mut file_symbols: HashMap<i64, Vec<SymbolRow>> = HashMap::default();
     for (gone, destination_path) in &uncovered.unanchored {
         for site in store.unresolved_named(&gone.name)? {
+            // A removed definition has no graph owner to evaluate.
+            reachable = true;
             let symbols = match file_symbols.entry(site.file_id) {
                 Entry::Occupied(entry) => entry.into_mut(),
                 Entry::Vacant(entry) => entry.insert(store.symbols_in_file(site.file_id)?),
@@ -962,7 +965,7 @@ pub(crate) fn detect_diffs(
     let risk = if unassessed {
         "UNKNOWN".to_string()
     } else {
-        change_risk(d1, nproc, envelope.lower_bound)
+        change_risk(d1, nproc, reachable)
     };
     let envelope_note = if envelope.lower_bound {
         format!(
