@@ -12,6 +12,7 @@ import statistics
 import subprocess
 import sys
 import tempfile
+import tomllib
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--base', required=True)
@@ -39,6 +40,8 @@ with tempfile.TemporaryDirectory(prefix='pixel-impact-bench-') as temporary:
     (scratch / 'main.rs').write_text(main)
     # Freeze dependency versions to the repository's lockfile, including the store.
     (scratch / 'Cargo.lock').write_bytes((repo / 'Cargo.lock').read_bytes())
+    workspace = tomllib.loads((repo / 'Cargo.toml').read_text())['workspace']
+    sqlite_version = workspace['dependencies']['rusqlite']['version']
     (scratch / 'Cargo.toml').write_text(f'''[package]
 name = "pixel-impact-comparison"
 version = "0.0.0"
@@ -48,7 +51,7 @@ name = "impact-comparison"
 path = "main.rs"
 [dependencies]
 pixel-graph = {{ path = {json.dumps(str(repo / 'crates/pixel-graph'))} }}
-rusqlite = {{ version = "0.41", features = ["trace"] }}
+rusqlite = {{ version = {json.dumps(sqlite_version)}, features = ["trace"] }}
 rustc-hash = "1"
 serde = {{ version = "1", features = ["derive"] }}
 serde_json = "1"
