@@ -571,3 +571,21 @@ fn each_describe_should_own_its_helpers_and_pass_them_to_nested_groups() {
     update_file(dir.path(), &db, "a_spec.rb").unwrap();
     assert_owners();
 }
+
+#[test]
+fn classes_declared_inside_a_group_should_keep_their_lexical_namespace() {
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        dir.path(),
+        "nested_spec.rb",
+        "module Domain\n  RSpec.describe Item do\n    context 'nested' do\n      class Fixture\n        def initialize = nil\n      end\n      it { Fixture.new }\n    end\n  end\nend\n",
+    );
+    let db = build(dir.path());
+    assert_eq!(
+        callers(&db, "initialize", "Domain::Fixture#initialize").0,
+        edges(&[(
+            "Domain::RSpec[nested_spec%2Erb:2:3]::RSpec[3:5]#it block",
+            7
+        )])
+    );
+}
