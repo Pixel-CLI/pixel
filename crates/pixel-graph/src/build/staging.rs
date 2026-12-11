@@ -521,6 +521,7 @@ mod tests {
             );
         }
         let projects = Projects::from_paths(&files);
+        let scripts = crate::imports::js::Projects::default();
         for (spec, importer) in [
             ("crate::util::f", "src/lib.rs"),
             ("crate::net::http", "src/lib.rs"),
@@ -537,8 +538,8 @@ mod tests {
             ("./shop/cart", "lib/shop.rb"),
         ] {
             assert_eq!(
-                resolve_import_in(spec, importer, &sql, &projects),
-                resolve_import_in(spec, importer, &list, &projects),
+                resolve_import_in(spec, importer, &sql, &projects, &scripts),
+                resolve_import_in(spec, importer, &list, &projects, &scripts),
                 "{spec} from {importer}"
             );
         }

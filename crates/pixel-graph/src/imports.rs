@@ -8,6 +8,7 @@ use rustc_hash::FxHashSet as HashSet;
 
 use crate::extract::{is_binstub_candidate, lang_of};
 
+pub mod js;
 pub mod ruby;
 
 /// The file set an import resolves against: every question import
@@ -82,18 +83,22 @@ pub fn resolve_import(spec: &str, importer_rel: &str, all_files: &[String]) -> O
         importer_rel,
         &PathSet::new(all_files),
         &ruby::Projects::from_paths(all_files),
+        &js::Projects::default(),
     )
 }
 
 /// [`resolve_import`] against the files `all_files` answers for, with the
 /// Ruby projects of the tree, which `Ruby` requires resolve against
-/// (`ruby::Projects::load`). `projects` must describe the tree `all_files`
-/// does; it may have been built from its manifests only.
+/// (`ruby::Projects::load`), and its TS/JS projects, which bare TS/JS
+/// specifiers resolve against (`js::Projects::load`). Both must describe the
+/// tree `all_files` does; `projects` may have been built from its manifests
+/// only.
 pub fn resolve_import_in(
     spec: &str,
     importer_rel: &str,
     all_files: &(impl PathLookup + ?Sized),
     projects: &ruby::Projects,
+    scripts: &js::Projects,
 ) -> Option<String> {
     // A binstub has imports only once its shebang made it Ruby.
     if is_binstub_candidate(importer_rel) {
@@ -101,7 +106,7 @@ pub fn resolve_import_in(
     }
     match lang_of(importer_rel)? {
         "ruby" => projects.resolve_in(spec, importer_rel, all_files),
-        "ts" | "tsx" | "js" => resolve_js(spec, importer_rel, all_files),
+        "ts" | "tsx" | "js" => resolve_js(spec, importer_rel, all_files, scripts),
         "rust" => resolve_rust(spec, importer_rel, all_files),
         "python" => resolve_python(spec, importer_rel, all_files),
         "go" => resolve_go(spec, all_files),
@@ -176,13 +181,21 @@ fn resolve_js(
     spec: &str,
     importer_rel: &str,
     all_files: &(impl PathLookup + ?Sized),
+    scripts: &js::Projects,
 ) -> Option<String> {
     if !spec.starts_with('.') {
-        return None; // bare specifier: package import, out of scope
+        // A bare specifier: an alias or a local package, else a registry
+        // package, out of scope.
+        return scripts.resolve_in(spec, importer_rel, all_files);
     }
-    let base = normalize(dir_of(importer_rel), spec);
-    if lang_of(&base).is_some() && contains(all_files, &base) {
-        return Some(base);
+    probe_js(&normalize(dir_of(importer_rel), spec), all_files)
+}
+
+/// The file `base` names as a module: itself when it is a source file, else
+/// `base` with an extension, else its `index`.
+fn probe_js(base: &str, all_files: &(impl PathLookup + ?Sized)) -> Option<String> {
+    if lang_of(base).is_some() && contains(all_files, base) {
+        return Some(base.to_string());
     }
     for ext in JS_EXTS {
         let cand = format!("{base}{ext}");

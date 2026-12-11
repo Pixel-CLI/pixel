@@ -872,6 +872,23 @@ envelope talks to the daemon socket directly.
   hash in the graph's `walked_files` table, which `rows_match_tree` and
   `tree_delta` read beside the source rows: an unchanged one neither
   withholds an update's signature nor reappears in every delta.
+- TS/JS bare specifiers resolve in `pixel-graph/src/imports/js.rs` through
+  the nearest `tsconfig.json` above the importer, its relative `extends`
+  merged in: `compilerOptions.paths` (exact pattern first, then the longest
+  wildcard prefix, targets in order), then `baseUrl`. A nearest config that
+  exists but cannot be read resolves nothing rather than letting an
+  ancestor's answer; `jsconfig.json` stays unresolved. A specifier no alias
+  maps then names a local package (`package.json` `name`, unique in the
+  tree) only when the importer reaches it: from inside it, through a
+  `workspace:`/`file:`/`link:` dependency above the importer, or as a
+  `workspaces` member; two existing `exports` or entry targets that differ
+  leave it unresolved. The manifests are read from disk at each build and
+  update. Every `tsconfig*.json` and `package.json` (`is_manifest`) is, like
+  a `Gemfile.lock`, never stored
+  as a graph file but hashed into the freshness signature
+  (`is_graph_candidate`), and an update carrying one re-resolves every TS/JS
+  import; a config reached through `extends` under another name is read but
+  not hashed, so its edit waits for the next full build.
 - Rails routes (`config/routes.rb` and drawn `config/routes/*.rb`) are read
   statically by `pixel-graph/src/extract/ruby_routes.rs`: verbs, `root`,
   `resources`/`resource` (`only`/`except`/`controller`/`path`/`param`),

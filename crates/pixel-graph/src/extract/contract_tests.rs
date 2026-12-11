@@ -804,13 +804,36 @@ fn jsx_member_handler_should_reference_its_property_name() {
     let fx = extract("f.tsx", src);
     let refs = references(&fx);
     assert!(
-        refs.contains(&("save".into(), Some("form.onSubmit".into()))),
+        refs.contains(&("save".into(), Some(":member this form.onSubmit".into()))),
         "{refs:?}"
     );
     // An inline arrow is walked as code: its inner call is a call, not a
     // reference of the handler prop.
     assert!(has_call(&fx, "reset"));
     assert!(!refs.iter().any(|(n, _)| n == "reset"), "{refs:?}");
+}
+
+/// A TS/JS member passed as a value records its object, so the resolver
+/// decides it through that object; a bare name and a member of another
+/// language keep the plain callee.
+#[test]
+fn a_ts_member_passed_as_a_value_should_record_its_object() {
+    let src = "export class C {\n  go(items: any[]) {\n    items.map(this.format);\n    run(format);\n    return <b onClick={store . save} />;\n  }\n}\n";
+    let refs = references(&extract("c.tsx", src));
+    assert_eq!(
+        refs,
+        [
+            ("format".into(), Some(":member this map".into())),
+            ("format".into(), Some("run".into())),
+            ("save".into(), Some(":member store b.onClick".into())),
+        ],
+        "{refs:?}"
+    );
+    let py = "class C:\n    def go(self):\n        register(self.handler)\n";
+    assert_eq!(
+        references(&extract("c.py", py)),
+        [("handler".into(), Some("register".into()))]
+    );
 }
 
 #[test]
