@@ -5328,7 +5328,7 @@ mod tests {
                     assert_eq!(
                         calls,
                         vec![
-                            "Text(\"a.py\") | Text(\"later\") | Null | Integer(5) | Null | Text(\"calls\")"
+                            "Text(\"a.py\") | Text(\"later\") | Null | Integer(5) | Null | Text(\"calls\") | Null"
                         ]
                     );
                     assert_eq!(edges.len(), 2, "{edges:?}");
