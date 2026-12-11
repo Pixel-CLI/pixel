@@ -432,6 +432,7 @@ fn extract_inner(lang: &'static str, path_rel: &str, content: &[u8]) -> Option<F
     parser.set_language(&language).ok()?;
     let tree = parse_bounded(&mut parser, content)?;
     let mut w = Walker {
+        path: path_rel,
         src: content,
         symbols: Vec::new(),
         calls: Vec::new(),
@@ -538,6 +539,7 @@ const MAX_DEPTH: usize = 512;
 const SIG_CAP: usize = 200;
 
 struct Walker<'a> {
+    path: &'a str,
     src: &'a [u8],
     symbols: Vec<RawSymbol>,
     calls: Vec<RawCall>,
@@ -2539,6 +2541,9 @@ fn walk_ruby(w: &mut Walker, locals: &mut RubyLocals, node: Node, role: RubyIden
         locals.open(scope, node.kind(), value_is_self);
     }
     match node.kind() {
+        "block" | "do_block" => {
+            pushed = ruby_instance_blocks::open_group(w, locals, node);
+        }
         "module" => {
             if let Some(name) = field_text(w, node, "name") {
                 let q = w.qualify(&name, "::");
@@ -4234,18 +4239,18 @@ end
                 "AlertTest.open",
                 "AlertTest",
                 "AlertTest#run",
-                "Billing#let :invoice",
-                "Billing#subject block",
-                "Billing#before :each",
-                "Billing#it \"sums v1_2 _lines\"",
-                "Billing#it \"sums v1_2 _lines\"",
-                "Billing#call",
+                "Billing::RSpec[app/svc%2Erb:26:3]#let :invoice",
+                "Billing::RSpec[app/svc%2Erb:26:3]#subject block",
+                "Billing::RSpec[app/svc%2Erb:26:3]#before :each",
+                "Billing::RSpec[app/svc%2Erb:26:3]::RSpec[30:5]#it \"sums v1_2 _lines\"",
+                "Billing::RSpec[app/svc%2Erb:26:3]::RSpec[30:5]#it \"sums v1_2 _lines\"",
+                "Billing::RSpec[app/svc%2Erb:26:3]::RSpec[30:5]#call",
                 "Billing",
             ]
         );
         assert_eq!(
             ruby_callers_of(&source, "let"),
-            ["Billing"],
+            ["Billing::RSpec[app/svc%2Erb:26:3]"],
             "the DSL call shares its line with the block it passes"
         );
         assert_eq!(

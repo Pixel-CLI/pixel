@@ -192,13 +192,13 @@ fn deleting_a_function_leaves_it_unanchored_under_its_old_uid() {
 #[test]
 fn deleting_the_second_same_named_definition_leaves_it_unanchored() {
     let source = [
-        "RSpec.describe \"a\" do",
-        "  describe \"one\" do",
+        "suite \"a\" do",
+        "  section \"one\" do",
         "    def helper",
         "      1",
         "    end",
         "  end",
-        "  describe \"two\" do",
+        "  section \"two\" do",
         "    def helper",
         "      2",
         "    end",

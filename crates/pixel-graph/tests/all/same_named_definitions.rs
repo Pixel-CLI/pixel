@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 //! Two definitions with the same qualified name in one file (#1217): the
-//! same spec helper `def` in two sibling `describe` blocks. Each keeps its
+//! same helper `def` in two opaque DSL blocks. Each keeps its
 //! own `symbols` row, and no edge or `unresolved_calls` row is written
 //! against a symbol id that no longer exists.
 
@@ -14,11 +14,11 @@ use pixel_graph::build::{build_graph, update_file};
 
 const SPEC: &str = "spec/a_spec.rb";
 
-/// The reproduction of #1217: the call on line 7 runs the line-3 `helper`,
+/// The duplicate-qualified-name case of #1217: the call on line 7 runs the line-3 `helper`,
 /// the call on line 15 the line-11 one.
 const SAME_NAMED_HELPERS: [&str; 19] = [
-    "RSpec.describe \"a\" do",
-    "  describe \"one\" do",
+    "suite \"a\" do",
+    "  section \"one\" do",
     "    def helper",
     "      1",
     "    end",
@@ -26,7 +26,7 @@ const SAME_NAMED_HELPERS: [&str; 19] = [
     "    it { helper }",
     "  end",
     "",
-    "  describe \"two\" do",
+    "  section \"two\" do",
     "    def helper",
     "      2",
     "    end",

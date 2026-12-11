@@ -354,14 +354,24 @@ fn rspec_blocks_should_call_the_example_group_helpers() {
     let db = build(root.path());
 
     assert_eq!(
-        callers(&db, "build_invoice", "Billing#build_invoice"),
+        callers(
+            &db,
+            "build_invoice",
+            "Billing::RSpec[invoice_spec%2Erb:2:3]#build_invoice"
+        ),
         (
             edges(&[
-                ("Billing#let :invoice", 3),
-                ("Billing#subject block", 4),
-                ("Billing#before block", 5),
-                ("Billing#it \"sums the lines\"", 9),
-            ]),
+                ("Billing::RSpec[invoice_spec%2Erb:2:3]#let :invoice", 3),
+                ("Billing::RSpec[invoice_spec%2Erb:2:3]#subject block", 4),
+                ("Billing::RSpec[invoice_spec%2Erb:2:3]#before block", 5),
+            ])
+            .into_iter()
+            .chain([(
+                "Billing::RSpec[invoice_spec%2Erb:2:3]::RSpec[7:5]#it \"sums the lines\"".into(),
+                "probable",
+                9
+            )])
+            .collect(),
             BTreeSet::new()
         )
     );
@@ -514,4 +524,33 @@ end
     fs::remove_file(root.path().join("reopened.rb")).unwrap();
     update_file(root.path(), &db, "reopened.rb").unwrap();
     check();
+}
+
+#[test]
+fn each_describe_should_own_its_helpers_and_pass_them_to_nested_groups() {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = "RSpec.describe Item do\n  def build_item = nil\n  it { build_item }\n  context 'child' do\n    it { build_item }\n  end\nend\n";
+    for path in ["a_spec.rb", "b_spec.rb"] {
+        write(dir.path(), path, fixture);
+    }
+    let db = build(dir.path());
+    let assert_owners = || {
+        for stem in ["a", "b"] {
+            let group = format!("RSpec[{stem}_spec%2Erb:1:1]");
+            assert_eq!(
+                callers(&db, "build_item", &format!("{group}#build_item")),
+                (
+                    BTreeSet::from([
+                        (format!("{group}#it block"), "exact", 3),
+                        (format!("{group}::RSpec[4:3]#it block"), "probable", 5),
+                    ]),
+                    BTreeSet::new()
+                ),
+            );
+        }
+    };
+    assert_owners();
+    write(dir.path(), "a_spec.rb", &format!("{fixture}# edited\n"));
+    update_file(dir.path(), &db, "a_spec.rb").unwrap();
+    assert_owners();
 }

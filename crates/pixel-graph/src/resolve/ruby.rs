@@ -46,6 +46,8 @@ pub(super) struct Index {
 /// What Ruby's method lookup from an owner finds for a name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Lookup {
+    /// A unique method defined directly on an anonymous example group.
+    GroupMethod(i64),
     /// The owner itself defines it before any ancestor does: the caller's
     /// own-method rules decide (reopened classes, same-file duplicates).
     Own,
@@ -110,6 +112,10 @@ impl Index {
                             .entry(qualified.clone())
                             .or_default()
                             .push(id);
+                    }
+                    // A describe block changes self, but captures lexical constants.
+                    if crate::extract::ruby_instance_blocks::is_group(&qualified) {
+                        continue;
                     }
                     index.scopes.entry(file).or_default().push(Scope {
                         owner: qualified,
@@ -414,6 +420,16 @@ impl Index {
         chain
     }
 
+    fn own_method(&self, owner: &str, separator: char, name: &str) -> Lookup {
+        if crate::extract::ruby_instance_blocks::is_group(owner) {
+            return match self.method(owner, separator, name) {
+                Some(Decision::Exact(id)) => Lookup::GroupMethod(id),
+                _ => Lookup::Abstain,
+            };
+        }
+        Lookup::Own
+    }
+
     /// Look `name` up from a method of `owner` written with `separator`
     /// (`#` instance, `.` the class or module itself), in Ruby's order.
     pub(super) fn lookup(&self, owner: &str, separator: char, name: &str) -> Lookup {
@@ -423,7 +439,7 @@ impl Index {
                 .methods
                 .contains_key(&format!("{owner}{separator}{name}"))
             {
-                Lookup::Own
+                self.own_method(owner, separator, name)
             } else {
                 Lookup::NotFound
             };
@@ -451,7 +467,7 @@ impl Index {
             return Lookup::Abstain;
         }
         if hit_owner == owner && hit_separator == separator {
-            return Lookup::Own;
+            return self.own_method(owner, separator, name);
         }
         match self.method(hit_owner, hit_separator, name) {
             Some(Decision::Exact(id)) => Lookup::Found(id),
@@ -696,7 +712,7 @@ impl Index {
             return Decision::Unresolved;
         }
         match self.lookup(owner, '#', name) {
-            Lookup::Found(id) => Decision::Probable(id),
+            Lookup::Found(id) | Lookup::GroupMethod(id) => Decision::Probable(id),
             Lookup::Own => match self.method(owner, '#', name) {
                 Some(Decision::Exact(id)) => Decision::Probable(id),
                 _ => Decision::Unresolved,
@@ -742,7 +758,7 @@ impl Index {
     /// no ancestor defines it.
     fn inherited(&self, owner: &str, separator: char, name: &str) -> Option<Decision> {
         match self.lookup(owner, separator, name) {
-            Lookup::Found(id) => Some(Decision::Probable(id)),
+            Lookup::Found(id) | Lookup::GroupMethod(id) => Some(Decision::Probable(id)),
             Lookup::Abstain => Some(Decision::Unresolved),
             Lookup::Own | Lookup::NotFound => None,
         }
