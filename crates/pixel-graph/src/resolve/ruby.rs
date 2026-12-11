@@ -149,26 +149,43 @@ impl Index {
         Ok(index)
     }
 
-    /// Rails defines this superclass in the gem. A project can reopen either
-    /// class without restating the inheritance; an explicit project
+    /// Rails defines these test bases in its gems. A project can reopen a
+    /// class without restating its inheritance. An explicit project
     /// superclass takes precedence over the framework convention.
     /// <https://github.com/rails/rails/blob/v8.1.0/actionpack/lib/action_dispatch/testing/integration.rb>
     fn add_rails_test_ancestry(&mut self) {
         const BASE: &str = "ActiveSupport::TestCase";
-        const INTEGRATION: &str = "ActionDispatch::IntegrationTest";
+        const TEST_BASES: &[&str] = &[
+            "ActionCable::Channel::TestCase",
+            "ActionCable::Connection::TestCase",
+            "ActionCable::TestCase",
+            "ActionController::TestCase",
+            "ActionDispatch::IntegrationTest",
+            "ActionDispatch::SystemTestCase",
+            "ActionMailbox::TestCase",
+            "ActionMailer::TestCase",
+            "ActionView::TestCase",
+            "ActiveJob::TestCase",
+            "Rails::Generators::TestCase",
+        ];
         if !self.classes.contains(BASE) {
             return;
         }
-        let mixins = self.mixins.entry(INTEGRATION.into()).or_default();
-        if !mixins.iter().any(|m| m.kind == "superclass") {
-            self.constants.insert(INTEGRATION.into());
-            mixins.push(Mixin {
-                // A rooted target needs no lexical file or line.
-                file: 0,
-                line: 0,
-                kind: "superclass".into(),
-                target: Some(format!("::{BASE}")),
-            });
+        for &owner in TEST_BASES {
+            if self.constants.contains(owner) && !self.classes.contains(owner) {
+                continue;
+            }
+            let mixins = self.mixins.entry(owner.into()).or_default();
+            if !mixins.iter().any(|m| m.kind == "superclass") {
+                self.constants.insert(owner.into());
+                mixins.push(Mixin {
+                    // A rooted target needs no lexical file or line.
+                    file: 0,
+                    line: 0,
+                    kind: "superclass".into(),
+                    target: Some(format!("::{BASE}")),
+                });
+            }
         }
     }
 
