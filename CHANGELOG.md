@@ -7,6 +7,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.3] - 2026-12-11
+
+Pixel 0.12.3 makes the code graph follow Ruby test suites and TypeScript imports much further, and narrows `what-changed` risk to the callers that can actually be reached. Graphs rebuild once on first use.
+
+### Highlights
+
+- RSpec and Rails tests now link to the code they exercise: `described_class`, `let`/`subject` helpers, example-group and reopened `ActiveSupport::TestCase` helpers, and interactor `Klass.call`, so `who-calls` and `what-changed --tests` list the specs and tests behind a change.
+- TS/JS imports resolve through `tsconfig.json` `paths` and `baseUrl`, through workspace packages the repository holds, and through injected or typed class fields, instead of staying unresolved or guessing a same-named method.
+- `what-changed` leaves same-file callers out of `risk`, raises it only for unresolved sites that may reach the method, reports one uncovered range per hunk, and sets `epistemics.lower_bound` when that risk is a lower bound.
+
+### Added
+- **graph:** `ChargeBooking.call(ctx)` and `ChargeBooking.call!(ctx)` on a class that includes the `interactor` gem's `Interactor` or `Interactor::Organizer` (directly, through a superclass or a concern's `included` block) now link to `ChargeBooking#call` at `probable`, so a change to `#call` has callers and suggested tests. An explicit `def self.call` still wins; without the include, nothing links. Graphs rebuild once (extractor version 39). ([#1541](https://github.com/Pixel-CLI/pixel/pull/1541))
+- **graph:** a Ruby spec that calls its subject through `described_class` inside `RSpec.describe Billing::Invoice do` (nested groups included) now links to `Billing::Invoice.total` or, through `.new`, to `Billing::Invoice#lines`, and `what-changed --tests` suggests `*_spec.rb` files. A group described by a string, shared examples and a `let(:described_class)` name no class. Graphs rebuild once (extractor version 40). ([#1540](https://github.com/Pixel-CLI/pixel/pull/1540))
+- **graph:** Resolve Ruby calls in RSpec examples and hooks to helpers in their own example group or its ancestors. Existing graphs rebuild once for extractor version 46. ([#1559](https://github.com/Pixel-CLI/pixel/pull/1559))
+- **graph:** Ruby examples resolve calls to literal named `let`, `let!` and `subject` helpers on their group and its ancestors. ([#1560](https://github.com/Pixel-CLI/pixel/pull/1560))
+
+### Fixed
+- **brief:** a brief whose window ended before its worker ran a single search no longer logs `stages.search_ms` equal to the deadline in the decision log: the search stage (and the ranking after it) is absent, as for any brief that never searched, instead of reporting the time a late-scheduled worker took to start as a search. ([#1524](https://github.com/Pixel-CLI/pixel/pull/1524))
+- **graph:** adding, removing or reordering names in standalone Ruby accessor declarations reports only the affected accessors in `what-changed`. Edits to guarded declarations retain their callers in the change report. Changing the accessor kind or its recorded visibility still updates its signature. Graphs rebuild once (extractor version 42). ([#1537](https://github.com/Pixel-CLI/pixel/pull/1537))
+- **graph:** Rails test subclasses and calls through a framework test class's constructor can reach helpers from a project reopening of `ActiveSupport::TestCase` and its included modules. Extractor version 45 refreshes existing graphs. ([#1561](https://github.com/Pixel-CLI/pixel/pull/1561))
+- **graph:** receiverless calls in recognized ActiveSupport and RSpec test blocks link to instance helpers, so `who-calls` lists the tests that use them. Ruby rename tracks each resolved callee by byte offset, including when a line calls both the class and instance methods of the same name. Graphs rebuild once (extractor version 44). ([#1550](https://github.com/Pixel-CLI/pixel/pull/1550))
+- **graph:** a TypeScript or JavaScript call or passed name without receiver no longer links to a TS/JS method: inside `markYearly() { return markYearly(this.model); }` the call reaches the imported function instead of an `exact` edge from the method to itself, and a bare `saveAnswers()` or `register(save)` no longer guesses the one class method of that name, while `onClick={this.save}` and `items.map(this.format)` keep their edge to the method. Graphs rebuild once (extractor version 35). ([#1512](https://github.com/Pixel-CLI/pixel/pull/1512))
+- **graph:** a TS/JS import through the nearest `tsconfig.json`'s `paths` alias or `baseUrl` (`@/lib/x`), `extends` followed, now resolves to its file, so calls through it link exactly instead of staying unresolved when the name exists in several files. An edit to a `tsconfig*.json` makes the graph stale and re-binds those imports. ([#1515](https://github.com/Pixel-CLI/pixel/pull/1515))
+- **graph:** a TS method called on a field whose class the code states (`constructor(private readonly users: UserService)` then `this.users.find()`, as dependency injection does, or a typed class field) now links to that class's method, imported or local, instead of staying unresolved or binding another class's method of the same name. ([#1518](https://github.com/Pixel-CLI/pixel/pull/1518))
+- **graph:** a TS/JS import of a workspace package the repository holds (`@acme/shared/server`) now resolves through its `exports`, else its `types`, `module` or `main` entry, so calls through it link exactly; an unexported subpath, a same-named fixture outside the workspace, or two existing targets that differ stay unresolved. ([#1516](https://github.com/Pixel-CLI/pixel/pull/1516))
+- **graph:** `pixel what-changed` reports one `uncovered_changes` entry per hunk instead of one range from a file's first to its last changed line. Two one-line edits 30 000 lines apart in a file without a grammar no longer read as 30 000 uncovered lines; the `[start, end]` shape is unchanged. ([#1538](https://github.com/Pixel-CLI/pixel/pull/1538))
+- **graph:** `pixel what-changed --json` sets `epistemics.lower_bound` when unresolved same-name call sites raised its `risk`. It used to report `false` while `envelope_note` said "lower bound". The result now carries the same `envelope` (`lower_bound`, `unresolved_same_name`) as `impact`, the one value the risk step, the note and the epistemics read. The count includes unresolved callers of deleted symbols. ([#1536](https://github.com/Pixel-CLI/pixel/pull/1536))
+- **graph:** Scope the Ruby unresolved-call risk step in `what-changed` and `impact` using receiver and owner evidence. Unknown value receivers remain possible callers, including for Rails actions and migrations. Parenthesized receivers such as `(self)` retain their dispatch context in rebuilt graphs (extractor 48). ([#1554](https://github.com/Pixel-CLI/pixel/pull/1554))
+- **graph:** `what-changed` leaves callers in a changed symbol's own file out of `risk`, which also feeds `review-gate`'s `risk-climb`. Those callers stay in `consumers`, marked `same_file: true`. If a rename removes the symbol, surviving callers in the renamed file get the same flag, and the removed symbol keeps its base path and UID. ([#1535](https://github.com/Pixel-CLI/pixel/pull/1535))
+
+### Security
+- **deps:** `serde_json` 1.0.157 replaces 1.0.154, which RUSTSEC-2026-0649, RUSTSEC-2026-0650 and RUSTSEC-2026-0659 cover (a `RawValue` read from a map skipped JSON validation, deep untrusted input could overflow the stack, a `bool` map key could produce a non-UTF-8 error message), and `serde` 1.0.230 replaces the yanked 1.0.229. ([#1567](https://github.com/Pixel-CLI/pixel/pull/1567))
+
 ## [0.12.2] - 2026-12-05
 
 Pixel briefs now show the repository rules that determine how CI tests run and which files a deployment includes.

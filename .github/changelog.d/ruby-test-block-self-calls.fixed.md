@@ -1,1 +1,0 @@
-**graph:** receiverless calls in recognized ActiveSupport and RSpec test blocks link to instance helpers, so `who-calls` lists the tests that use them. Ruby rename tracks each resolved callee by byte offset, including when a line calls both the class and instance methods of the same name. Graphs rebuild once (extractor version 44).
