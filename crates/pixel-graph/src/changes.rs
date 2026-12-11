@@ -7,6 +7,7 @@
 //! callers outside each changed symbol's own file feeding risk.
 
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
+use std::collections::btree_map::Entry as BTreeEntry;
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::Path;
@@ -806,6 +807,7 @@ pub(crate) fn detect_diffs(
     let mut caller_ids: BTreeSet<i64> = BTreeSet::new();
     let mut reach = UnresolvedReach::default();
     let mut reachable = false;
+    let mut envelopes = BTreeMap::new();
     // (symbol rowid, name, path) of every affected symbol — the seeds for
     // the upstream test-file walk when `include_tests` is set.
     let mut changed_seeds: Vec<(i64, String, String)> = Vec::new();
@@ -890,7 +892,13 @@ pub(crate) fn detect_diffs(
                     }
                 }
             }
-            reachable |= reach.may_reach(store, &sym)?;
+            let env = match envelopes.entry(sym.name.clone()) {
+                BTreeEntry::Occupied(entry) => entry.into_mut(),
+                BTreeEntry::Vacant(entry) => entry.insert(store.envelope_for_name(&sym.name)?),
+            };
+            if !reachable {
+                reachable = reach.may_reach(store, &sym, env.lower_bound)?;
+            }
             if include_tests {
                 changed_seeds.push((sym.id, sym.name.clone(), fd.path.clone()));
             }
@@ -911,6 +919,9 @@ pub(crate) fn detect_diffs(
     // unresolved sites that still write its name.
     let mut file_symbols: HashMap<i64, Vec<SymbolRow>> = HashMap::default();
     for (gone, destination_path) in &uncovered.unanchored {
+        if let BTreeEntry::Vacant(entry) = envelopes.entry(gone.name.clone()) {
+            entry.insert(store.envelope_for_name(&gone.name)?);
+        }
         for site in store.unresolved_named(&gone.name)? {
             // A removed definition has no graph owner to evaluate.
             reachable = true;
@@ -932,25 +943,11 @@ pub(crate) fn detect_diffs(
         }
     }
 
-    let affected_names: BTreeSet<_> = symbols
+    let lower_bound_names: Vec<_> = envelopes
         .iter()
-        .map(|symbol| symbol.name.as_str())
-        .chain(
-            uncovered
-                .unanchored
-                .iter()
-                .map(|(symbol, _)| symbol.name.as_str()),
-        )
+        .filter_map(|(name, env)| env.lower_bound.then_some(name.as_str()))
         .collect();
-    let mut lower_bound_names = Vec::new();
-    let mut unresolved_same_name = 0;
-    for name in affected_names {
-        let env = store.envelope_for_name(name)?;
-        if env.lower_bound {
-            lower_bound_names.push(name);
-            unresolved_same_name += env.unresolved_same_name;
-        }
-    }
+    let unresolved_same_name = envelopes.values().map(|env| env.unresolved_same_name).sum();
 
     let affected_processes: Vec<String> = proc_set.into_iter().collect();
     let d1 = caller_ids.len();

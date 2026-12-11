@@ -15,7 +15,7 @@
 
 use std::path::Path;
 
-use pixel_graph::build::build_graph;
+use pixel_graph::build::{build_graph, update_file};
 use pixel_graph::changes::detect;
 use pixel_graph::impact::{Direction, impact};
 use pixel_graph::resolve::UnresolvedReach;
@@ -56,20 +56,16 @@ end
 end
 ",
     ),
-    // `change` sites none of which can run a migration: a value receiver,
+    // `change` sites whose receivers exclude migrations in this fixture:
     // calls on an unrelated class (bare, `self.`, its constant, a gem's
     // constant, a bare name passed as an argument), another language, an
     // RSpec matcher.
     (
         "app/models/stamp.rb",
         "class Stamp
-  def midnight(time)
-    time.change(hour: 0)
-  end
-
   def tweak
     change
-    self.change
+    (self).change
     Stamp.change
     Stripe::Plan.change
     log(change)
@@ -321,7 +317,7 @@ end
 end
 ",
     ),
-    // `initialize` is private: Ruby refuses `other.initialize`.
+    // The external constant's singleton call cannot run Widget#initialize.
     (
         "app/models/widget.rb",
         "class Widget
@@ -336,8 +332,8 @@ end
   def initialize
   end
 
-  def reset(other)
-    other.initialize
+  def reset
+    ExternalGadget.initialize
   end
 end
 ",
@@ -448,12 +444,15 @@ fn judge(uids: &[&str]) -> Vec<(String, bool)> {
             let sym = store
                 .symbol_by_uid(uid)
                 .unwrap()
-                .unwrap_or_else(|| panic!("{uid} not in the graph"));
+                .expect("fixture symbol must be in the graph");
             assert!(
                 store.envelope_for_name(&sym.name).unwrap().lower_bound,
-                "{uid}: its name must have unresolved sites for the verdict to mean anything"
+                "the fixture name must have unresolved sites for the verdict to mean anything"
             );
-            (uid.to_string(), reach.may_reach(&store, &sym).unwrap())
+            (
+                uid.to_string(),
+                reach.may_reach(&store, &sym, true).unwrap(),
+            )
         })
         .collect()
 }
@@ -470,7 +469,7 @@ fn verdicts(cases: &[(&str, bool)]) {
 #[test]
 fn sites_that_ruby_cannot_dispatch_to_the_method_do_not_count() {
     verdicts(&[
-        // A value's `change`, a class's own or a gem's, a bare `change` in
+        // A class's own or a gem's `change`, a bare `change` in
         // another class or an RSpec block, a JavaScript call: none runs a
         // migration, wherever its directory.
         (
@@ -484,14 +483,8 @@ fn sites_that_ruby_cannot_dispatch_to_the_method_do_not_count() {
         // Child's bare and `Child.new.` calls look `helper` up in Child's
         // chain, which holds Parent, not Other.
         ("app/models/other.rb#Other#helper#method", false),
-        // `other.initialize` raises NoMethodError: the method is private.
+        // The call on an external constant cannot run Widget#initialize.
         ("app/models/widget.rb#Widget#initialize#method", false),
-        // The router runs a resource action; `record.create`, `Order.create`,
-        // FactoryBot's `create` and the sessions route never do.
-        (
-            "app/controllers/orders_controller.rb#OrdersController#create#method",
-            false,
-        ),
     ]);
 }
 
@@ -531,15 +524,16 @@ fn sites_that_may_be_missed_callers_keep_counting() {
             "app/controllers/base_controller.rb#BaseController#create#method",
             true,
         ),
-        // Only resource actions are left to the router: a specification may
-        // call `controller.total`.
+        // A value receiver can run a resource action or another controller method.
         (
             "app/controllers/orders_controller.rb#OrdersController#total#method",
             true,
         ),
-        // A value may call a `change` outside a migration directory, and an
-        // inline model's method inside one.
-        ("app/models/settings.rb#Settings#change#method", true),
+        (
+            "app/controllers/orders_controller.rb#OrdersController#create#method",
+            true,
+        ),
+        // The block's value may be an Account.
         ("app/models/account.rb#Account#backfill_flag#method", true),
         // Outside Ruby, every same-name site still counts.
         ("app/javascript/util.js#change#function", true),
@@ -557,7 +551,12 @@ fn a_symbol_without_unresolved_sites_is_not_reached() {
         .symbol_by_uid("app/models/order.rb#Order#place#method")
         .unwrap()
         .unwrap();
-    assert!(!UnresolvedReach::default().may_reach(&store, &sym).unwrap());
+    let envelope = store.envelope_for_name(&sym.name).unwrap();
+    assert!(
+        !UnresolvedReach::default()
+            .may_reach(&store, &sym, envelope.lower_bound)
+            .unwrap()
+    );
 }
 
 /// A committed `TREE`, then `edit` applied to one file of the working tree.
@@ -594,7 +593,7 @@ fn what_changed_keeps_a_migration_low_when_no_change_site_can_run_it() {
         what_changed(root.path()),
         (
             "LOW".to_string(),
-            "all call sites for changed symbols resolved".to_string()
+            "lower bound: unresolved same-name call sites exist for change".to_string()
         )
     );
 }
@@ -626,13 +625,133 @@ fn impact_raises_its_risk_only_for_sites_that_may_reach_the_target() {
         let report = impact(&store, uid, Direction::Upstream, 1, 50).unwrap();
         // One resolved caller each (`Pipeline#go`), and same-name unresolved
         // sites the envelope still counts.
-        assert_eq!(report.counts_by_depth[0], 1, "{uid}");
-        assert!(report.envelope.lower_bound, "{uid}");
+        assert_eq!(report.counts_by_depth[0], 1);
+        assert!(report.envelope.lower_bound);
         report.risk
     };
     assert_eq!(risk("app/models/widget.rb#Widget#initialize#method"), "LOW");
     assert_eq!(
         risk("app/models/sales_report.rb#SalesReport#extra_stats#method"),
         "MEDIUM"
+    );
+}
+
+#[test]
+fn what_changed_should_raise_migration_risk_when_a_value_can_call_it() {
+    let path = "db/migrate/20250101000000_add_flag_to_users.rb";
+    let root = edited_repo(
+        path,
+        "add_column :users, :flag, :boolean",
+        "add_column :users, :flag, :boolean, default: false",
+    );
+    let caller = root.path().join("app/models/stamp.rb");
+    std::fs::write(
+        caller,
+        "def run_migration(migration)\n  migration.change\nend\n",
+    )
+    .unwrap();
+    assert_eq!(
+        what_changed(root.path()),
+        (
+            "MEDIUM".to_string(),
+            "lower bound: unresolved same-name call sites exist for change".to_string(),
+        )
+    );
+}
+
+#[test]
+fn grouped_self_should_exclude_unrelated_methods_after_full_and_incremental_builds() {
+    let root = tempfile::tempdir().unwrap();
+    write_tree(root.path());
+    let path = "app/models/stamp.rb";
+    let source = root.path().join(path);
+    let db = root.path().join("graph.db");
+    std::fs::write(
+        &source,
+        "class Stamp\n  def tweak(value)\n    value.change\n  end\nend\n",
+    )
+    .unwrap();
+    build_graph(root.path(), &db).unwrap();
+    let verdict = || {
+        let store = GraphStore::open(&db).unwrap();
+        let symbol = store
+            .symbol_by_uid("app/models/settings.rb#Settings#change#method")
+            .unwrap()
+            .unwrap();
+        let env = store.envelope_for_name("change").unwrap();
+        assert!(env.lower_bound);
+        UnresolvedReach::default()
+            .may_reach(&store, &symbol, env.lower_bound)
+            .unwrap()
+    };
+    assert!(verdict());
+    std::fs::write(
+        &source,
+        "class Stamp\n  def tweak\n    ((self)).change\n  end\nend\n",
+    )
+    .unwrap();
+    update_file(root.path(), &db, path).unwrap();
+    assert!(!verdict());
+    build_graph(root.path(), &db).unwrap();
+    assert!(!verdict());
+}
+
+#[test]
+fn unknown_receiver_should_count_for_a_public_initialize() {
+    let root = tempfile::tempdir().unwrap();
+    write_tree(root.path());
+    std::fs::write(
+        root.path().join("app/models/widget.rb"),
+        "class Widget\n  def initialize; end\n  public :initialize\nend\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.path().join("lib/reset.rb"),
+        "def reset(widget)\n  widget.initialize\nend\n",
+    )
+    .unwrap();
+    let db = root.path().join("graph.db");
+    build_graph(root.path(), &db).unwrap();
+    let store = GraphStore::open(&db).unwrap();
+    let symbol = store
+        .symbol_by_uid("app/models/widget.rb#Widget#initialize#method")
+        .unwrap()
+        .unwrap();
+    let env = store.envelope_for_name("initialize").unwrap();
+    assert!(env.lower_bound);
+    assert!(
+        UnresolvedReach::default()
+            .may_reach(&store, &symbol, env.lower_bound)
+            .unwrap()
+    );
+}
+
+#[test]
+fn overridden_new_should_keep_calls_through_its_unknown_return_value() {
+    let root = tempfile::tempdir().unwrap();
+    write_tree(root.path());
+    std::fs::write(
+        root.path().join("app/models/stamp_factory.rb"),
+        "class StampFactory\n  def self.new; Settings.new; end\nend\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.path().join("lib/shift.rb"),
+        "def shift\n  StampFactory.new.change\nend\n",
+    )
+    .unwrap();
+    let db = root.path().join("graph.db");
+    build_graph(root.path(), &db).unwrap();
+    let store = GraphStore::open(&db).unwrap();
+    let symbol = store
+        .symbol_by_uid("app/models/settings.rb#Settings#change#method")
+        .unwrap()
+        .unwrap();
+    let env = store.envelope_for_name("change").unwrap();
+    assert!(env.lower_bound);
+    assert!(
+        UnresolvedReach::default()
+            .may_reach(&store, &symbol, env.lower_bound)
+            .unwrap()
     );
 }

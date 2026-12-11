@@ -349,7 +349,8 @@ pub fn impact(
     } else {
         // The step follows `what-changed`: only sites that may reach the
         // target raise it; `envelope` still counts every same-name site.
-        let reachable = UnresolvedReach::default().may_reach(store, &target)?;
+        let reachable =
+            UnresolvedReach::default().may_reach(store, &target, envelope.lower_bound)?;
         (risk_label(base, reachable), None)
     };
     let ref_suffix = if referenced_by_total != 0 {

@@ -546,8 +546,7 @@ it counts unresolved call sites once per distinct affected name, including
 deleted symbols. A positive count opens `envelope_note` with `lower bound:`
 and sets `epistemics.lower_bound`. Both commands raise assessed risk one
 step for plausible unresolved callers. For Ruby methods, the check uses
-Ruby sites, receiver and owner evidence, and keeps unknown value receivers
-except ordinary explicit calls to the private instance method `initialize`.
+Ruby sites, receiver and owner evidence, and keeps unknown value receivers.
 Other symbols, including deleted definitions without a graph owner, use
 the same-name count for the risk step.
 
