@@ -97,6 +97,7 @@ fn main() {
                                 Tier::Probable
                             },
                             site_line: copy + 1,
+                            site_byte: None,
                             receiver: None,
                             callee: None,
                         })
