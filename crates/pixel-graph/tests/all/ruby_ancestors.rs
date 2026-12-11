@@ -574,3 +574,73 @@ fn rails_test_subclasses_should_inherit_project_helpers_through_the_gem() {
     update_file(root, &db, "test/test_helper.rb").unwrap();
     assert_eq!(calls("Integration"), expected);
 }
+
+#[test]
+fn rails_test_constructor_should_follow_the_effective_superclass_after_updates() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let db = root.join("graph.db");
+    write(
+        root,
+        "test_helper.rb",
+        "class ActiveSupport::TestCase\n  def sign_in_as = nil\nend\n",
+    );
+    write(
+        root,
+        "alternate.rb",
+        "class Alternate\n  def sign_in_as = nil\nend\n",
+    );
+    write(
+        root,
+        "caller.rb",
+        "class Caller\n  def invoke\n    ::ActionDispatch::IntegrationTest.new.sign_in_as\n  end\nend\n",
+    );
+    let declaration = "integration.rb";
+    write(root, declaration, "# Provided by Rails\n");
+    let calls = || {
+        calls_from(
+            &GraphStore::open(&db).unwrap(),
+            &uid("caller.rb", "Caller#invoke"),
+        )
+    };
+    let inherited = vec![edge(
+        "sign_in_as",
+        "ActiveSupport::TestCase#sign_in_as",
+        Tier::Probable,
+    )];
+    build_graph(root, &db).unwrap();
+    assert_eq!(calls(), inherited);
+
+    write(
+        root,
+        declaration,
+        "class ActionDispatch::IntegrationTest < Alternate\nend\n",
+    );
+    update_file(root, &db, declaration).unwrap();
+    assert_eq!(
+        calls(),
+        vec![edge("sign_in_as", "Alternate#sign_in_as", Tier::Probable)]
+    );
+
+    write(
+        root,
+        declaration,
+        "module ActionDispatch::IntegrationTest\nend\n",
+    );
+    update_file(root, &db, declaration).unwrap();
+    assert!(calls().is_empty());
+    assert_eq!(
+        unresolved_from(
+            &GraphStore::open(&db).unwrap(),
+            &uid("caller.rb", "Caller#invoke")
+        )
+        .into_iter()
+        .filter(|name| name == "sign_in_as")
+        .collect::<Vec<_>>(),
+        ["sign_in_as"]
+    );
+
+    write(root, declaration, "# Provided by Rails\n");
+    update_file(root, &db, declaration).unwrap();
+    assert_eq!(calls(), inherited);
+}

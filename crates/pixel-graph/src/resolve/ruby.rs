@@ -175,9 +175,10 @@ impl Index {
             if self.constants.contains(owner) && !self.classes.contains(owner) {
                 continue;
             }
+            self.constants.insert(owner.into());
+            self.classes.insert(owner.into());
             let mixins = self.mixins.entry(owner.into()).or_default();
             if !mixins.iter().any(|m| m.kind == "superclass") {
-                self.constants.insert(owner.into());
                 mixins.push(Mixin {
                     // A rooted target needs no lexical file or line.
                     file: 0,
