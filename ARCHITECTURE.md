@@ -828,6 +828,10 @@ envelope talks to the daemon socket directly.
   the target without redefining the called method. Stored receiver text
   normalizes AST-confirmed `Foo.new(args)` and `Job.set(args)` to `Foo.new`
   and `Job.set`; the written callee remains separate from the resolved target.
+  RSpec's `described_class` is stored as the constant its innermost example
+  group names (`extract/ruby_rspec.rs`), so `described_class.new(1).total`
+  is the receiver `Billing::Invoice.new`; a string-described group inherits
+  its parent's, shared examples or a redefinition name none.
 - A TS/JS method call on `this.<field>` stores, as its receiver, the class
   the enclosing class states for that field (constructor parameter
   property or typed field declaration), marked `.UserService`

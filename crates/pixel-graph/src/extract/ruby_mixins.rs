@@ -134,7 +134,7 @@ fn nearest_owner(node: Node) -> Option<Node> {
 
 /// The text of a literal constant path (`A`, `A::B`, `::A::B`), or `None`
 /// for any other expression.
-fn constant_text(w: &Walker, node: Node) -> Option<String> {
+pub(super) fn constant_text(w: &Walker, node: Node) -> Option<String> {
     match node.kind() {
         "constant" => Some(w.text(node)),
         "scope_resolution" => {
