@@ -1,0 +1,1 @@
+**brief:** a brief whose window ended before its worker ran a single search no longer logs `stages.search_ms` equal to the deadline in the decision log: the search stage (and the ranking after it) is absent, as for any brief that never searched, instead of reporting the time a late-scheduled worker took to start as a search.

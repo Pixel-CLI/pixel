@@ -1327,9 +1327,14 @@ fn edit<T>(state: &Mutex<Brief>, change: impl FnOnce(&mut Brief) -> T) -> T {
     change(&mut state.lock().unwrap_or_else(PoisonError::into_inner))
 }
 
-/// End the search stage now, unless an earlier step already ended it.
+/// End the search stage now, unless an earlier step already ended it. A
+/// brief that has spent no operation searched nothing (the window refused
+/// its first search to a worker scheduled late, #1519): its stage stays
+/// absent rather than logging the time the worker took to start.
 fn mark_searched(brief: &mut Brief) {
-    brief.searched_at.get_or_insert_with(Instant::now);
+    if brief.ops > 0 {
+        brief.searched_at.get_or_insert_with(Instant::now);
+    }
 }
 
 /// Whole milliseconds of `elapsed`, saturating.
@@ -7870,6 +7875,81 @@ mod tests {
         assert_eq!(value["deadline_ms"], 60);
     }
 
+    /// The brief of `prompt` whose worker starts only once its 60 ms window
+    /// has ended, as a loaded runner can schedule it, collected after that
+    /// worker returned: the order that logged `search_ms: 60` for a brief
+    /// that searched nothing (#1519). The fake's call log comes back beside
+    /// the result.
+    fn briefed_by_a_late_worker(prompt: &str, fake: Fake) -> (Finished, Vec<String>) {
+        let calls = Arc::clone(&fake.log);
+        let pending = try_start_with(
+            prompt,
+            OPEN,
+            Duration::from_millis(60),
+            move |deadline| {
+                std::thread::sleep(
+                    deadline.saturating_duration_since(Instant::now()) + Duration::from_millis(1),
+                );
+                Box::new(fake)
+            },
+            no_verdict,
+            model_high,
+            Around::default(),
+        )
+        .expect("the prompt starts a brief");
+        let waited = Instant::now();
+        while edit(&pending.state, |brief| brief.worked_at.is_none()) {
+            assert!(
+                waited.elapsed() < Duration::from_secs(5),
+                "the worker never returned"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let finished = pending.finish_with_record();
+        let calls = calls.lock().unwrap().clone();
+        (finished, calls)
+    }
+
+    #[test]
+    fn a_code_prompt_the_window_refused_every_search_should_log_no_search_stage() {
+        let mut fake = Fake::new();
+        fake.files = Ok(found(vec![hit("src/a.ts", 2)]));
+        let (finished, calls) = briefed_by_a_late_worker("callers of `fetchUser`", fake);
+        let record = finished.record;
+        // Nothing was asked of the index: the window refused the first search.
+        // The semantic hint is a free lookup, no operation.
+        let searches: Vec<&String> = calls
+            .iter()
+            .filter(|call| !call.starts_with("semantic_hint"))
+            .collect();
+        assert_eq!(searches, Vec::<&String>::new());
+        assert!(record.cut);
+        assert_eq!(record.deadline_ms, Some(60));
+        // A search that never ran is absent, not the time the worker took to
+        // be scheduled.
+        assert_eq!(record.stages.search_ms, None);
+        assert_eq!(record.stages.rank_ms, None);
+        assert_eq!(
+            record.to_json()["stages"]["search_ms"],
+            serde_json::Value::Null
+        );
+    }
+
+    #[test]
+    fn a_prose_prompt_the_window_refused_every_probe_should_log_no_search_stage() {
+        let mut fake = Fake::new();
+        fake.relevance = Ok(on_topic_answer());
+        let (finished, calls) = briefed_by_a_late_worker(PROSE, fake);
+        let record = finished.record;
+        assert_eq!(calls, Vec::<String>::new());
+        assert!(record.cut);
+        // The gate closed the brief on the probe that never answered; that
+        // close is no search either.
+        assert_eq!(record.gate, "closed");
+        assert_eq!(record.stages.search_ms, None);
+        assert_eq!(record.stages.rank_ms, None);
+    }
+
     #[test]
     fn a_complete_brief_should_log_each_stage_it_ran_and_no_cut() {
         let mut fake = Fake::new();
@@ -7936,6 +8016,31 @@ mod tests {
             work_stages(started, None, Some(at(100)), at(120), true),
             (None, None)
         );
+    }
+
+    #[test]
+    fn mark_searched_should_end_the_stage_once_and_only_after_an_operation() {
+        // The window refused the first search: no stage ran.
+        let mut refused = Brief::default();
+        mark_searched(&mut refused);
+        assert_eq!(refused.searched_at, None);
+        // One operation is a search that ran.
+        let before = Instant::now();
+        let mut searched = Brief {
+            ops: 1,
+            ..Brief::default()
+        };
+        mark_searched(&mut searched);
+        let after = Instant::now();
+        let at = searched.searched_at.expect("the stage ended");
+        assert!(before <= at && at <= after);
+        // A later mark keeps the end an earlier step recorded.
+        let earlier = before
+            .checked_sub(Duration::from_millis(5))
+            .unwrap_or(before);
+        searched.searched_at = Some(earlier);
+        mark_searched(&mut searched);
+        assert_eq!(searched.searched_at, Some(earlier));
     }
 
     #[test]
