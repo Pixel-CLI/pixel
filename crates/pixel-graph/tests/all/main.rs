@@ -33,4 +33,5 @@ mod ruby_source_switch;
 mod same_named_definitions;
 mod scoped_symbol_lookup;
 mod ts_bare_calls;
+mod ts_import_specifiers;
 mod unresolved_diagnostic;

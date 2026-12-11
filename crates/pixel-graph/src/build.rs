@@ -20,7 +20,7 @@ use xxhash_rust::xxh3::xxh3_64;
 use crate::extract::{
     FileExtraction, RawSymbol, extract_file, is_binstub_candidate, lang_of, lang_of_file,
 };
-use crate::imports::{PathSet, resolve_import_in, ruby as ruby_projects};
+use crate::imports::{PathSet, js as js_projects, resolve_import_in, ruby as ruby_projects};
 
 mod staging;
 use crate::mvp_adapter::ruby_switch::{self, RubySource};
@@ -202,7 +202,9 @@ pub const EXTRACTOR_VERSION_KEY: &str = "extractor_version";
 ///    ambiguous for the repo-wide tier (#1511). A member passed as a value
 ///    (`run(this.format)`, `onClick={store.save}`) records its object in
 ///    `arg_of` and is decided as the call `object.name()`.
-pub const EXTRACTOR_VERSION: &str = "35";
+/// 36: a bare TS/JS import resolves through the nearest `tsconfig.json`'s
+///    `paths` and `baseUrl` (`@/lib/x`), so its names bind at T1 (#1513).
+pub const EXTRACTOR_VERSION: &str = "36";
 
 /// True iff the graph's rows were written by the current extractor, from
 /// the Rust and Ruby sources the switches ask for now
@@ -420,16 +422,21 @@ pub fn indexability(root: &Path, rel: &str) -> Indexability {
 }
 
 /// True iff the graph walks read `rel`: a file of a supported language, a
-/// binstub whose shebang [`lang_of_file`] reads, or a `Gemfile.lock`. The
+/// binstub whose shebang [`lang_of_file`] reads, a `Gemfile.lock` or a
+/// `tsconfig*.json` ([`js_projects::is_manifest`]). The
 /// build, the freshness walks and [`indexability`] all filter through it, so
 /// they see one file set; a binstub that is not Ruby is walked and hashed,
 /// then extraction drops it, as it drops a generated blob. A lockfile is
 /// never extracted either, but it decides which `require`s name an external
 /// gem, so it is hashed into the freshness signature: a lockfile edited
 /// while no watcher ran makes the graph stale, and the delta that applies it
-/// re-resolves every Ruby import.
+/// re-resolves every Ruby import. A `tsconfig*.json` is hashed the same way
+/// for the TS/JS imports its `paths` and `baseUrl` bind.
 fn is_graph_candidate(rel: &str) -> bool {
-    lang_of(rel).is_some() || is_binstub_candidate(rel) || is_lockfile(rel)
+    lang_of(rel).is_some()
+        || is_binstub_candidate(rel)
+        || is_lockfile(rel)
+        || js_projects::is_manifest(rel)
 }
 
 /// `Gemfile.lock`, at the root or in any directory: the companion
@@ -973,7 +980,8 @@ const IMPORT_BATCH: i64 = 4096;
 /// build stored, a batch of rows at a time, asking the store which files
 /// exist ([`staging::SqlPathLookup`]): no file list is held in memory. The
 /// Ruby projects are read from the stored manifests (`Gemfile`,
-/// `*.gemspec`) and the lockfiles beside them.
+/// `*.gemspec`) and the lockfiles beside them; the TS/JS projects from the
+/// `tsconfig.json` files above the stored TS/JS files.
 fn resolve_staged_imports(root: &Path, store: &GraphStore) -> Result<(), BoxErr> {
     let manifests: Vec<String> = {
         let mut stmt = store.conn().prepare(
@@ -984,6 +992,14 @@ fn resolve_staged_imports(root: &Path, store: &GraphStore) -> Result<(), BoxErr>
         rows.collect::<rusqlite::Result<_>>()?
     };
     let projects = ruby_projects::Projects::load(root, &manifests);
+    let scripts: Vec<String> = {
+        let mut stmt = store
+            .conn()
+            .prepare("SELECT path FROM files WHERE lang IN ('ts', 'tsx', 'js') ORDER BY id")?;
+        let rows = stmt.query_map([], |r| r.get(0))?;
+        rows.collect::<rusqlite::Result<_>>()?
+    };
+    let scripts = js_projects::Projects::load(root, &scripts);
     let lookup = staging::SqlPathLookup::new(store);
     let mut after = 0i64;
     loop {
@@ -1002,7 +1018,8 @@ fn resolve_staged_imports(root: &Path, store: &GraphStore) -> Result<(), BoxErr>
         };
         after = last;
         for (import_id, import_path, importer) in rows {
-            let Some(target) = resolve_import_in(&import_path, &importer, &lookup, &projects)
+            let Some(target) =
+                resolve_import_in(&import_path, &importer, &lookup, &projects, &scripts)
             else {
                 continue;
             };
@@ -1919,16 +1936,19 @@ fn write_rows_in(
     let ruby_inputs = files.iter().any(|&(rel, _)| {
         ruby_projects::is_manifest(rel) || lang_of(rel) == Some("ruby") || is_binstub_candidate(rel)
     });
-    if paths_changed || ruby_inputs {
+    // A `tsconfig*.json` can rebind any TS/JS import of its tree.
+    let script_inputs = files.iter().any(|&(rel, _)| js_projects::is_manifest(rel));
+    if paths_changed || ruby_inputs || script_inputs {
         let paths: Vec<String> = store.files()?.into_iter().map(|f| f.path).collect();
         let projects = ruby_projects::Projects::load(root, &paths);
+        let scripts = js_projects::Projects::load(root, &paths);
         let lookup = PathSet::new(&paths);
         let mut stmt = store.conn().prepare(
             "SELECT f.path, i.path, t.path, i.resolved_file_id FROM imports i
              JOIN files f ON f.id = i.file_id LEFT JOIN files t ON t.id = i.resolved_file_id
-             WHERE ?1 OR f.lang = 'ruby'",
+             WHERE ?1 OR (?2 AND f.lang = 'ruby') OR (?3 AND f.lang IN ('ts', 'tsx', 'js'))",
         )?;
-        let mut rows = stmt.query([paths_changed])?;
+        let mut rows = stmt.query([paths_changed, ruby_inputs, script_inputs])?;
         while let Some(row) = rows.next()? {
             let importer: String = row.get(0)?;
             if staged.contains(importer.as_str()) || callers.contains(&importer) {
@@ -1937,7 +1957,7 @@ fn write_rows_in(
             let spec: String = row.get(1)?;
             let previous: Option<String> = row.get(2)?;
             let previous_id: Option<i64> = row.get(3)?;
-            let target = resolve_import_in(&spec, &importer, &lookup, &projects);
+            let target = resolve_import_in(&spec, &importer, &lookup, &projects, &scripts);
             if previous != target || (previous.is_none() && previous_id.is_some()) {
                 callers.insert(importer);
             }
@@ -2028,6 +2048,7 @@ fn resolve_changed_imports(
     }
     let all_paths: Vec<String> = store.files()?.into_iter().map(|f| f.path).collect();
     let projects = ruby_projects::Projects::load(root, &all_paths);
+    let scripts = js_projects::Projects::load(root, &all_paths);
     let lookup = PathSet::new(&all_paths);
     {
         let mut imports = store
@@ -2038,7 +2059,7 @@ fn resolve_changed_imports(
                 imports.query_map([id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
             for row in rows {
                 let (import_id, spec) = row?;
-                if let Some(path) = resolve_import_in(&spec, rel, &lookup, &projects)
+                if let Some(path) = resolve_import_in(&spec, rel, &lookup, &projects, &scripts)
                     && let Some(target) = store.file_by_path(&path)?
                 {
                     store.conn().exec_cached(
