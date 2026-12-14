@@ -519,7 +519,9 @@ Invariants enforced by `Service::handle`:
 - Every retrieval op (`search`, `resolve`, `targets`, `impact`, `uses`,
   `trace`, `changes`, `context`, `symbol`, `processes`, `clusters`, `plan`) gets an
   `epistemics` object. Ops that hit a cap name it in `basis` and mirror it as
-  a warning. Ops that attested nothing get a conservative not-closed-world
+  a warning. The `review_gate` result includes unresolved same-name caller
+  counts in `caps`, independently of the visible findings.
+  Ops that attested nothing get a conservative not-closed-world
   default instead of an implied claim of completeness. `search` also returns
   each cap that fired as `cap_hits` (`{kind, text}`, kinds `byte_cap`,
   `row_limit`, `ranked_pool`, `credential_hidden`), so a reader that already
