@@ -551,6 +551,11 @@ deleted symbols. A positive count opens `envelope_note` with `lower bound:`
 and sets `epistemics.lower_bound`. Both commands raise assessed risk one
 step for plausible unresolved callers. For Ruby methods, the check uses
 Ruby sites, receiver and owner evidence, and keeps unknown value receivers.
+For TypeScript and JavaScript functions, an unresolved bare call or reference
+needs the same file or a binding through the import graph. A bare name cannot
+dispatch to a class method. Member calls and callback references use receiver
+evidence from typed fields, direct nominal parameter annotations visible in the
+stored signature and named imports. Unknown value receivers remain possible.
 Other symbols, including deleted definitions without a graph owner, use
 the same-name count for the risk step.
 

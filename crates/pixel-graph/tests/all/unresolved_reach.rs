@@ -467,8 +467,11 @@ fn verdicts(cases: &[(&str, bool)]) {
 }
 
 #[test]
-fn sites_that_ruby_cannot_dispatch_to_the_method_do_not_count() {
+fn unrelated_sites_do_not_raise_dispatch_risk() {
     verdicts(&[
+        // form.js has no import of util.js. Its lexical change() and
+        // the Ruby calls cannot dispatch to this exported function.
+        ("app/javascript/util.js#change#function", false),
         // A class's own or a gem's `change`, a bare `change` in
         // another class or an RSpec block, a JavaScript call: none runs a
         // migration, wherever its directory.
@@ -535,8 +538,6 @@ fn sites_that_may_be_missed_callers_keep_counting() {
         ),
         // The block's value may be an Account.
         ("app/models/account.rb#Account#backfill_flag#method", true),
-        // Outside Ruby, every same-name site still counts.
-        ("app/javascript/util.js#change#function", true),
     ]);
 }
 
@@ -775,4 +776,123 @@ fn overridden_new_should_keep_calls_through_its_unknown_return_value() {
             .may_reach(&store, &symbol, env.lower_bound)
             .unwrap()
     );
+}
+
+#[test]
+fn script_risk_should_follow_imports_and_receivers_without_hiding_uncertainty() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let db_dir = tempfile::tempdir().unwrap();
+    let db = db_dir.path().join("graph.db");
+    std::fs::write(
+        root.join("known.ts"),
+        "import { format } from './lib'; export function known() { return format() }\n",
+    )
+    .unwrap();
+    let lib = root.join("lib.ts");
+    std::fs::write(&lib, "export function format() { return 1 }\n").unwrap();
+    std::fs::write(
+        root.join("other.ts"),
+        "export function format() { return 3 }\nexport const obj = {};\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("barrel.ts"), "export { format } from './lib';\n").unwrap();
+    git(root, &["init", "-q"]);
+    git(root, &["add", "."]);
+    git(
+        root,
+        &["-c", "commit.gpgsign=false", "commit", "-qm", "base"],
+    );
+    std::fs::write(&lib, "export function format() { return 2 }\n").unwrap();
+    let client = root.join("client.tsx");
+    // Top-level sites have no source symbol. They remain unresolved even
+    // when the binding itself is unambiguous.
+    for (source, want) in [
+        ("import { obj } from './other'; obj.format();", "LOW"),
+        (
+            "class B { other: Other; show() { this.other.format() } }",
+            "LOW",
+        ),
+        (
+            "export function use(obj: Other) { return obj.format() }",
+            "LOW",
+        ),
+        (
+            "import { obj } from './other'; <Button onClick={obj.format} />;",
+            "LOW",
+        ),
+        ("format();", "LOW"),
+        ("consume(format);", "LOW"),
+        ("import { format } from './lib'; consume(format);", "MEDIUM"),
+        ("consume(this.format);", "MEDIUM"),
+        ("import { format } from './lib'; format();", "MEDIUM"),
+        ("import { format } from './barrel'; format();", "MEDIUM"),
+        (
+            "export function use(obj: any) { return obj.format() }",
+            "MEDIUM",
+        ),
+        ("dynamic.format();", "MEDIUM"),
+    ] {
+        std::fs::write(&client, source).unwrap();
+        build_graph(root, &db).unwrap();
+        let store = GraphStore::open(&db).unwrap();
+        let uid = "lib.ts#format#function";
+        let result = impact(&store, uid, Direction::Upstream, 1, 50).unwrap();
+        assert_eq!(result.counts_by_depth[0], 1, "{source}");
+        assert!(result.envelope.lower_bound, "{source}");
+        assert_eq!(result.risk, want, "{source}");
+        let report = detect(&store, root, Some("HEAD"), false).unwrap();
+        assert_eq!(report.risk, want, "{source}");
+        assert!(report.envelope.lower_bound);
+        assert_eq!(
+            report.envelope_note.contains("none can raise"),
+            want == "LOW"
+        );
+    }
+}
+
+#[test]
+fn bare_script_sites_should_never_raise_method_risk_but_possible_instances_should() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let db_dir = tempfile::tempdir().unwrap();
+    let db = db_dir.path().join("graph.db");
+    std::fs::write(root.join("owner.js"), "export class Owner { format() {} }").unwrap();
+    std::fs::write(root.join("other.ts"), "export class Other { format() {} }").unwrap();
+    std::fs::write(root.join("example.rb"), "def other\n  obj.format()\nend\n").unwrap();
+    let client = root.join("client.ts");
+    build_graph(root, &db).unwrap();
+    for (source, possible) in [
+        ("format()", false),
+        ("consume(format)", false),
+        (
+            "export function use(obj: Other) { return obj.format() }",
+            false,
+        ),
+        (
+            "export function use(obj: Owner) { return obj.format() }",
+            true,
+        ),
+        (
+            "export function use<T>(obj: T) { return obj.format() }",
+            true,
+        ),
+        ("obj.format()", true),
+    ] {
+        std::fs::write(&client, source).unwrap();
+        update_file(root, &db, "client.ts").unwrap();
+        let store = GraphStore::open(&db).unwrap();
+        let sym = store
+            .symbol_by_uid("owner.js#Owner.format#method")
+            .unwrap()
+            .unwrap();
+        assert!(!store.unresolved_named("format").unwrap().is_empty());
+        assert_eq!(
+            UnresolvedReach::default()
+                .may_reach(&store, &sym, true)
+                .unwrap(),
+            possible,
+            "{source}"
+        );
+    }
 }

@@ -30,8 +30,11 @@
 //!
 //! An ancestor the graph cannot name (a gem's class, a dynamic `include`)
 //! relates nothing, as in the resolver; a block run by `instance_eval` is
-//! read with the `self` around it. Every other symbol keeps the name-wide
+//! read with the `self` around it. TS/JS functions and methods use lexical
+//! bindings and receiver evidence in `script`. Other symbols keep the name-wide
 //! count (`GraphStore::envelope_for_name`).
+
+mod script;
 
 use super::ruby::{self, constant_path};
 use crate::extract::ruby_callbacks::ROUTE_REFERENCE;
@@ -67,7 +70,19 @@ impl UnresolvedReach {
         if !has_same_name_sites {
             return Ok(false);
         }
-        let Some(owner) = ruby_method_owner(store, sym)? else {
+        if !matches!(sym.kind, SymbolKind::Function | SymbolKind::Method) {
+            return Ok(true);
+        }
+        let Some(file) = store.file_by_id(sym.file_id)? else {
+            return Ok(true);
+        };
+        if crate::extract::is_script(&file.lang) {
+            return script::may_reach(store, sym);
+        }
+        if file.lang != "ruby" || sym.kind != SymbolKind::Method {
+            return Ok(true);
+        }
+        let Some(owner) = split_owner(&sym.qualified, &sym.name) else {
             return Ok(true);
         };
         let index = match &mut self.ruby {
@@ -104,23 +119,6 @@ impl UnresolvedReach {
         }
         Ok(false)
     }
-}
-
-/// `sym` as a Ruby method, or `None` for any other symbol.
-fn ruby_method_owner<'a>(
-    store: &GraphStore,
-    sym: &'a SymbolRow,
-) -> Result<Option<&'a str>, StoreError> {
-    if sym.kind != SymbolKind::Method {
-        return Ok(None);
-    }
-    let Some(file) = store.file_by_id(sym.file_id)? else {
-        return Ok(None);
-    };
-    if file.lang != "ruby" {
-        return Ok(None);
-    }
-    Ok(split_owner(&sym.qualified, &sym.name))
 }
 
 /// `Admin::Report#run` with name `run` → `Admin::Report`.
