@@ -353,7 +353,8 @@ repository file.
   search reads the 16M cache bytes directly, with no network fallback when
   a marker exists but weights are missing.
 - `pixel index-unpack <path|url>` (`crates/pixel/src/index_cmd.rs`,
-  `FETCH_CAP` 2 GiB).
+  `PACK_CAP` 16 GiB including tar headers and trailing bytes, 30 minutes
+  per HTTP transfer and 120 seconds per transport read).
 - `pixel reference setup`: `git clone`/`git fetch` (through `GitRunner`) from
   each repository URL recorded in `.pixel/reference.json`; the manifest is
   user-authored, so no destination is invented and no URL is guessed.
@@ -966,16 +967,20 @@ retention remain those described below.
 
 - **Scenario**: `pixel index-unpack https://…` installs a bundle built by
   someone else.
-- **Mitigation**: each member's xxh3 is checked against the bundle's own
-  manifest; only the files `pixel index pack` writes are accepted as members
-  (since 0.7.0); the target `.pixel/` passes `pixel_git::sidecar::check` and
-  the staging directory is created without following links; a live index is
-  not overwritten without `--force`.
+- **Mitigation**: only regular tar members that `pixel index-pack` writes
+  are accepted. Each member is streamed to a private temporary directory,
+  then its size and xxh3 are checked against the bundle's own manifest
+  (at most 64 KiB). Duplicate, extra and missing members are rejected.
+  The target `.pixel/` passes `pixel_git::sidecar::check` before staging
+  and again before publication. A live daemon requires `--force`.
 - **Status**: Partial.
 - **Residual**: the check proves integrity against corruption, not
   authenticity: a bundle is exactly as trustworthy as whoever produced it and
   where it was fetched from (`http://` is accepted), and it lands in
-  `.pixel/` with the trust of T6.
+  `.pixel/` with the trust of T6. Staging needs disk space for the new
+  files alongside the old index. Abrupt termination can leave a private
+  `.unpack-*` directory. Publication uses one rename per file, so an I/O
+  error during publication can leave a mixture of generations.
 
 ### T20. The update path installs a tampered binary (T, E, B7)
 
