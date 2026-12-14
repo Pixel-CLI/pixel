@@ -265,6 +265,9 @@ Machine-wide:
   serializes directory recovery; live legacy directory owners still block entry.
   Journal admission, retries and recovery run inside that ownership interval. Guarded git
   mutations write nothing under `.pixel/` except `reconcile-conflict.json`.
+  Publish journal input hashes use `publish-v2:` plus a SHA-256 digest of the
+  JSON tuple (message, ordered paths, optional expected HEAD, sorted fingerprint
+  map, push, amend). Earlier bare digests conflict on retry in either direction.
   Publish recovery schema 2 records the real worktree index path and branch,
   pre-HEAD/index and owned post-staging checksum. Restoration takes Git’s index
   lock and refuses drift; refused snapshots stay durable, while successful

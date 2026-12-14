@@ -488,3 +488,101 @@ fn recovery_should_report_an_unattempted_requested_push_as_incomplete() {
     );
     assert_eq!(git(root.path(), &["rev-parse", "HEAD"]), committed);
 }
+
+/// A conflict must leave the original operation resumable, including the
+/// index and any unrelated staging that belongs to the user.
+fn assert_publish_conflict(root: &Path, state: &Path, retry: &PublishOptions) {
+    let head = git(root, &["rev-parse", "HEAD"]);
+    let index = actual_index(root);
+    let journal = journal_record_path(state, &repo_identity(root), &retry.request_id);
+    let before = std::fs::read(&index).unwrap();
+    let record = std::fs::read(&journal).unwrap();
+    let error = publish_with_state(root, retry, None, state).unwrap_err();
+    assert!(error.starts_with("idempotency conflict:"), "{error}");
+    assert_eq!(git(root, &["rev-parse", "HEAD"]), head);
+    assert_eq!(std::fs::read(index).unwrap(), before);
+    assert_eq!(std::fs::read(journal).unwrap(), record);
+}
+
+#[test]
+fn publish_identity_should_reject_an_amend_before_resuming_a_new_commit() {
+    let repo = TempDir::new().unwrap();
+    let storage = TempDir::new().unwrap();
+    let (root, state) = (repo.path(), storage.path());
+    init_repo(root);
+    let base = git(root, &["rev-parse", "HEAD"]);
+    std::fs::write(root.join("new.txt"), "new").unwrap();
+    std::fs::write(root.join("base.txt"), "other work").unwrap();
+    git(root, &["add", "base.txt"]);
+    let mut opts = publish_options("append");
+    interrupt_publish(root, state, &opts, "journal:started");
+    opts.amend = true;
+    assert_publish_conflict(root, state, &opts);
+    opts.amend = false;
+    let receipt = publish_with_state(root, &opts, None, state).unwrap();
+    assert_eq!(git(root, &["rev-parse", "HEAD^"]), base);
+    assert_eq!(receipt["head"], git(root, &["rev-parse", "HEAD"]).trim());
+    assert_eq!(git(root, &["show", ":base.txt"]), "other work");
+    assert_eq!(git(root, &["show", "HEAD:base.txt"]), "base\n");
+}
+
+#[test]
+fn publish_identity_should_check_each_field_before_replaying_a_receipt() {
+    let repo = TempDir::new().unwrap();
+    let storage = TempDir::new().unwrap();
+    let (root, state) = (repo.path(), storage.path());
+    init_repo(root);
+    std::fs::write(root.join("a,b"), "combined").unwrap();
+    let mut opts = publish_options("paths");
+    opts.files = vec!["a,b".into()];
+    let receipt = publish_with_state(root, &opts, None, state).unwrap();
+    let mut retry = opts.clone();
+    retry.files = vec!["a".into(), "b".into()];
+    assert_publish_conflict(root, state, &retry);
+    retry = opts.clone();
+    retry.amend = true;
+    assert_publish_conflict(root, state, &retry);
+    retry = opts.clone();
+    retry.push = true;
+    assert_publish_conflict(root, state, &retry);
+    retry = opts.clone();
+    retry.message.push('!');
+    assert_publish_conflict(root, state, &retry);
+    retry = opts.clone();
+    retry.expected_head = Some(String::new());
+    assert_publish_conflict(root, state, &retry);
+    retry = opts.clone();
+    retry
+        .expected_fingerprints
+        .insert("a,b".into(), "fp".into());
+    assert_publish_conflict(root, state, &retry);
+    assert_eq!(
+        publish_with_state(root, &opts, None, state).unwrap(),
+        receipt
+    );
+}
+
+#[test]
+fn publish_identity_should_refuse_unprovable_legacy_records_in_both_phases() {
+    let repo = TempDir::new().unwrap();
+    let storage = TempDir::new().unwrap();
+    let (root, state) = (repo.path(), storage.path());
+    init_repo(root);
+    std::fs::write(root.join("new.txt"), "new").unwrap();
+    let opts = publish_options("legacy");
+    let key = repo_identity(root);
+    let journal = OperationJournal::with_state_root(state.to_owned());
+    let legacy = sha256_hex("fail closed\0new.txt\0\0false");
+    journal
+        .begin(&opts.request_id, JournalOperation::Publish, &key, &legacy)
+        .unwrap();
+    assert_publish_conflict(root, state, &opts);
+    journal
+        .complete(
+            &opts.request_id,
+            &key,
+            serde_json::json!({"published": true}),
+        )
+        .unwrap();
+    assert_publish_conflict(root, state, &opts);
+}
