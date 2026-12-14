@@ -1067,6 +1067,9 @@ retention remain those described below.
   Publish recovery schema 2 binds snapshots to the worktree index and branch,
   takes Git’s index lock and refuses drift rather than rewinding later history.
   Legacy/unreadable snapshots are retained for manual recovery.
+  Squash checks the branch and tip around commit, uses conditional named
+  ref updates for reset and rollback, and pins the leased push to the
+  observed commit. External Git clients do not share Pixel’s lock.
 - **Status**: Accepted.
 - **Residual**: both are local, best-effort and writable by the same user;
   they help debugging, not forensics.

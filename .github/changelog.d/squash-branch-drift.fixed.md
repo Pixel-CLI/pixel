@@ -1,0 +1,1 @@
+**ops:** Squash checks for branch changes before resetting and committing. A failed rollback reports a conflict and preserves later commits. Leased pushes send the observed squash even if the local branch subsequently advances.

@@ -82,7 +82,7 @@ fn resolve_git_dir(root: &Path) -> std::path::PathBuf {
 /// is invoked, that abort would destroy their in-progress work — and a
 /// paused `rebase -i` leaves a clean `status --porcelain`, so the dirty
 /// check does not catch it. Refuse up front instead.
-fn integration_in_progress(root: &Path) -> Option<&'static str> {
+pub(crate) fn integration_in_progress(root: &Path) -> Option<&'static str> {
     let git_dir = resolve_git_dir(root);
     if git_dir.join("rebase-merge").is_dir() || git_dir.join("rebase-apply").is_dir() {
         return Some("a rebase");

@@ -270,8 +270,9 @@ Machine-wide:
   lock and refuses drift; refused snapshots stay durable, while successful
   commits remove them. Legacy snapshots require manual recovery. Observed-commit
   retries return the recorded OID; an unattempted requested push remains an explicit
-  incomplete error. Rewrite recovery compares the recorded branch/head and uses
-  a named-ref compare-and-swap, never a reset of whichever branch is current.
+  incomplete error. Rewrite checks branch and tip at the reset and commit
+  boundaries. Reset and rollback compare and swap the named branch. The
+  leased push sends the observed squash OID to the full destination ref.
   Branch creation and fast-forward journal `ref_update_started` intent with
   worktree/branch identity before Git runs; retries acknowledge the exact target.
   Branch creation uses one atomic Git create-and-checkout operation.
