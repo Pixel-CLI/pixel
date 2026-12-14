@@ -101,17 +101,15 @@ pub(crate) struct Record {
     pub(crate) elapsed_ms: u64,
     /// The packet was cut short (its window ended before the chain did, or
     /// the op cap refused an operation): what was rendered is hedged as
-    /// partial. Not set when only the probes ran past the window: a hook
-    /// gives them `PROBE_FLOOR` after a complete chain, so `elapsed_ms` can
-    /// exceed `deadline_ms` with nothing lost. A probe its own deadline ended
-    /// is that probe's `timeout` in `probes`, not a cut.
+    /// partial. A probe that ran out of time has its own `timeout` in
+    /// `probes` and leaves a complete packet intact.
     pub(crate) cut: bool,
     /// The window the brief was given, for the chain; `None` for a prompt
     /// that got none.
     pub(crate) deadline_ms: Option<u64>,
     /// Where `elapsed_ms` went, stage by stage.
     pub(crate) stages: Stages,
-    /// Where the evidence came from: `daemon` or `local`.
+    /// The initial route, before possible text recovery: `daemon` or `local`.
     pub(crate) route: Option<&'static str>,
     /// What the daemon start the prompt gave came to, when it gave one and
     /// the hook saw the outcome (`launched`, `running`, `skipped: …`).

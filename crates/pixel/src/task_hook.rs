@@ -28,11 +28,8 @@ const fn decision_timeout(provider: TaskProvider) -> Duration {
 const _: () = assert!(
     pixel_setup::config::BRIEF_WINDOW_MAX_MS + 1_500 <= PI_DECISION_TIMEOUT.as_millis() as u64
 );
-// The probes' ceiling (5 s after the prompt) leaves a second of the decision to print the merged brief.
-const _: () = assert!(5_000 + 1_000 <= PI_DECISION_TIMEOUT.as_millis() as u64);
 /// What of the decision window printing the answer needs: the brief and its
-/// probes end that much before the decision does (the second the probes'
-/// ceiling above leaves).
+/// probes end that much before the decision does.
 const PRINT_RESERVE: Duration = Duration::from_millis(1_000);
 
 /// The instant a decision that starts at `now` must have its answer ready by:
@@ -1742,7 +1739,7 @@ fn start_brief(
         id: brief_session(payload).map(str::to_string),
         transcript: string(payload, &["transcript_path", "transcriptPath"])
             .map(std::path::PathBuf::from),
-        until: crate::hook_input::answer_by(),
+        timing: crate::hook_input::timing(),
     };
     crate::execution_brief::chain::start_in(&prompt, &root, parts, session)
 }
@@ -1971,7 +1968,7 @@ fn respond(provider: TaskProvider, event: TaskHookEvent, part: Option<BriefPart>
     crate::hook_input::test_panic("before-response");
     // One instant for every stage that works for this answer; what is left of
     // the decision window after it is what printing the answer needs.
-    crate::hook_input::fix_answer_by(answer_by(provider, std::time::Instant::now()));
+    crate::hook_input::fix_timing(started, answer_by(provider, std::time::Instant::now()));
     let mut recovered_head = false;
     let mut output = if let Some(raw) = &raw {
         let later = part.filter(|part| part.index > 1 && event == TaskHookEvent::PromptSubmit);

@@ -132,15 +132,18 @@ The same decision shape is `classify.md`.
   OpenCode cuts the command off at 1.2 s). `PIXEL_BRIEF_WINDOW_MS`, then
   `brief_window_ms` of the repository's and then the global `config.yaml`,
   replace the default; the result is clamped to 250 ms to 4,500 ms.
-- **Answer deadline.** A hook fixes one instant when it has read its payload:
-  the host decision window less 1 s, 7 s (5 s for Pi). The brief's window and
-  its probes end at or before it. The probe stage gets at least 1,200 ms
-  (`PROBE_FLOOR`) when the chain used its window up, never beyond 5 s after the
-  prompt (`PROBE_CEILING`) and never beyond the answer deadline. `pixel brief`
-  has no such deadline.
-- **Daemon.** Every daemon request the brief makes carries the same instant as
-  `deadline_unix_ms` (`ops.md`); a request that expired in the queue is
-  answered `BUSY_REPOSITORY` without running.
+- **Answer deadline.** The hook measures from entry, before the stdin read.
+  Work including probes stops at 90% of the configured window (2,700 ms
+  by default), or sooner at the host decision deadline less 1 s. The last
+  tenth is reserved for delivery. `deadline_ms` reports the work budget.
+  The host's separate limit for task enforcement is unchanged.
+- **Daemon.** Hook requests share the first half of the configured window,
+  ping included. Each request carries the earlier deadline as
+  `deadline_unix_ms` (`ops.md`). Once that budget runs out, literal searches
+  and relevance can still read the local text index covering HEAD, without
+  opening the graph. Relevance needs at least two query keywords in one
+  file to recover. The recorded route describes the initial selection.
+  `pixel brief` keeps the full command window for all operations.
 - **Ops.** At most six operations (`MAX_OPS`); the deadline, not the count, is
   the invariant. A chain cut by the window renders what it has and says
   `coverage: n/m` and `packet partial`; the decision record has `cut: true`.

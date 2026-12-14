@@ -8,8 +8,8 @@
 //! Neither route builds an index or a graph, refreshes one, or starts a
 //! daemon (`autostart.rs` does that, beside the brief, for the next prompt):
 //! local graph reads require freshness; daemon graph reads opt into the
-//! published generation and preserve its staleness notice. Every daemon request carries what is left of the brief's
-//! shared window as its socket timeout.
+//! published generation and preserve its staleness notice. Hook requests share one daemon deadline so
+//! a slow reply leaves time for text evidence from the published shard.
 
 use std::collections::HashSet;
 use std::os::unix::net::UnixStream;
@@ -67,6 +67,8 @@ struct Live {
     staleness: Staleness,
     root: PathBuf,
     route: Route,
+    /// Hook requests reserve the tail of the window for local text reads.
+    daemon_until: Option<Instant>,
     /// The graph, opened read-only and checked for currency on first use;
     /// the failure is kept so the next operation does not repeat the check.
     graph: Mutex<Option<Result<GraphStore, String>>>,
@@ -77,13 +79,23 @@ struct Live {
 
 /// The live source for `root`: the daemon when its socket answers a ping on
 /// this build's protocol within `deadline`, the local readers otherwise.
-pub(super) fn open(root: &Path, deadline: Instant) -> Box<dyn Evidence> {
-    let route = if daemon_serves(root, deadline) {
+pub(super) fn open(
+    root: &Path,
+    deadline: Instant,
+    daemon_until: Option<Instant>,
+) -> Box<dyn Evidence> {
+    let route = if daemon_serves(root, daemon_until.map_or(deadline, |end| end.min(deadline))) {
         Route::Daemon
     } else {
         Route::Local
     };
-    Box::new(Live::new(root, route))
+    let mut live = Live::new(root, route);
+    // No listener is the normal local route. A stalled ping, like a stalled
+    // request, should never spend the recovery time checking the graph.
+    if route == Route::Daemon || daemon_until.is_some_and(|end| Instant::now() >= end) {
+        live.daemon_until = daemon_until;
+    }
+    Box::new(live)
 }
 
 impl Live {
@@ -92,13 +104,19 @@ impl Live {
             staleness: Staleness::default(),
             root: root.to_path_buf(),
             route,
+            daemon_until: None,
             graph: Mutex::new(None),
             set: Mutex::new(None),
         }
     }
 
+    fn text_only(&self) -> bool {
+        self.daemon_until.is_some_and(|end| Instant::now() >= end)
+    }
+
     /// One request to the daemon on its own connection.
     fn ask(&self, request: &Request, deadline: Instant) -> Result<Value, String> {
+        let deadline = self.daemon_until.map_or(deadline, |end| end.min(deadline));
         let mut stream = connect(&self.root, deadline)
             .ok_or_else(|| "no daemon answered within the window".to_string())?;
         let response = crate::roundtrip_by(&mut stream, request, Some(unix_ms_at(deadline)))
@@ -119,6 +137,9 @@ impl Live {
         &self,
         read: impl FnOnce(&GraphStore) -> Result<T, String>,
     ) -> Result<T, String> {
+        if self.text_only() {
+            return Err("daemon window ended".into());
+        }
         let mut slot = self.graph.lock().unwrap_or_else(PoisonError::into_inner);
         match slot.get_or_insert_with(|| open_current_graph(&self.root)) {
             Ok(store) => read(store),
@@ -432,7 +453,12 @@ impl Evidence for Live {
 
                     stale_ok: true,
                 };
-                Ok(search_rows(&self.ask(&request, deadline)?))
+                match self.ask(&request, deadline) {
+                    Err(_) if self.text_only() && Instant::now() < deadline => {
+                        self.local_grep(pattern, limit)
+                    }
+                    reply => Ok(search_rows(&reply?)),
+                }
             }
             Route::Local => self.local_grep(pattern, limit),
         }
@@ -607,9 +633,9 @@ impl Evidence for Live {
     }
 
     fn relevance(&self, typed: &str, deadline: Instant) -> Result<RelevanceAnswer, String> {
-        let block = match self.route {
-            Route::Daemon => {
-                let data = self.ask(
+        let reply = match self.route {
+            Route::Daemon => self
+                .ask(
                     &Request::TargetsFacts {
                         task: typed.to_string(),
                         limit: Some(RELEVANCE_TARGETS),
@@ -617,10 +643,22 @@ impl Evidence for Live {
                         stale_ok: true,
                     },
                     deadline,
-                )?;
-                relevance_block(&data)?
+                )
+                .and_then(|data| relevance_block(&data)),
+            Route::Local if self.text_only() => Err("no daemon answered within the window".into()),
+            Route::Local => self.local_relevance(typed),
+        };
+        let block = match reply {
+            Err(reason) if self.text_only() && Instant::now() < deadline => {
+                let set = self.index_set().map_err(|_| reason.clone())?;
+                let local = relevance_on(&set, None, typed)?;
+                // Never turn a daemon miss into an empty "files: none" brief.
+                if !local.cofiles.iter().any(|file| file.keywords.len() >= 2) {
+                    return Err(reason);
+                }
+                local
             }
-            Route::Local => self.local_relevance(typed)?,
+            reply => reply?,
         };
         Ok(relevance_answer(&block, is_french(typed)))
     }
@@ -654,6 +692,9 @@ impl Evidence for Live {
         limit: usize,
         deadline: Instant,
     ) -> Result<Vec<MeaningHit>, String> {
+        if self.text_only() {
+            return Err("daemon window ended".into());
+        }
         if !super::words::enabled(std::env::var(super::words::WORDS_ENV).ok().as_deref()) {
             return Err("plain-word leads are off".into());
         }
@@ -1794,6 +1835,72 @@ mod tests {
     }
 
     #[test]
+    fn stalled_hooks_should_recover_text_without_querying_the_graph_or_inventing_a_match() {
+        use crate::execution_brief::steps::testing::{git, repo};
+
+        let dir = repo(&[(
+            "ledger.go",
+            "// disputed refunds\nfunc ChargePayment() {}\n",
+        )]);
+        let root = dir.path();
+        for n in 0..50 {
+            std::fs::write(root.join(format!("misc{n}.go")), "package unrelated\n").unwrap();
+        }
+        git(root, &["add", "."]);
+        git(
+            root,
+            &[
+                "-c",
+                "user.name=Bench",
+                "-c",
+                "user.email=bench@example.org",
+                "commit",
+                "-qm",
+                "base",
+            ],
+        );
+        let deadline = Instant::now() + WINDOW;
+        let expired = Instant::now();
+        let missing = open(root, deadline, Some(expired));
+        assert_eq!(
+            missing.relevance("disputed refunds", deadline).unwrap_err(),
+            "no daemon answered within the window"
+        );
+        assert!(!root.join(".pixel").exists());
+
+        IndexSet::open_or_build(root, Box::new(TrigramExtractor)).unwrap();
+        for route in [Route::Daemon, Route::Local] {
+            let mut live = Live::new(root, route);
+            live.daemon_until = Some(expired);
+            let rows = live.files_matching("ChargePayment", deadline).unwrap();
+            assert_eq!(
+                rows.hits,
+                [RichHit {
+                    path: "ledger.go".into(),
+                    line: 2,
+                    text: Some("func ChargePayment() {}".into())
+                }]
+            );
+            let found = live.relevance("disputed refunds", deadline).unwrap();
+            assert!(!found.input.graph);
+            assert_eq!(found.lines[0].path, "ledger.go");
+            for task in ["disputed astronomy", "planet astronomy"] {
+                assert_eq!(
+                    live.relevance(task, deadline).unwrap_err(),
+                    "no daemon answered within the window"
+                );
+            }
+            assert_eq!(
+                live.word_leads("disputed refunds", 3, deadline)
+                    .unwrap_err(),
+                "daemon window ended"
+            );
+            assert!(live.with_graph(|_| Ok(())).is_err());
+            assert!(live.graph.lock().unwrap().is_none());
+        }
+    }
+
+    #[test]
     fn index_current_should_be_false_without_a_shard() {
         let (_root_tmp, root) = scratch("no-shard");
         assert!(!index_current(&root));
@@ -1894,7 +2001,7 @@ mod tests {
             let daemon =
                 FakeDaemon::with_staleness(&root, pixel_daemon::api::PROTOCOL_VERSION, lag);
             let deadline = Instant::now() + WINDOW;
-            let live = open(&root, deadline);
+            let live = open(&root, deadline, None);
             let state = Mutex::new(Brief::default());
             let plan = Plan::from_prompt("Where is `go` defined?").unwrap();
             chain::run(&plan, live.as_ref(), &state, deadline);
@@ -1969,7 +2076,7 @@ mod tests {
             // version it does not know is never sent a request.
             let newer = FakeDaemon::start(&root, pixel_daemon::api::PROTOCOL_VERSION + 1);
             assert!(!daemon_serves(&root, deadline));
-            assert_eq!(open(&root, deadline).route(), "local");
+            assert_eq!(open(&root, deadline, None).route(), "local");
             assert!(
                 newer
                     .requests()
@@ -2022,10 +2129,10 @@ mod tests {
     fn open_should_name_the_route_it_chose() {
         let (_root_tmp, root) = scratch("route-name");
         let deadline = Instant::now() + WINDOW;
-        assert_eq!(open(&root, deadline).route(), "local");
+        assert_eq!(open(&root, deadline, None).route(), "local");
         {
             let _daemon = FakeDaemon::start(&root, pixel_daemon::api::PROTOCOL_VERSION);
-            assert_eq!(open(&root, deadline).route(), "daemon");
+            assert_eq!(open(&root, deadline, None).route(), "daemon");
         }
         let _ = std::fs::remove_file(pixel_daemon::socket_path(&root));
         std::fs::remove_dir_all(&root).unwrap();
