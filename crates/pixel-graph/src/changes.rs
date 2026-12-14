@@ -445,20 +445,36 @@ fn base_blob(runner: &GitRunner, base_ref: Option<&str>, rel: &str) -> Option<Ve
     }
 }
 
-/// Keep the first ranges in report order and count the rest without
-/// allocating their paths.
+/// Retain the first range per path, then the earliest extra ranges that
+/// fit. Both the sample and its bookkeeping stay bounded by the cap.
 #[derive(Default)]
 struct UncoveredRanges {
     entries: Vec<UncoveredChange>,
+    extra_indices: Vec<usize>,
     total: usize,
 }
 
 impl UncoveredRanges {
-    fn record(&mut self, entry: impl FnOnce() -> UncoveredChange) {
+    fn record(&mut self, path: &str, entry: impl FnOnce(String) -> UncoveredChange) {
         self.total += 1;
-        if self.entries.len() < UNCOVERED_CAP {
-            self.entries.push(entry());
+        let full = self.entries.len() == UNCOVERED_CAP;
+        if full && self.extra_indices.is_empty() {
+            return;
         }
+        // Hunks of the same path normally arrive together.
+        let represented = self.entries.iter().rev().any(|e| e.path == path);
+        if full {
+            if represented {
+                return;
+            }
+            // Evict the last extra so earlier indices and diff order hold.
+            if let Some(index) = self.extra_indices.pop() {
+                self.entries.remove(index);
+            }
+        } else if represented {
+            self.extra_indices.push(self.entries.len());
+        }
+        self.entries.push(entry(path.to_owned()));
     }
 
     fn truncated_total(&self) -> Option<usize> {
@@ -544,8 +560,8 @@ fn scan_uncovered<'diff>(
 
     for fd in file_diffs {
         if !fd.text {
-            changes.record(|| UncoveredChange {
-                path: fd.path.clone(),
+            changes.record(&fd.path, |path| UncoveredChange {
+                path,
                 motif: UncoveredMotif::NonTextChange,
                 old_lines: None,
                 new_lines: None,
@@ -564,8 +580,8 @@ fn scan_uncovered<'diff>(
                         .collect();
                     for &(start, end) in &fd.added_ranges {
                         for (a, b) in residues(start, end, &spans) {
-                            changes.record(|| UncoveredChange {
-                                path: fd.path.clone(),
+                            changes.record(&fd.path, |path| UncoveredChange {
+                                path,
                                 motif: UncoveredMotif::OutsideSymbol,
                                 old_lines: None,
                                 new_lines: Some([a, b]),
@@ -576,8 +592,8 @@ fn scan_uncovered<'diff>(
                 None => {
                     let motif = absent_motif(root, &fd.path, cap_hit);
                     for &(start, end) in &fd.added_ranges {
-                        changes.record(|| UncoveredChange {
-                            path: fd.path.clone(),
+                        changes.record(&fd.path, |path| UncoveredChange {
+                            path,
                             motif,
                             old_lines: None,
                             new_lines: Some([start, end]),
@@ -593,8 +609,8 @@ fn scan_uncovered<'diff>(
         }
         let unexamined = |changes: &mut UncoveredRanges, motif| {
             for &(start, end) in &fd.old_ranges {
-                changes.record(|| UncoveredChange {
-                    path: fd.old_path.clone(),
+                changes.record(&fd.old_path, |path| UncoveredChange {
+                    path,
                     motif,
                     old_lines: Some([start, end]),
                     new_lines: None,
@@ -633,8 +649,8 @@ fn scan_uncovered<'diff>(
                 .filter(|(s, _)| overlaps(&[(s.start_line, s.end_line)], start, end))
                 .collect();
             if hits.is_empty() {
-                changes.record(|| UncoveredChange {
-                    path: fd.old_path.clone(),
+                changes.record(&fd.old_path, |path| UncoveredChange {
+                    path,
                     motif: UncoveredMotif::OutsideSymbol,
                     old_lines: Some([start, end]),
                     new_lines: None,
@@ -1269,8 +1285,8 @@ mod tests {
     fn uncovered_ranges_count_dropped_entries_without_constructing_them() {
         let mut ranges = UncoveredRanges::default();
         for index in 0..UNCOVERED_CAP {
-            ranges.record(|| UncoveredChange {
-                path: index.to_string(),
+            ranges.record(&index.to_string(), |path| UncoveredChange {
+                path,
                 motif: UncoveredMotif::OutsideSymbol,
                 old_lines: None,
                 new_lines: None,
@@ -1278,7 +1294,9 @@ mod tests {
             assert_eq!(ranges.truncated_total(), None);
         }
         for _ in 0..2 {
-            ranges.record(|| panic!("an entry past the cap must never be materialized"));
+            ranges.record("overflow", |_| {
+                panic!("an entry past the cap must never be materialized")
+            });
         }
         assert_eq!(ranges.truncated_total(), Some(UNCOVERED_CAP + 2));
         let paths: Vec<_> = ranges.entries.into_iter().map(|u| u.path).collect();
