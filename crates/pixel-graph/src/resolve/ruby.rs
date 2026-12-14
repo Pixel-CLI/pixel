@@ -68,6 +68,8 @@ pub(super) enum Lookup {
 enum Step {
     Known(String, char),
     Unknown,
+    /// Terminal singleton-chain step, after every local extension.
+    UnknownSuperclass,
 }
 
 /// A walked lookup chain, and whether its order is uncertain (an owner's
@@ -395,7 +397,7 @@ impl Index {
         match distinct.into_iter().collect::<Vec<_>>()[..] {
             [] => {}
             [Some(parent)] => self.singleton_chain(parent, depth + 1, seen, uncertain, out),
-            _ => out.push(Step::Unknown),
+            _ => out.push(Step::UnknownSuperclass),
         }
     }
 
@@ -610,16 +612,9 @@ impl Index {
                 }
                 if matches!(name, "call" | "call!")
                     && self.classes.contains(&owner)
-                    && self.is_interactor(&owner)
+                    && let Some(dispatch) = self.interactor_dispatch(&owner, name)
                 {
-                    // The gem extends the includer with its `.call` at the
-                    // include; a project `.call` the class inherits or
-                    // extends may come before or after it, by placement and
-                    // declaration order this rule does not model: no target.
-                    if self.inherited(&owner, '.', name).is_some() {
-                        return Some(Decision::Unresolved);
-                    }
-                    return Some(self.instance_dispatch(&owner, "call"));
+                    return Some(dispatch);
                 }
                 if let Some(inherited) = self.inherited(&owner, '.', name) {
                     return Some(inherited);
@@ -647,29 +642,56 @@ impl Index {
 }
 
 impl Index {
-    /// True iff `owner`, or a superclass, includes the `interactor` gem's
-    /// `Interactor` or `Interactor::Organizer`, whose `included` hook
-    /// extends that class with `.call` and `.call!`, which run a new
-    /// instance's `#call`. The hook runs on the class that includes the
-    /// module, or on the includer of a concern whose `included` block does:
-    /// a plain module that includes it gains no `.call` for its includers.
-    /// <https://github.com/collectiveidea/interactor/blob/v3.1.2/lib/interactor.rb>
-    fn is_interactor(&self, owner: &str) -> bool {
-        let chain = self.chain(owner, '#');
-        let mut concerns = Vec::new();
-        for step in &chain.0 {
-            if let Step::Known(class, _) = step
-                && self.classes.contains(class)
-            {
-                if self.includes_interactor(class, "include") {
-                    return true;
-                }
-                concerns.extend(self.declared(class, &["include"]).0.into_iter().flatten());
+    /// Each singleton class wins over its extensions, which in turn win
+    /// over the parent singleton class. Leave an earlier project definition
+    /// to ordinary lookup, including its ambiguity and tier checks.
+    fn interactor_dispatch(&self, owner: &str, name: &str) -> Option<Decision> {
+        let chain = self.chain(owner, '.');
+        let mut unknown = false;
+        for (i, step) in chain.0.iter().enumerate() {
+            let Step::Known(target, side) = step else {
+                unknown = true;
+                continue;
+            };
+            if self.methods.contains_key(&format!("{target}{side}{name}")) {
+                return None;
+            }
+            if *side == '.' && self.installs_interactor(target) {
+                // Relative order of extensions at the same level is lost
+                // when the gem hook runs through a concern or a reopening.
+                let rival = chain.0[i + 1..]
+                    .iter()
+                    .take_while(|step| !matches!(step, Step::Known(_, '.')))
+                    .any(|step| match step {
+                        Step::Known(module, _) => {
+                            self.methods.contains_key(&format!("{module}#{name}"))
+                        }
+                        Step::Unknown => true,
+                        Step::UnknownSuperclass => false,
+                    });
+                return Some(if unknown || rival {
+                    Decision::Unresolved
+                } else {
+                    self.instance_dispatch(owner, "call")
+                });
             }
         }
+        None
+    }
 
-        // A concern forwards its dependencies and included block to the
-        // class. A plain module consumes those hooks itself.
+    /// The gem's included hook extends this class directly, or through a
+    /// concern's included block. A plain module consumes the hook itself.
+    /// <https://github.com/collectiveidea/interactor/blob/v3.1.2/lib/interactor.rb>
+    fn installs_interactor(&self, owner: &str) -> bool {
+        if self.includes_interactor(owner, "include") {
+            return true;
+        }
+        let mut concerns: Vec<_> = self
+            .declared(owner, &["include"])
+            .0
+            .into_iter()
+            .flatten()
+            .collect();
         let mut seen = HashSet::default();
         while let Some(module) = concerns.pop() {
             if !self.is_concern(&module) || !seen.insert(module.clone()) {
