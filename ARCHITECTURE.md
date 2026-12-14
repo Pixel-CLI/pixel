@@ -105,8 +105,8 @@ ARCHITECTURE, CONTRIBUTING, `docs/manual-setup.md`, the site's `website/content/
 | `pixel rebuild-graph` | Force (re)build of the code graph db |
 | `pixel graph-shadow` | Compare this graph's Rust edges with pixel-mvp's index, or (`--lang ruby`) count what merging its Ruby answer site by site would change (both built in a scratch directory) |
 | `pixel workspace` | Multi-repo registry (`.pixel/workspace.json` members add/remove/list); `--workspace` fans `impact`/`who-calls` out across registered repos with per-repo provenance |
-| `pixel index-pack` | Freeze the index into one checksummed `.pxpack` bundle — CI builds once, teammates install instead of re-indexing |
-| `pixel index-unpack` | Install a packed index bundle from a path or https:// URL, hash-verified, refusing to overwrite a live index without `--force` |
+| `pixel index-pack` | Stream the index into an uncompressed format 1 tar bundle up to 16 GiB and publish by rename. The xxh3 manifest follows the members. |
+| `pixel index-unpack` | Stream a local or HTTP(S) pack into private staging under `.pixel/`. Verify all sizes and hashes before renaming files into place. Accept the manifest first or last and require `--force` for a live daemon. |
 | `pixel reference` | Manage version-pinned reference corpora (`.pixel/reference.json`) for multi-repo analysis on top of workspaces and index packs |
 | `pixel status` | Index + graph freshness status |
 | `pixel coverage` | Per-language index coverage: files on disk vs files indexed, with unrecognized extensions surfaced — the "what did the index miss?" answer |

@@ -16,7 +16,9 @@
 //! pack's `repo_head` differs from the checkout's: a stale index is a
 //! freshness question the incremental path already answers.
 
-use std::io::Read;
+use std::collections::BTreeMap;
+use std::io::{self, Read, Write};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use pixel_daemon::api::GRAPH_DB_FILE;
@@ -24,13 +26,18 @@ use pixel_facts::store::HISTORY_DB_FILE;
 use pixel_index::index::SHARD_DIR;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use xxhash_rust::xxh3::Xxh3;
 
 const MANIFEST: &str = "manifest.json";
 const PACK_FORMAT: u32 = 1;
-/// URL fetch ceiling: a pack is index bytes, not a page — generous but
-/// bounded so a wrong URL can't stream forever.
-const FETCH_CAP: u64 = 2 * 1024 * 1024 * 1024;
-const FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+/// Bound the entire uncompressed tar (including headers and trailing bytes).
+/// 16 GiB leaves room for history alongside a 7 GiB monorepo index.
+const PACK_CAP: u64 = 17_179_869_184;
+/// Nine possible members with short names fit comfortably in 64 KiB.
+const MANIFEST_CAP: u64 = 65_536;
+/// Allow a 7 GiB pack at 5 MiB/s, while keeping stalled reads short.
+const FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1800);
+const READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 
 /// Index-bearing files packed by default, besides the graph db itself
 /// (`GRAPH_DB_FILE`, whose name moves with its schema). Journals, locks,
@@ -78,8 +85,30 @@ struct ManifestFile {
     xxh3: String,
 }
 
-fn xxh3_of(bytes: &[u8]) -> String {
-    format!("{:016x}", xxhash_rust::xxh3::xxh3_64(bytes))
+/// Hash exactly the bytes passed to tar or written to private staging.
+struct Hashed<R> {
+    source: R,
+    hash: Xxh3,
+}
+
+impl<R: Read> Read for Hashed<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.source.read(buf)?;
+        self.hash.update(&buf[..n]);
+        Ok(n)
+    }
+}
+
+fn append(
+    builder: &mut tar::Builder<impl Write>,
+    name: &str,
+    size: u64,
+    reader: impl Read,
+) -> io::Result<()> {
+    let mut header = tar::Header::new_gnu();
+    header.set_size(size);
+    header.set_mode(0o644);
+    builder.append_data(&mut header, name, reader)
 }
 
 /// The files `pack` captures: the current graph db, INDEX_FILES, and the
@@ -109,6 +138,7 @@ fn pack_list(shard_dir: &Path, include_history: bool) -> Vec<PathBuf> {
 
 fn pack(root: &Path, out: &Path, include_history: bool) -> Result<Value, String> {
     let shard_dir = root.join(SHARD_DIR);
+    pixel_git::sidecar::check(root).map_err(|e| format!("index pack: {e}"))?;
     let files = pack_list(&shard_dir, include_history);
     if files.is_empty() {
         return Err(format!(
@@ -116,21 +146,39 @@ fn pack(root: &Path, out: &Path, include_history: bool) -> Result<Value, String>
             shard_dir.display()
         ));
     }
-    let mut entries = Vec::new();
-    let mut blobs: Vec<(String, Vec<u8>)> = Vec::new();
+    let output = tempfile::NamedTempFile::new_in(out.parent().unwrap_or(Path::new(".")))
+        .map_err(|e| format!("index pack: {e}"))?;
+    let mut builder = tar::Builder::new(output);
+    let mut entries = Vec::with_capacity(files.len());
+    let mut remaining = PACK_CAP;
     for path in &files {
         let name = path
             .file_name()
             .and_then(|n| n.to_str())
             .ok_or_else(|| format!("index pack: bad name {}", path.display()))?;
-        let bytes =
-            std::fs::read(path).map_err(|e| format!("index pack: {}: {e}", path.display()))?;
+        let file = pixel_git::nofollow::open_read(path)
+            .map_err(|e| format!("index pack: {}: {e}", path.display()))?;
+        let size = file
+            .metadata()
+            .map_err(|e| format!("index pack: {e}"))?
+            .len();
+        remaining = remaining
+            .checked_sub(size)
+            .ok_or_else(|| format!("index pack: archive exceeds {PACK_CAP} bytes"))?;
+        let mut reader = Hashed {
+            source: file.take(size),
+            hash: Xxh3::new(),
+        };
+        append(&mut builder, &format!("files/{name}"), size, &mut reader)
+            .map_err(|e| format!("index pack: {name}: {e}"))?;
+        if reader.source.limit() != 0 {
+            return Err(format!("index pack: {name} shrank during packing"));
+        }
         entries.push(ManifestFile {
             path: name.to_string(),
-            size: bytes.len() as u64,
-            xxh3: xxh3_of(&bytes),
+            size,
+            xxh3: format!("{:016x}", reader.hash.digest()),
         });
-        blobs.push((name.to_string(), bytes));
     }
     let manifest = Manifest {
         format: PACK_FORMAT,
@@ -143,29 +191,33 @@ fn pack(root: &Path, out: &Path, include_history: bool) -> Result<Value, String>
     };
     let manifest_bytes = serde_json::to_vec_pretty(&manifest).map_err(|e| e.to_string())?;
 
-    let file = std::fs::File::create(out).map_err(|e| format!("index pack: {e}"))?;
-    let mut builder = tar::Builder::new(file);
-    let mut header = tar::Header::new_gnu();
-    header.set_size(manifest_bytes.len() as u64);
-    header.set_mode(0o644);
-    header.set_cksum();
-    builder
-        .append_data(&mut header, MANIFEST, manifest_bytes.as_slice())
+    // Format 1 accepts either order. Writing the manifest last avoids a
+    // second read that could disagree with the index bytes just archived.
+    append(
+        &mut builder,
+        MANIFEST,
+        manifest_bytes.len() as u64,
+        manifest_bytes.as_slice(),
+    )
+    .map_err(|e| format!("index pack: {e}"))?;
+    let output = builder
+        .into_inner()
         .map_err(|e| format!("index pack: {e}"))?;
-    for (name, bytes) in &blobs {
-        let mut header = tar::Header::new_gnu();
-        header.set_size(bytes.len() as u64);
-        header.set_mode(0o644);
-        header.set_cksum();
-        builder
-            .append_data(&mut header, format!("files/{name}"), bytes.as_slice())
-            .map_err(|e| format!("index pack: {e}"))?;
+    let bytes = output
+        .as_file()
+        .metadata()
+        .map_err(|e| format!("index pack: {e}"))?
+        .len();
+    if bytes > PACK_CAP {
+        return Err(format!("index pack: archive exceeds {PACK_CAP} bytes"));
     }
-    builder.finish().map_err(|e| format!("index pack: {e}"))?;
+    output
+        .persist(out)
+        .map_err(|e| format!("index pack: {e}"))?;
     Ok(json!({
         "out": out.display().to_string(),
         "files": manifest.files.len(),
-        "bytes": std::fs::metadata(out).map_or(0, |m| m.len()),
+        "bytes": bytes,
         "repo_head": manifest.repo_head,
     }))
 }
@@ -187,69 +239,82 @@ fn is_url(source: &str) -> bool {
     source.starts_with("https://") || source.starts_with("http://")
 }
 
-/// Read the pack bytes from a path or an https URL.
-fn fetch_source(source: &str) -> Result<Vec<u8>, String> {
+/// Both sources go through the same bounded archive reader.
+fn fetch_source(source: &str) -> Result<Box<dyn Read>, String> {
     if is_url(source) {
         let agent = ureq::Agent::config_builder()
             .timeout_global(Some(FETCH_TIMEOUT))
+            .timeout_per_read(Some(READ_TIMEOUT))
             .user_agent("pixel-cli index-unpack")
             .build();
-        let agent = ureq::Agent::new_with_config(agent);
-        let mut response = agent
+        let response = ureq::Agent::new_with_config(agent)
             .get(source)
             .call()
-            .map_err(|e| format!("index unpack: fetch {source}: {e}"))?;
-        return response
-            .body_mut()
-            .with_config()
-            .limit(FETCH_CAP)
-            .read_to_vec()
-            .map_err(|e| format!("index unpack: read {source}: {e}"));
+            .map_err(|e| format!("index unpack: fetch: {e}"))?;
+        return Ok(Box::new(response.into_body().into_reader()));
     }
-    std::fs::read(source).map_err(|e| format!("index unpack: {source}: {e}"))
+    let file = std::fs::File::open(source).map_err(|e| format!("index unpack: {source}: {e}"))?;
+    Ok(Box::new(file))
 }
 
-/// Verified extraction: every file lands under `files/` in the tar, is
-/// hash-checked against the manifest, staged in `.unpack-tmp`, then
-/// renamed into place.
-fn unpack(root: &Path, source: &str, force: bool) -> Result<Value, String> {
-    if crate::daemon_ping(root) && !force {
-        return Err(
-            "index unpack: a daemon is running for this repo — stop it or pass --force".to_string(),
-        );
-    }
-    let bytes = fetch_source(source)?;
-    let mut archive = tar::Archive::new(bytes.as_slice());
+/// Verify the entire archive before any staged file becomes visible to readers.
+fn stage(source: impl Read, dir: &Path, cap: u64) -> Result<Manifest, String> {
+    let mut archive = tar::Archive::new(source.take(cap + 1));
     let mut manifest: Option<Manifest> = None;
-    let mut blobs: Vec<(String, Vec<u8>)> = Vec::new();
-    for entry in archive
-        .entries()
-        .map_err(|e| format!("index unpack: tar: {e}"))?
-    {
-        let mut entry = entry.map_err(|e| format!("index unpack: tar: {e}"))?;
+    let mut staged = BTreeMap::new();
+    let tar_error = |e| format!("index unpack: tar: {e}");
+    // Raw iteration rejects extensions before tar can buffer long names
+    // or expand sparse entries. Pixel writes regular files only.
+    for entry in archive.entries().map_err(tar_error)?.raw(true) {
+        let mut entry = entry.map_err(tar_error)?;
         let name = entry
             .path()
-            .map_err(|e| format!("index unpack: tar: {e}"))?
+            .map_err(tar_error)?
             .to_string_lossy()
-            .to_string();
-        let mut body = Vec::new();
-        entry
-            .read_to_end(&mut body)
-            .map_err(|e| format!("index unpack: {name}: {e}"))?;
+            .into_owned();
+        if !entry.header().entry_type().is_file() || entry.size() > cap {
+            return Err(format!("index unpack: unsafe member {name}"));
+        }
         if name == MANIFEST {
+            if manifest.is_some() || entry.size() > MANIFEST_CAP {
+                return Err("index unpack: duplicate or oversized manifest".into());
+            }
+            let mut body = Vec::new();
+            entry.read_to_end(&mut body).map_err(tar_error)?;
+            if body.len() as u64 != entry.size() {
+                return Err("index unpack: truncated manifest".into());
+            }
             manifest = Some(
                 serde_json::from_slice(&body)
                     .map_err(|e| format!("index unpack: manifest: {e}"))?,
             );
-        } else if let Some(file) = name.strip_prefix("files/") {
-            // Only the files `pack` writes may land in `.pixel/`: a pack is
-            // fetched from a path or a URL, and a member named `targets.json`
-            // or `..` would be a write the index never asked for.
-            if !packable(file) {
-                return Err(format!("index unpack: unsafe member {name}"));
-            }
-            blobs.push((file.to_string(), body));
+            continue;
         }
+        let Some(file) = name.strip_prefix("files/").filter(|f| packable(f)) else {
+            return Err(format!("index unpack: unsafe member {name}"));
+        };
+        let mut output =
+            pixel_git::nofollow::create_new(&dir.join(file), pixel_git::nofollow::PRIVATE_MODE)
+                .map_err(|e| format!("index unpack: stage {file}: {e}"))?;
+        let mut reader = Hashed {
+            source: entry,
+            hash: Xxh3::new(),
+        };
+        let size = io::copy(&mut reader, &mut output).map_err(tar_error)?;
+        if size != reader.source.size() {
+            return Err(format!("index unpack: truncated member {file}"));
+        }
+        staged.insert(
+            file.to_owned(),
+            (size, format!("{:016x}", reader.hash.digest())),
+        );
+    }
+    // Tar stops at its first zero block. Count the rest and surface any
+    // late transport error, including a truncated HTTP response.
+    let mut tail = archive.into_inner();
+    io::copy(&mut tail, &mut io::sink()).map_err(tar_error)?;
+    if tail.limit() == 0 {
+        return Err(format!("index unpack: archive exceeds {cap} bytes"));
     }
     let manifest = manifest.ok_or_else(|| "index unpack: no manifest.json".to_string())?;
     if manifest.format != PACK_FORMAT {
@@ -258,40 +323,52 @@ fn unpack(root: &Path, source: &str, force: bool) -> Result<Value, String> {
             manifest.format
         ));
     }
-    // Every manifest entry must be present and hash-true before anything
-    // touches .pixel.
-    let mut staged = Vec::new();
     for want in &manifest.files {
-        let Some((_, body)) = blobs.iter().find(|(n, _)| n == &want.path) else {
+        let Some((size, hash)) = staged.remove(&want.path) else {
             return Err(format!("index unpack: missing member {}", want.path));
         };
-        if body.len() as u64 != want.size || xxh3_of(body) != want.xxh3 {
+        if size != want.size || hash != want.xxh3 {
             return Err(format!("index unpack: corrupt member {}", want.path));
         }
-        staged.push((want.path.clone(), body.clone()));
     }
+    if !staged.is_empty() {
+        return Err("index unpack: member absent from manifest".into());
+    }
+    Ok(manifest)
+}
 
+fn unpack(root: &Path, source: &str, force: bool) -> Result<Value, String> {
+    let check_daemon = || {
+        if !force && crate::daemon_ping(root) {
+            return Err(
+                "index unpack: a daemon is running for this repo — stop it or pass --force"
+                    .to_string(),
+            );
+        }
+        Ok(())
+    };
+    check_daemon()?;
     let shard_dir = root.join(SHARD_DIR);
-    // The same trust check as every store open: a `.pixel/` the repository
-    // commits is not one to install an index into.
     pixel_git::sidecar::check(root).map_err(|e| format!("index unpack: {e}"))?;
-    let tmp_dir = shard_dir.join(format!(".unpack-{}", std::process::id()));
-    pixel_git::sidecar::private_dir(&tmp_dir).map_err(|e| format!("index unpack: {e}"))?;
-    for (name, body) in &staged {
-        let stage = tmp_dir.join(name);
-        let _ = std::fs::remove_file(&stage);
-        pixel_git::nofollow::create_new(&stage, pixel_git::nofollow::PRIVATE_MODE)
-            .and_then(|mut file| std::io::Write::write_all(&mut file, body))
-            .map_err(|e| format!("index unpack: stage {name}: {e}"))?;
+    pixel_git::sidecar::private_dir(&shard_dir).map_err(|e| format!("index unpack: {e}"))?;
+    let tmp = tempfile::Builder::new()
+        .prefix(".unpack-")
+        .permissions(std::fs::Permissions::from_mode(
+            pixel_git::sidecar::PRIVATE_DIR_MODE,
+        ))
+        .tempdir_in(&shard_dir)
+        .map_err(|e| format!("index unpack: {e}"))?;
+    let manifest = stage(fetch_source(source)?, tmp.path(), PACK_CAP)?;
+    // A daemon may have started or the checkout changed during the transfer.
+    pixel_git::sidecar::check(root).map_err(|e| format!("index unpack: {e}"))?;
+    check_daemon()?;
+    let mut landed = Vec::with_capacity(manifest.files.len());
+    for member in manifest.files {
+        let name = member.path;
+        std::fs::rename(tmp.path().join(&name), shard_dir.join(&name))
+            .map_err(|e| format!("index unpack: install {name}: {e}"))?;
+        landed.push(name);
     }
-    let mut landed = Vec::new();
-    for (name, _) in &staged {
-        let from = tmp_dir.join(name);
-        let to = shard_dir.join(name);
-        std::fs::rename(&from, &to).map_err(|e| format!("index unpack: install {name}: {e}"))?;
-        landed.push(name.clone());
-    }
-    let _ = std::fs::remove_dir_all(&tmp_dir);
 
     let head_now = pixel_git::GitRunner::new(root).rev_parse_head();
     let head_matches = match (&manifest.repo_head, &head_now) {
@@ -387,11 +464,104 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// The fetch ceiling is a literal contract, not arithmetic — pin the
-    /// byte value so `*` mutants can't shrink or inflate it silently.
+    fn legacy_manifest(size: u64) -> Vec<u8> {
+        serde_json::to_vec(&json!({
+            "format":1,"pixel_version":"legacy","created_at_ms":0,"repo_head":null,
+            "files":[{"path":"base.shard","size":size,"xxh3":"2d06800538d394c2"}]
+        }))
+        .unwrap()
+    }
+
+    fn archive(members: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut builder = tar::Builder::new(Vec::new());
+        for (name, data) in members {
+            append(&mut builder, name, data.len() as u64, *data).unwrap();
+        }
+        builder.into_inner().unwrap()
+    }
+
     #[test]
-    fn fetch_cap_is_two_gib() {
-        assert_eq!(FETCH_CAP, 2_147_483_648);
+    fn stage_should_count_the_trailer_and_read_manifest_first_archives() {
+        let (_guard, dir) = scratch("caps");
+        let body = legacy_manifest(0);
+        let mut bytes = archive(&[(MANIFEST, &body), ("files/base.shard", b"")]);
+        let limit = bytes.len() as u64;
+        let manifest = stage(bytes.as_slice(), &dir, limit).unwrap();
+        assert_eq!(manifest.pixel_version, "legacy");
+        std::fs::remove_file(dir.join("base.shard")).unwrap();
+        bytes.push(0);
+        assert!(
+            stage(bytes.as_slice(), &dir, limit)
+                .err()
+                .unwrap()
+                .contains("exceeds")
+        );
+        assert_eq!(PACK_CAP, 17_179_869_184);
+    }
+
+    #[test]
+    fn unpack_should_discard_all_staging_on_invalid_members_or_manifests() {
+        let valid = legacy_manifest(0);
+        let bad_size = legacy_manifest(1);
+        let big = vec![b' '; 65_537];
+        let member = ("files/base.shard", b"".as_slice());
+        let meta = (MANIFEST, valid.as_slice());
+        for (members, reason) in [
+            (vec![member, member, meta], "stage"),
+            (vec![member, meta, meta], "duplicate"),
+            (vec![member, (MANIFEST, &big)], "oversized"),
+            (vec![member, (MANIFEST, &bad_size)], "corrupt"),
+            (
+                vec![member, ("files/state.json", b"x"), meta],
+                "absent from manifest",
+            ),
+            (vec![meta], "missing member"),
+            (vec![member], "no manifest"),
+        ] {
+            let (_guard, dst) = scratch("invalid");
+            let bundle = dst.join("index.pxpack");
+            std::fs::write(&bundle, archive(&members)).unwrap();
+            let shard = dst.join(SHARD_DIR);
+            let old = shard.join("base.shard");
+            std::fs::write(&old, b"saved").unwrap();
+            let err = unpack(&dst, bundle.to_str().unwrap(), true).unwrap_err();
+            assert!(err.contains(reason), "{err}");
+            assert_eq!(std::fs::read(&old).unwrap(), b"saved");
+            assert_eq!(std::fs::read_dir(shard).unwrap().count(), 1);
+        }
+    }
+
+    #[test]
+    fn pack_should_preserve_a_previous_bundle_if_an_input_is_linked() {
+        let (_guard, dir) = scratch("linked");
+        let bundle = dir.join("index.pxpack");
+        std::fs::write(&bundle, b"saved").unwrap();
+        std::os::unix::fs::symlink(&bundle, dir.join(SHARD_DIR).join("base.shard")).unwrap();
+        assert!(pack(&dir, &bundle, false).is_err());
+        assert_eq!(std::fs::read(&bundle).unwrap(), b"saved");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn stage_should_reject_non_regular_entries_even_under_a_valid_name() {
+        let (_guard, dir) = scratch("special");
+        for kind in [
+            tar::EntryType::Symlink,
+            tar::EntryType::GNULongName,
+            tar::EntryType::GNUSparse,
+        ] {
+            let mut builder = tar::Builder::new(Vec::new());
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(kind);
+            header.set_size(0);
+            builder
+                .append_data(&mut header, "files/base.shard", io::empty())
+                .unwrap();
+            let bytes = builder.into_inner().unwrap();
+            let err = stage(bytes.as_slice(), &dir, PACK_CAP).err().unwrap();
+            assert!(err.contains("unsafe member"), "{kind:?}: {err}");
+            assert!(!dir.join("base.shard").exists());
+        }
     }
 
     /// history.db's SQLite sidecars travel only with the db they belong to:
