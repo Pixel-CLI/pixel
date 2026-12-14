@@ -86,9 +86,9 @@ have write access to this repository, so only they push branches here and
 open pull requests from them; a regular contributor may be given the Triage
 role to label and manage issues and pull requests, never write access. A
 fork's pull request runs CI only after a maintainer approves it. Its
-workflows receive no secrets, except the metadata-only `pull_request_target`
-board sync, which receives `PROJECTS_TOKEN` to update the project board and
-never checks out the fork's code.
+workflows receive no secrets. A separate `workflow_run` on the default
+branch uses `PROJECTS_TOKEN` to update the project board after verifying
+the source repository and branch. It never checks out the fork's code.
 
 ## Changes to this file
 

@@ -420,7 +420,9 @@ runs hourly at minute 17 with a five-minute timeout. Runs missed by the close
 event can therefore remain queued or running until a later sweep; scheduled
 execution may be delayed by GitHub. Open PRs, main runs and board sync are
 excluded from cancellation by the existing script.
-`board-sync.yml` runs on `pull_request_target` to move the project board.
+`board-event.yml` signals PR lifecycle changes without secrets.
+`board-sync.yml` runs on the default branch after a successful signal.
+Both workflows are exempt from the stale run sweep.
 `mutants.yml` runs the cumulative main diff nightly, with read-only contents
 and Actions metadata access. It accepts checkpoint metadata only from its
 own completed main runs, and validates checkpoint ancestry before selecting
@@ -1022,9 +1024,12 @@ retention remain those described below.
 - **Scenario**: a fork's pull request runs code with repository secrets or
   write tokens (a "pwn request"), or injects through an interpolated title or
   body.
-- **Mitigation**: `board-sync.yml` (`pull_request_target`) never checks out
-  the pull request, runs with `permissions: {}`, and never reads the
-  body: it takes the PR's closing issues from GitHub's GraphQL API; no workflow interpolates `github.event.*` or
+- **Mitigation**: `board-sync.yml` accepts successful `pull_request` runs of
+  `board-event.yml` via `workflow_run`. Both use `permissions: {}`. Only the
+  receiver uses `PROJECTS_TOKEN`. It consumes no code or artifacts from the
+  PR and treats the run name as an untrusted hint. It verifies the source
+  repository ID and branch against the PR, then reads the state and closing
+  issues from GitHub and matches issue IDs on project 3. No workflow interpolates `github.event.*` or
   `inputs.*` directly in a `run:` script; workflows default to `contents:
   read`; runs of outside contributors wait for a maintainer's approval;
   CodeQL always scans workflows, Python and JavaScript with default security

@@ -547,6 +547,10 @@ jobs:
         if: ${{ needs.changes.outputs.scripts == 'true' }}
         run: python3 scripts/test-coverage-uncovered-branches.py
 
+      - name: Board sync lifecycle and source verification
+        if: ${{ needs.changes.outputs.scripts == 'true' }}
+        run: python3 scripts/test-board-sync.py
+
       # The sweep cancels moot validation runs; the board sync and its own
       # run must survive it, or merged tasks stay In Progress.
       - name: Cancel-stale sweep contract (stubbed gh)

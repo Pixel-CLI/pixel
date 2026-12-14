@@ -72,18 +72,18 @@ for status in queued in_progress; do
     page=1
     while :; do
         rows=$(gh api "repos/$owner_repo/actions/runs?status=$status&per_page=100&page=$page" \
-            --jq '.workflow_runs[] | [.id, .head_branch, .event, .created_at] | @tsv' 2>/dev/null || true)
+            --jq '.workflow_runs[] | [.id, .head_branch, .event, .created_at, .path] | @tsv' 2>/dev/null || true)
         [ -z "$rows" ] && break
-        while IFS=$'\t' read -r id head event created; do
+        while IFS=$'\t' read -r id head event created workflow; do
             [ -z "$id" ] && continue
             # Never this sweep's own run: cancelling it mid-loop leaves the
             # rest of the list standing.
             [ "$id" = "${GITHUB_RUN_ID:-}" ] && continue
-            # pull_request_target runs (the board sync) execute the base
-            # branch's workflow on the close/merge event itself: they record
-            # the pull request's outcome instead of validating its head, so a
-            # merge must not cancel them (it left merged tasks In Progress).
-            [ "$event" = "pull_request_target" ] && continue
+            # The close signal and its default-branch receiver record the
+            # outcome, even when every validation of this head is moot.
+            case "${workflow%%@*}" in
+                .github/workflows/board-event.yml|.github/workflows/board-sync.yml) continue ;;
+            esac
             [ -n "$branch" ] && [ "$head" != "$branch" ] && continue
             # The periodic closed-PR sweep only touches pull-request runs
             # whose branch has no open PR; push/dispatch on main stays.
@@ -93,7 +93,7 @@ for status in queued in_progress; do
                     *) continue ;;
                 esac
                 [ "$head" = "main" ] && continue
-                if printf '%s\n' "$open_branches" | grep -Fqx -- "$head"; then continue; fi
+                if grep -Fqx -- "$head" <<< "$open_branches"; then continue; fi
                 # Runs queued for days are undispatchable ghosts the cancel
                 # API refuses (409) — skip them so the sweep stays quiet.
                 if older "$created" 2880; then continue; fi
