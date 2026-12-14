@@ -389,6 +389,77 @@ fn callers_in_other_files_still_raise_the_risk() {
     let _ = std::fs::remove_dir_all(root);
 }
 
+#[test]
+fn erased_sites_should_not_count_toward_external_risk_but_rewritten_calls_still_do() {
+    for (live, risk) in [(3, "LOW"), (4, "MEDIUM"), (15, "MEDIUM")] {
+        let project = tmpdir("stale-risk");
+        let root = project.path();
+        let db_dir = tmpdir("db");
+        let db = db_dir.path().join("graph.db");
+        let lib = root.join("lib.ts");
+        let client = root.join("use.ts");
+        let callers = (0..live)
+            .map(|i| format!("export function use{i}() {{ return f() }}\n"))
+            .collect::<String>();
+        let prefix = format!("import {{ f }} from './lib'\n{callers}");
+        std::fs::write(&lib, "export function f() { return 1 }\n").unwrap();
+        std::fs::write(
+            &client,
+            format!("{prefix}export function g() {{ return f() }}\n"),
+        )
+        .unwrap();
+        git(root, &["init", "-q"]);
+        git(root, &["add", "."]);
+        git(
+            root,
+            &["-c", "commit.gpgsign=false", "commit", "-qm", "base"],
+        );
+        build_graph(root, &db).unwrap();
+        let stale = GraphStore::open(&db).unwrap();
+        std::fs::write(&lib, "export function f() { return 2 }\n").unwrap();
+        std::fs::write(
+            &client,
+            format!("{prefix}export function g() {{ return 0 }}\n"),
+        )
+        .unwrap();
+        for r in [
+            detect(&stale, root, Some("HEAD"), false).unwrap(),
+            report(root, Some("HEAD")),
+        ] {
+            let callers = r
+                .consumers
+                .iter()
+                .map(|c| c.caller.as_deref().unwrap())
+                .collect::<std::collections::BTreeSet<_>>();
+            assert_eq!(callers.len(), live);
+            assert!(!callers.contains("use.ts#g#function"));
+            assert!(
+                r.consumers
+                    .iter()
+                    .all(|c| !c.same_file && c.of == "lib.ts#f#function")
+            );
+            assert_eq!(r.risk, risk, "{live} surviving callers");
+        }
+
+        // A fresh edge on the new side of a replacement may have the
+        // exact line number of the erased old site.
+        std::fs::write(
+            &client,
+            format!("{prefix}export function g() {{ return 2 * f() }}\n"),
+        )
+        .unwrap();
+        let current = report(root, Some("HEAD"));
+        assert!(
+            current
+                .consumers
+                .iter()
+                .any(|c| c.caller.as_deref() == Some("use.ts#g#function"))
+        );
+        assert_eq!(current.consumers.len(), live + 1);
+        assert_eq!(current.risk, if live == 15 { "HIGH" } else { "MEDIUM" });
+    }
+}
+
 /// The risk step, the note and the envelope are one fact: unresolved
 /// same-name sites of a changed symbol's name. `produce` has two definitions
 /// and one importless call site, which stays unresolved; `helper` has one

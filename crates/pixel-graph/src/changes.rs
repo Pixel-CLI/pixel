@@ -781,6 +781,25 @@ fn call_site_removed(file_diffs: &[FileDiff], path: &str, line: u32) -> bool {
         .any(|fd| fd.old_path == path && fd.old_ranges.iter().any(|&(s, e)| line >= s && line <= e))
 }
 
+/// A fresh edge can have the same coordinates as the removed call on
+/// the old side. Check the indexed bytes once per overlapping caller file.
+fn indexed_caller_is_current(
+    store: &GraphStore,
+    root: &Path,
+    file_id: i64,
+    cache: &mut HashMap<i64, bool>,
+) -> Result<bool, BoxError> {
+    if let Some(&current) = cache.get(&file_id) {
+        return Ok(current);
+    }
+    let current = store.file_by_id(file_id)?.is_some_and(|row| {
+        crate::build::read_source_file(&root.join(row.path))
+            .is_some_and(|bytes| crate::build::content_oid(&bytes) == row.blob_oid)
+    });
+    cache.insert(file_id, current);
+    Ok(current)
+}
+
 /// Risk from external direct callers, affected processes, and plausible unresolved callers.
 fn change_risk(d1: usize, nproc: usize, lower_bound: bool) -> String {
     let d1 = u64::try_from(d1).unwrap_or(u64::MAX);
@@ -805,6 +824,7 @@ pub(crate) fn detect_diffs(
     let mut symbols: Vec<ChangedSymbol> = Vec::new();
     let mut proc_set: BTreeSet<String> = BTreeSet::new();
     let mut caller_ids: BTreeSet<i64> = BTreeSet::new();
+    let mut current_files = HashMap::default();
     let mut reach = UnresolvedReach::default();
     let mut risk_names = BTreeSet::new();
     let mut envelopes = BTreeMap::new();
@@ -864,33 +884,36 @@ pub(crate) fn detect_diffs(
             // depth-1 upstream callers; only those outside the changed
             // symbol's own file count toward risk (#1529)
             for e in store.edges_to(sym.id, Some(EdgeKind::Calls))? {
-                for p in processes_for_symbol(store, e.src_id)? {
-                    proc_set.insert(p);
-                }
                 let caller = symbol_by_id(store, e.src_id)?;
+                if let Some(caller) = &caller {
+                    let same_file = caller.file_id == file.id;
+                    let caller_path = file_path_by_id(store, caller.file_id)?;
+                    // Discard the stale site before counting its caller or
+                    // processes. Another live edge can still count that caller.
+                    if call_site_removed(file_diffs, &caller_path, e.site_line)
+                        && !indexed_caller_is_current(
+                            store,
+                            root,
+                            caller.file_id,
+                            &mut current_files,
+                        )?
+                    {
+                        continue;
+                    }
+                    consumers.insert(Consumer {
+                        of: sym.uid.clone(),
+                        path: caller_path,
+                        line: e.site_line,
+                        caller: Some(caller.uid.clone()),
+                        basis: "calls".to_string(),
+                        tier: Some(e.tier.as_str().to_string()),
+                        same_file,
+                    });
+                }
                 if caller.as_ref().is_none_or(|c| c.file_id != file.id) {
                     caller_ids.insert(e.src_id);
                 }
-                if let Some(caller) = caller {
-                    let same_file = caller.file_id == file.id;
-                    let caller_path = file_path_by_id(store, caller.file_id)?;
-                    // A `calls` edge whose site the diff removed is stale:
-                    // the reference no longer exists in the working tree,
-                    // so it must not count as a live consumer (the deleted
-                    // symbol's HIGH would then be passable only with
-                    // `--no-verify`).
-                    if !call_site_removed(file_diffs, &caller_path, e.site_line) {
-                        consumers.insert(Consumer {
-                            of: sym.uid.clone(),
-                            path: caller_path,
-                            line: e.site_line,
-                            caller: Some(caller.uid),
-                            basis: "calls".to_string(),
-                            tier: Some(e.tier.as_str().to_string()),
-                            same_file,
-                        });
-                    }
-                }
+                proc_set.extend(processes_for_symbol(store, e.src_id)?);
             }
             let env = match envelopes.entry(sym.name.clone()) {
                 BTreeEntry::Occupied(entry) => entry.into_mut(),
