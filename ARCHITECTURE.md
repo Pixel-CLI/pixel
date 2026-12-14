@@ -911,7 +911,11 @@ envelope talks to the daemon socket directly.
 - Ruby ancestors are stored as declared, in the graph's `ruby_mixins` table
   (owner, `superclass`/`include`/`prepend`/`extend`, `included:`-prefixed
   inside a concern's `included do`, the constant as written, its line;
-  `pixel-graph/src/extract/ruby_mixins.rs`). `ruby::Index::lookup` walks
+  `pixel-graph/src/extract/ruby_mixins.rs`). Literal `ActiveSupport.on_load`
+  hooks for known Rails classes record mixins on those bases, even when
+  the gem classes are external. The module argument retains the hook's
+  lexical scope. Hooks with options or dynamic names are skipped.
+  `ruby::Index::lookup` walks
   Ruby's method lookup order from the caller's `self` — prepended modules,
   the owner, included modules and concerns, the superclass; on the class
   side the singleton methods, extended modules and each concern's

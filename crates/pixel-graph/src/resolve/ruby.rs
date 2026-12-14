@@ -151,6 +151,15 @@ impl Index {
         })?;
         for row in rows {
             let (owner, mixin) = row?;
+            // The gem defines the class outside the repository. Make only
+            // bases with a recorded hook visible to normal ancestor lookup.
+            // A project module of the same name must stay a module.
+            if !index.constants.contains(&owner)
+                && crate::extract::ruby_mixins::is_load_hook_base(&owner)
+            {
+                index.constants.insert(owner.clone());
+                index.classes.insert(owner.clone());
+            }
             index.mixins.entry(owner).or_default().push(mixin);
         }
         index.add_rails_test_ancestry();
