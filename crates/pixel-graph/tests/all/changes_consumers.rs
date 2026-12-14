@@ -642,3 +642,124 @@ fn an_attr_reader_guard_change_should_report_its_caller() {
         );
     }
 }
+
+#[test]
+fn deleted_single_definition_should_keep_both_callers_on_fresh_and_updated_graphs() {
+    for (ext, name, local, def, other, line) in [
+        (
+            "ts",
+            "goneTs",
+            "export function localUse() { return goneTs() }\n",
+            "export function goneTs(){ return 1 }\n",
+            "import {goneTs} from './lib'\nexport function otherUse(){return goneTs()}\n",
+            1,
+        ),
+        (
+            "rb",
+            "gone_rb",
+            "def local_use\n  gone_rb()\nend\n",
+            "def gone_rb\n  1\nend\n",
+            "def other_use\n  gone_rb()\nend\n",
+            2,
+        ),
+    ] {
+        let project = tmpdir(ext);
+        let root = project.path();
+        let db_dir = tmpdir("db");
+        let lib = format!("lib.{ext}");
+        let client = format!("use.{ext}");
+        std::fs::write(root.join(&lib), format!("{local}{def}")).unwrap();
+        std::fs::write(root.join(&client), other).unwrap();
+        git(root, &["init", "-q"]);
+        git(root, &["add", "."]);
+        git(
+            root,
+            &["-c", "commit.gpgsign=false", "commit", "-qm", "base"],
+        );
+        let db = db_dir.path().join("graph.db");
+        build_graph(root, &db).unwrap();
+        std::fs::write(root.join(&lib), local).unwrap();
+        let stale = GraphStore::open(&db).unwrap();
+        assert!(
+            detect(&stale, root, Some("HEAD"), false)
+                .unwrap()
+                .unanchored
+                .is_empty()
+        );
+        drop(stale);
+        pixel_graph::build::update_file(root, &db, &lib).unwrap();
+        let updated = GraphStore::open(&db).unwrap();
+        let incremental = detect(&updated, root, Some("HEAD"), false).unwrap();
+        drop(updated);
+        build_graph(root, &db).unwrap();
+        let rebuilt = GraphStore::open(&db).unwrap();
+        for r in [
+            report(root, Some("HEAD")),
+            incremental,
+            detect(&rebuilt, root, Some("HEAD"), false).unwrap(),
+        ] {
+            let [gone] = r.unanchored.as_slice() else {
+                panic!("{:?}", r.unanchored)
+            };
+            assert_eq!(gone.name, name);
+            assert_eq!(r.consumers.len(), 2, "{ext}: {:?}", r.consumers);
+            for (path, site, same, caller) in [
+                (
+                    &lib,
+                    line,
+                    true,
+                    if ext == "ts" { "localUse" } else { "local_use" },
+                ),
+                (
+                    &client,
+                    2,
+                    false,
+                    if ext == "ts" { "otherUse" } else { "other_use" },
+                ),
+            ] {
+                let found = r.consumers.iter().find(|c| &c.path == path).unwrap();
+                assert_eq!(found.of, gone.uid);
+                assert_eq!(found.line, site);
+                assert_eq!(found.same_file, same);
+                assert_eq!(found.basis, "unresolved_name");
+                assert_eq!(found.tier, None);
+                assert!(found.caller.as_deref().unwrap().contains(caller));
+            }
+            assert!(r.envelope.lower_bound);
+            assert_eq!(r.envelope.unresolved_same_name, 2);
+        }
+    }
+}
+
+#[test]
+fn compacted_callers_should_require_matching_bytes_and_a_bare_call() {
+    let project = tmpdir("compacted");
+    let root = project.path();
+    let lib = root.join("lib.ts");
+    let surviving = "function use() {\n  obj.gone()\n  gone()\n  gone()\n}\n";
+    std::fs::write(&lib, format!("function gone() {{}}\n{surviving}")).unwrap();
+    git(root, &["init", "-q"]);
+    git(root, &["add", "."]);
+    git(
+        root,
+        &["-c", "commit.gpgsign=false", "commit", "-qm", "base"],
+    );
+    std::fs::write(&lib, surviving).unwrap();
+    let dir = tmpdir("db");
+    let db = dir.path().join("graph.db");
+    build_graph(root, &db).unwrap();
+    let store = GraphStore::open(&db).unwrap();
+    assert!(store.unresolved_named("gone").unwrap().is_empty());
+    assert_eq!(store.files_calling_unnamed("gone").unwrap(), ["lib.ts"]);
+    let r = detect(&store, root, Some("HEAD"), false).unwrap();
+    assert_eq!(
+        r.consumers.iter().map(|c| c.line).collect::<Vec<_>>(),
+        [3, 4]
+    );
+    assert!(r.envelope.lower_bound);
+    assert_eq!(r.envelope.unresolved_same_name, 2);
+    // A newer working tree cannot supply coordinates for the old graph.
+    std::fs::write(&lib, format!("// moved\n{surviving}")).unwrap();
+    let stale = detect(&store, root, Some("HEAD"), false).unwrap();
+    assert!(stale.consumers.is_empty());
+}
