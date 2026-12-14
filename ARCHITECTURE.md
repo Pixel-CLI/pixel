@@ -544,6 +544,9 @@ Its caller count leaves out callers in a changed symbol's own file, which the
 review of the diff reads anyway; they stay listed in `consumers` with
 `same_file: true`. For a symbol removed during a rename, that flag uses the
 destination path, while the removed symbol keeps its base path and UID.
+`what-changed` names incomplete `uncovered_changes` and `suggested_tests`
+in `caps`. Both set `epistemics.lower_bound` even on the last page, as
+paging through symbols, processes and consumers cannot recover either list.
 `review-gate`'s `risk-climb` reads that same risk.
 Its result carries the same `envelope` (`lower_bound`, `unresolved_same_name`):
 it counts unresolved call sites once per distinct affected name, including
