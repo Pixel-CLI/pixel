@@ -153,52 +153,70 @@ pub fn push_with_state(
         &input_hash,
     )?;
 
-    match outcome {
-        BeginOutcome::Replay(result) => return Ok(result),
-        BeginOutcome::Resume { phase, .. } => {
-            return resume_push(root, opts, &journal, phase, &runner);
-        }
-        BeginOutcome::Start => {}
-    }
-
-    // Probe: journal:started
-    if let Some(p) = probe.as_mut() {
-        p("journal:started")?;
-    }
-
-    // Validate remote ref.
     pixel_git::validate_ref(&opts.remote).map_err(|e| e.to_string())?;
-    validate_refspec(&opts.refspec)?;
+    let source_oid = match outcome {
+        BeginOutcome::Replay(result) => return Ok(result),
+        BeginOutcome::Resume {
+            phase: JournalPhase::PushStarted,
+            result,
+        } => {
+            // Confirm against the remote. Local tracking refs can be stale.
+            let ambiguous = "NETWORK_AMBIGUITY: cannot confirm the recorded push";
+            let oid = result
+                .as_ref()
+                .and_then(|r| r["source_oid"].as_str())
+                .ok_or(ambiguous)?;
+            let (_, dst) = split_refspec(&opts.refspec);
+            if resolve_remote_oid(&runner, &opts.remote, &dst).as_deref() != Some(oid) {
+                return Err(ambiguous.into());
+            }
+            oid.to_owned()
+        }
+        BeginOutcome::Start
+        | BeginOutcome::Resume {
+            phase: JournalPhase::Started,
+            ..
+        } => {
+            // Probe: journal:started
+            if let Some(p) = probe.as_mut() {
+                p("journal:started")?;
+            }
 
-    // OID of the ref being pushed (not HEAD).
-    let source_oid = resolve_source_oid(&runner, &opts.refspec).ok_or("no HEAD")?;
+            validate_refspec(&opts.refspec)?;
 
-    // Journal: push_started
-    journal.transition(
-        &opts.request_id,
-        &repo_key,
-        JournalPhase::PushStarted,
-        Some(json!({"source_oid": source_oid})),
-    )?;
+            // OID of the ref being pushed (not HEAD).
+            let source_oid = resolve_source_oid(&runner, &opts.refspec).ok_or("no HEAD")?;
 
-    // Probe: journal:push_started
-    if let Some(p) = probe.as_mut() {
-        p("journal:push_started")?;
-    }
+            // Journal: push_started
+            journal.transition(
+                &opts.request_id,
+                &repo_key,
+                JournalPhase::PushStarted,
+                Some(json!({"source_oid": source_oid})),
+            )?;
 
-    // Build push args.
-    let args = build_push_args(&runner, opts);
-    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+            // Probe: journal:push_started
+            if let Some(p) = probe.as_mut() {
+                p("journal:push_started")?;
+            }
 
-    runner
-        .run(&arg_refs)
-        .map_err(|e| format!("git push: {e}"))?;
+            // Build push args.
+            let args = build_push_args(&runner, opts);
+            let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
 
-    // Probe: remote:returned
-    if let Some(p) = probe.as_mut() {
-        p("remote:returned")?;
-    }
+            runner
+                .run(&arg_refs)
+                .map_err(|e| format!("git push: {e}"))?;
 
+            // Probe: remote:returned
+            if let Some(p) = probe.as_mut() {
+                p("remote:returned")?;
+            }
+
+            source_oid
+        }
+        BeginOutcome::Resume { .. } => return Err("unexpected phase for push".into()),
+    };
     let result = json!({
         "pushed": true,
         "source_oid": source_oid,
@@ -211,102 +229,6 @@ pub fn push_with_state(
     if let Some(p) = probe.as_mut() {
         p("journal:terminal")?;
     }
-
-    Ok(result)
-}
-
-fn resume_push(
-    root: &Path,
-    opts: &PushOptions,
-    journal: &OperationJournal,
-    phase: JournalPhase,
-    runner: &GitRunner,
-) -> Result<Value, String> {
-    let repo_key = repo_identity(root);
-    match phase {
-        JournalPhase::Started => {
-            // Journal at "started" — no git mutation happened. Continue
-            // the operation without re-entering begin().
-            continue_push_after_begin(root, opts, journal, runner)
-        }
-        JournalPhase::PushStarted => {
-            // Push may have started — check if remote already has the commit.
-            // If remote matches source_oid, push succeeded.
-            let record = journal.read(&repo_key, &opts.request_id);
-            if let Some(r) = record
-                && let Some(source_oid) = r
-                    .result
-                    .as_ref()
-                    .and_then(|v| v.get("source_oid"))
-                    .and_then(|v| v.as_str())
-            {
-                // Ask the REMOTE what it holds, rather than trusting a
-                // local remote-tracking ref. The tracking ref may be stale,
-                // absent (tags never have one), or removed by a
-                // history-rewriting tool — in all of which cases the old
-                // check silently failed to confirm a push that had in fact
-                // completed, and reported NETWORK_AMBIGUITY instead.
-                let (_, dst) = split_refspec(&opts.refspec);
-                if let Some(remote_ref) = resolve_remote_oid(runner, &opts.remote, &dst)
-                    && remote_ref == source_oid
-                {
-                    // Push already succeeded.
-                    let result = json!({
-                        "pushed": true,
-                        "source_oid": source_oid,
-                        "remote": opts.remote,
-                        "refspec": opts.refspec,
-                    });
-                    journal.complete(&opts.request_id, &repo_key, result.clone())?;
-                    return Ok(result);
-                }
-            }
-            Err("NETWORK_AMBIGUITY: push may have started, cannot safely retry".to_string())
-        }
-        JournalPhase::Terminal => {
-            let record = journal.read(&repo_key, &opts.request_id);
-            Ok(record.and_then(|r| r.result).unwrap_or(json!({})))
-        }
-        _ => Err("unexpected phase for push".to_string()),
-    }
-}
-
-/// Continue a push operation after the journal has been begun (phase =
-/// Started). Re-runs the push without re-entering begin().
-fn continue_push_after_begin(
-    root: &Path,
-    opts: &PushOptions,
-    journal: &OperationJournal,
-    runner: &GitRunner,
-) -> Result<Value, String> {
-    let repo_key = repo_identity(root);
-
-    pixel_git::validate_ref(&opts.remote).map_err(|e| e.to_string())?;
-    validate_refspec(&opts.refspec)?;
-
-    let source_oid = resolve_source_oid(runner, &opts.refspec).ok_or("no HEAD")?;
-
-    journal.transition(
-        &opts.request_id,
-        &repo_key,
-        JournalPhase::PushStarted,
-        Some(json!({"source_oid": source_oid})),
-    )?;
-
-    let args = build_push_args(runner, opts);
-    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-
-    runner
-        .run(&arg_refs)
-        .map_err(|e| format!("git push: {e}"))?;
-
-    let result = json!({
-        "pushed": true,
-        "source_oid": source_oid,
-        "remote": opts.remote,
-        "refspec": opts.refspec,
-    });
-    journal.complete(&opts.request_id, &repo_key, result.clone())?;
 
     Ok(result)
 }
@@ -580,14 +502,18 @@ mod tests {
         let journal = OperationJournal::with_state_root(state.path().to_path_buf());
         let repo_key = repo_identity(dir.path());
         journal
-            .begin(&opts.request_id, JournalOperation::Push, &repo_key, "h")
+            .begin(
+                &opts.request_id,
+                JournalOperation::Push,
+                &repo_key,
+                &push_input_hash(&opts),
+            )
             .unwrap();
         let stored = json!({"pushed": true, "source_oid": "abc"});
         journal
             .complete(&opts.request_id, &repo_key, stored.clone())
             .unwrap();
-        let runner = GitRunner::new(dir.path());
-        let replay = resume_push(dir.path(), &opts, &journal, JournalPhase::Terminal, &runner);
+        let replay = push_with_state(dir.path(), &opts, None, state.path());
         assert_eq!(replay, Ok(stored));
     }
 }

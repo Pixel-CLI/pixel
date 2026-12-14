@@ -678,3 +678,27 @@ fn push_crash_remote_returned() {
 fn push_crash_journal_terminal() {
     push_crash_at_phase("journal:terminal");
 }
+
+#[test]
+fn resumed_started_push_should_cross_the_same_pre_dispatch_boundary() {
+    let local = TempDir::new().unwrap();
+    let bare = TempDir::new().unwrap();
+    let state = TempDir::new().unwrap();
+    init_push_fixture(local.path(), bare.path());
+    let opts = PushOptions {
+        remote: "origin".into(),
+        refspec: "main:copy".into(),
+        request_id: "resume-before-dispatch".into(),
+        force_with_lease: false,
+    };
+    let before = list_refs(bare.path());
+    for phase in ["journal:started", "journal:push_started"] {
+        let (_, stop) = crash_probe(phase);
+        let result = push_with_state(local.path(), &opts, Some(stop), state.path());
+        assert_eq!(result.unwrap_err(), format!("CRASH@{phase}"));
+        assert_eq!(list_refs(bare.path()), before);
+    }
+    let retry = push_with_state(local.path(), &opts, None, state.path()).unwrap_err();
+    assert!(retry.starts_with("NETWORK_AMBIGUITY"), "{retry}");
+    assert_eq!(list_refs(bare.path()), before);
+}
