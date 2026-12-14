@@ -212,12 +212,15 @@ fn report_should_separate_probe_wall_time_payload_and_printed_parts() {
     std::os::unix::fs::symlink("graph.v2.db", side.join("base.shard")).unwrap();
     let now = pixel_actionlog::now_ms();
     let rows = [
-        json!({"ts":now,"bytes":0,"elapsed_ms":4200,"deadline_ms":3000,"stages":{"probe_ms":1200},
+        json!({"ts":now,"bytes":0,"elapsed_ms":4200,"deadline_ms":3000,"stages":{"probe_ms":1200,"meaning_ms":93,"probe_remaining_ms":0,"private":99},
             "reason":"relevance: the daemon did not answer within the window",
             "probes":[{"name":"name-files","ms":1200,"outcome":"timeout","bytes":0},
                       {"name":"error-origin","ms":1199,"outcome":"timeout","bytes":0}]}),
         json!({"ts":now,"bytes":2048,"elapsed_ms":3000,"deadline_ms":3000,
-            "reason":"private","probes":[{"name":"private","ms":20,"outcome":"ok","bytes":100}]}),
+            "stages":{"meaning_ms":0,"relevance_ms":"private"},
+            "reason":"private","probes":[{"name":"private","ms":20,"outcome":"ok","bytes":100},
+                {"name":"error-origin","outcome":"timeout"},{"name":"private","outcome":"failed"},
+                {"name":"private","outcome":"empty"},{"name":"private","outcome":"skipped"}]}),
         json!({"ts":now,"bytes":13800,"elapsed_ms":20}),
         json!({"ts":now,"elapsed_ms":10}),
     ];
@@ -271,9 +274,20 @@ fn report_should_separate_probe_wall_time_payload_and_printed_parts() {
     assert_eq!(details["relevance_no_answer"], 1);
     assert_eq!(
         details["probes"]["name-files"],
-        json!({"runs":1,"timeouts":1,"max_ms":1200,"bytes":0})
+        json!({"runs":1,"timeouts":1,"max_ms":1200,"bytes":0,"failed":0,"empty":0,"ok":0,
+            "skipped":0,"timeout_budget_samples":1,"min_timeout_budget_ms":0})
     );
-    assert_eq!(details["probes"]["error-origin"]["timeouts"], 1);
+    let errors = &details["probes"]["error-origin"];
+    assert_eq!(errors["timeouts"], 2);
+    assert_eq!(errors["timeout_budget_samples"], 1);
+    for outcome in ["ok", "empty", "failed", "skipped"] {
+        assert_eq!(details["probes"]["other"][outcome], 1);
+    }
+    assert_eq!(
+        details["timings"]["meaning_ms"],
+        json!({"samples":2,"p50":0,"p95":93,"max":93})
+    );
+    assert!(details["timings"].get("relevance_ms").is_none());
     assert_eq!(details["probes"]["other"]["bytes"], 100);
     assert_eq!(v["feedback"]["duplicates"], 1);
     let hosts = &v["hooks"];

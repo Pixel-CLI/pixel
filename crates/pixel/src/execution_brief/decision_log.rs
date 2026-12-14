@@ -128,6 +128,13 @@ pub(crate) struct Record {
 /// never ranks, a prompt no probe ran for has no probe time.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Stages {
+    // Concurrent calls are measured independently. Missing means unobserved.
+    pub(crate) relevance_ms: Option<u64>,
+    pub(crate) meaning_ms: Option<u64>,
+    pub(crate) word_leads_ms: Option<u64>,
+    pub(crate) judge_ms: Option<u64>,
+    pub(crate) pre_probe_ms: Option<u64>,
+    pub(crate) probe_remaining_ms: Option<u64>,
     /// Opening the evidence and the candidate searches: the relevance,
     /// meaning and judge probes of a plain prompt, or the search, concept and
     /// symbol lookups of a code-shaped one.
@@ -143,12 +150,25 @@ pub(crate) struct Stages {
 
 impl Stages {
     fn to_json(self) -> Value {
-        json!({
+        let mut stages = json!({
             "search_ms": self.search_ms,
             "rank_ms": self.rank_ms,
             "render_ms": self.render_ms,
             "probe_ms": self.probe_ms,
-        })
+        });
+        for (name, value) in [
+            ("relevance_ms", self.relevance_ms),
+            ("meaning_ms", self.meaning_ms),
+            ("word_leads_ms", self.word_leads_ms),
+            ("judge_ms", self.judge_ms),
+            ("pre_probe_ms", self.pre_probe_ms),
+            ("probe_remaining_ms", self.probe_remaining_ms),
+        ] {
+            if let Some(ms) = value {
+                stages[name] = json!(ms);
+            }
+        }
+        stages
     }
 }
 
@@ -514,6 +534,7 @@ mod tests {
                 rank_ms: Some(70),
                 render_ms: Some(3),
                 probe_ms: None,
+                ..Stages::default()
             },
             route: Some("daemon"),
             daemon: Some("running"),
