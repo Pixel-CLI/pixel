@@ -33,7 +33,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::time::Instant;
 
-use pixel_git::{ENUMERATION_MAX_OUTPUT_BYTES, GitOptions, GitRunner};
+use pixel_git::{FILE_LISTING_MAX_OUTPUT_BYTES, GitOptions, GitRunner};
 use pixel_plugin::{ProbeMode, ProbeSpec};
 
 /// Declares the step modules and lists them in [`ALL`]: one name per step.
@@ -183,7 +183,7 @@ impl<'a> Ctx<'a> {
                     self.root,
                     GitOptions {
                         timeout: Some(left),
-                        max_output_bytes: Some(ENUMERATION_MAX_OUTPUT_BYTES),
+                        max_output_bytes: Some(FILE_LISTING_MAX_OUTPUT_BYTES),
                     },
                 );
                 // `-z` lists a name as it is, not quoted; a name that is not
