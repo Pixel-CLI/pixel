@@ -321,6 +321,23 @@ history, policy skips and embedding backlog differ from an empty complete corpus
 Read-only status does not initiate ingestion. Index data is rebuildable; user
 transcripts are not owned or deleted by these caches.
 
+### Session errors and continuation ([#1578](https://github.com/Pixel-CLI/pixel/issues/1578))
+
+[query.rs](../crates/pixel-session/src/query.rs) and
+[store.rs](../crates/pixel-session/src/store.rs) expose an error ID cursor.
+
+| Read | Cursor returned | Next poll |
+| --- | --- | --- |
+| `since(id)` ascending | Last delivered ID, or input ID on an empty page | Resume strictly after it |
+| `since_ts` ascending | Last delivered ID if a further match exists, otherwise the snapshot maximum | Continue by ID without the time filter |
+| `last` or `search` | Global maximum in the same read transaction, including for no matches | Fetch newer IDs |
+
+On `c6bd63e1` the independent maximum could skip row 201 or an insert between
+reads. [Page tests](../crates/pixel-session/tests/all/query.rs) cover the
+boundary and empty polls. The snapshot test in `query.rs` interleaves a second
+writer. Failed reads return no cursor. IDs track new rows, so a deduplicated
+occurrence on an existing row does not advance this stream.
+
 ## 12. Setup/uninstall and plugins (ownership machines)
 
 Owners: [receipt.rs](../crates/pixel-setup/src/receipt.rs),
