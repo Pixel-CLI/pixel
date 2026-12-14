@@ -8546,6 +8546,20 @@ mod tests {
             complete.epistemics
         );
 
+        let review = svc.handle(Request::ReviewGate {
+            base: Some("HEAD".into()),
+        });
+        assert!(review.ok, "{review:?}");
+        assert!(!review.epistemics.as_ref().unwrap().lower_bound);
+        assert_eq!(review.data()["caps"], json!([]));
+        assert!(
+            review.data()["findings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|finding| finding["rule"] != "unresolved-callers-lower-bound")
+        );
+
         drop(svc);
         git(&root, &["checkout", "--", "src/d.rs"]);
         std::fs::write(root.join("src/a.rs"), "pub fn produce() -> i32 { 3 }\n").unwrap();
@@ -8575,6 +8589,32 @@ mod tests {
         assert_eq!(
             data["envelope"],
             json!({"lower_bound": true, "unresolved_same_name": 1})
+        );
+
+        // A consumer reading only the response envelope must see the
+        // same uncertainty as a reviewer reading the actual finding.
+        let review = svc.handle(Request::ReviewGate {
+            base: Some("HEAD".into()),
+        });
+        assert!(review.ok, "{review:?}");
+        let findings: Vec<_> = review.data()["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|finding| finding["rule"] == "unresolved-callers-lower-bound")
+            .collect();
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0]["evidence"], data["envelope_note"]);
+        let cap = "graph lower bound: 1 unresolved same-name call site(s)";
+        let epistemics = review.epistemics.as_ref().unwrap();
+        assert!(epistemics.lower_bound, "{epistemics:?}");
+        assert!(epistemics.basis.contains(cap));
+        assert_eq!(review.data()["caps"], json!([cap]));
+        assert!(
+            review
+                .warnings
+                .iter()
+                .any(|w| w.code == "RESULT_CAPPED" && w.message == cap)
         );
 
         let _ = std::fs::remove_dir_all(&root);
