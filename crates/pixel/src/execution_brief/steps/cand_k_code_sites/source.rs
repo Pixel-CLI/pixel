@@ -30,10 +30,8 @@ const MAX_SEARCH_BYTES: u64 = 16 * 1024 * 1024;
 /// Bytes of searched text kept for the next search of the run.
 const MAX_CACHED_BYTES: usize = 96 * 1024 * 1024;
 
-static TESTY: LazyLock<Regex> = LazyLock::new(|| {
-    re(
-        r"(^|/)(tests?|__tests__|spec|benches|examples?|fuzz|vendor|node_modules|target|testdata)/|(_test|\.test|\.spec)\.\w+$|(^|/)test_[^/]*$",
-    )
+static NON_SOURCE_PATH: LazyLock<Regex> = LazyLock::new(|| {
+    re(r"(^|/)(benches|examples?|fuzz|vendor|node_modules|target)/")
 });
 static DECL: LazyLock<Regex> = LazyLock::new(|| {
     re(
@@ -95,7 +93,8 @@ impl<'a, 'b> Source<'a, 'b> {
         path.rsplit('.')
             .next()
             .is_some_and(|ext| CODE_EXT.contains(&ext))
-            && !TESTY.is_match(path)
+            && !pixel_proto::query::is_test_or_support_path(path)
+            && !NON_SOURCE_PATH.is_match(path)
     }
 
     /// How many tracked files are code.

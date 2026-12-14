@@ -25,7 +25,7 @@ use pixel_plugin::ProbeMode;
 use regex::Regex;
 
 use super::graph::{Edge, Role, Sym};
-use super::text::{BRACE_NOISE, COMMENT_START, DECL, SRC, TESTPATH, escape, head, lines_of, re};
+use super::text::{BRACE_NOISE, COMMENT_START, DECL, SRC, is_test_or_support_path, escape, head, lines_of, re};
 use super::{Ctx, Step};
 
 pub(super) const STEP: Step = Step {
@@ -182,7 +182,7 @@ impl<'a, 'b> Callers<'a, 'b> {
         for edge in callers.iter().take(MAX_CALLERS) {
             let c = &edge.symbol;
             let site = site_of(edge);
-            let label = if TESTPATH.is_match(&c.path) { "a test that calls" } else { "calls" };
+            let label = if pixel_proto::query::is_test_path(&c.path) { "a test that calls" } else { "calls" };
             let text = format!("{} {label} {}", c.name, sym.name);
             if c.end_line - c.start_line < BODY_CAP {
                 self.emit(&c.path, c.start_line, c.end_line, &text);
@@ -240,7 +240,7 @@ impl<'a, 'b> Callers<'a, 'b> {
             .filter(|path| *path != sym.path)
             .collect();
         for file in callee_files.iter().take(MAX_FILES) {
-            if TESTPATH.is_match(file) {
+            if is_test_or_support_path(file) {
                 continue;
             }
             let lines = self.read(file);
@@ -259,7 +259,7 @@ impl<'a, 'b> Callers<'a, 'b> {
         let mut found = 0;
         for token in &envs {
             for file in &files {
-                if !TESTPATH.is_match(file) || found >= MAX_TESTS {
+                if !pixel_proto::query::is_test_path(file) || found >= MAX_TESTS {
                     continue;
                 }
                 let lines = self.read(file);

@@ -73,10 +73,7 @@ pub struct CallEdge {
 
 /// Test-path conventions for [`tests_touched`], with documented defaults.
 ///
-/// Defaults (mirroring `pixel_graph::concept::is_test_path`, the convention
-/// the graph's own test suggestions use): a `tests`, `test` or `__tests__`
-/// path segment, or a filename containing `.spec.` or `.test.`, or a stem
-/// ending in `_test`. Repos with other conventions extend them with
+/// Extend [the shared defaults](pixel_proto::query::is_test_path) with
 /// [`TestPathConventions::with_segments`] / [`TestPathConventions::with_markers`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TestPathConventions {
@@ -112,26 +109,17 @@ impl TestPathConventions {
         self
     }
 
-    /// True when `path` matches a declared test-path convention.
+    /// The public task predicate adds repository-specific conventions.
     pub fn is_test_path(&self, path: &str) -> bool {
         let file = path.rsplit('/').next().unwrap_or(path);
-        if file.contains(".spec.") || file.contains(".test.") {
-            return true;
-        }
-        if let Some((stem, _)) = file.rsplit_once('.')
-            && stem.ends_with("_test")
-        {
-            return true;
-        }
-        path.split('/').any(|seg| {
-            seg == "tests"
-                || seg == "test"
-                || seg == "__tests__"
-                || self.extra_segments.iter().any(|extra| extra == seg)
-        }) || self
-            .extra_markers
-            .iter()
-            .any(|marker| file.contains(marker.as_str()))
+        pixel_proto::query::is_test_path(path)
+            || path
+                .split('/')
+                .any(|seg| self.extra_segments.iter().any(|extra| extra == seg))
+            || self
+                .extra_markers
+                .iter()
+                .any(|marker| file.contains(marker))
     }
 }
 
@@ -520,6 +508,7 @@ mod tests {
             "test/a.rs",
             "src/__tests__/a.ts",
             "src/a_test.rs",
+            "lib/a_spec.rb",
             "src/a.spec.ts",
             "src/a.test.ts",
         ] {
