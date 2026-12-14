@@ -282,6 +282,31 @@ fn go_imports_should_list_each_path_unquoted_grouped_or_single() {
     assert!(fx.imports.iter().all(|i| i.bindings.is_empty()));
 }
 
+#[test]
+fn go_import_names_should_qualify_callbacks_without_becoming_exact_symbol_bindings() {
+    let fx = extract(
+        "main.go",
+        r#"package main
+import (
+    cfg `example.com/config/v2`
+    _ "example.com/start"
+    . "example.com/worker"
+)
+func main() { use(cfg.Run, config.Run, v2.Run, start.Run, worker.Run, Run) }
+"#,
+    );
+    let names: Vec<_> = fx.imports.iter().map(|i| i.go_name.as_deref()).collect();
+    assert_eq!(names, [Some("cfg"), Some("_"), Some(".")]);
+    assert!(fx.imports.iter().all(|i| i.bindings.is_empty()));
+    assert_eq!(
+        references(&fx),
+        vec![
+            ("Run".into(), Some(":go-package cfg".into())),
+            ("Run".into(), Some("use".into())),
+        ]
+    );
+}
+
 const GO_VALUE_SRC: &str = r#"package main
 
 import (
