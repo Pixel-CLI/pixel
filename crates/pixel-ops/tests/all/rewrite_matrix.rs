@@ -614,3 +614,164 @@ fn rewrite_recovery_should_preserve_later_commits_and_other_branches() {
         assert!(retry.unwrap_err().starts_with("RECOVERY_CONFLICT:"));
     }
 }
+
+#[test]
+fn live_squash_should_refuse_branch_and_tip_drift_at_both_boundaries() {
+    for at in ["journal:ref_update_started", "reset:done"] {
+        for drift in ["commit", "checkout"] {
+            let fx = fixture(false);
+            let root = fx.work.path();
+            let start = git(root, &["rev-parse", "HEAD"]);
+            let base = git(root, &["rev-parse", "main"]);
+            let options = opts(Some("main"), false);
+            let work = root.to_path_buf();
+            let probe = Box::new(move |phase: &str| {
+                if phase == at {
+                    if drift == "commit" {
+                        git(&work, &["commit", "--allow-empty", "-qm", "concurrent"]);
+                    } else {
+                        git(&work, &["checkout", "-qb", "other"]);
+                    }
+                    git(&work, &["tag", "observed", "HEAD"]);
+                }
+                Ok(())
+            });
+            for hook in [Some(probe as pixel_ops::rewrite::RewriteProbe), None] {
+                let err = rewrite_with_state(root, &options, hook, fx.state.path()).unwrap_err();
+                assert!(err.starts_with("RECOVERY_CONFLICT:"), "{at} {drift}: {err}");
+                let observed = git(root, &["rev-parse", "observed"]);
+                assert_eq!(git(root, &["rev-parse", "HEAD"]), observed);
+                let feature = if drift == "commit" {
+                    &observed
+                } else if at == "reset:done" {
+                    &base
+                } else {
+                    &start
+                };
+                assert_eq!(git(root, &["rev-parse", "feat"]), *feature);
+                assert_eq!(
+                    git(root, &["rev-parse", "refs/pixel/rewrite-backup/feat"]),
+                    start
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn live_squash_should_report_when_a_failed_commit_cannot_be_rolled_back() {
+    let fx = fixture(false);
+    let work = fx.work.path().to_path_buf();
+    let lock = work.join(".git/refs/heads/feat.lock");
+    let probe = Box::new(move |phase: &str| {
+        if phase == "reset:done" {
+            std::fs::write(&lock, "another writer").unwrap();
+        }
+        Ok(())
+    });
+    let mut options = opts(Some("main"), false);
+    options.message = Some(String::new());
+    let root = fx.work.path();
+    let before = git(root, &["rev-parse", "HEAD"]);
+    let err = rewrite_with_state(root, &options, Some(probe), fx.state.path()).unwrap_err();
+    assert!(err.starts_with("RECOVERY_CONFLICT:"), "{err}");
+    assert!(!err.contains("branch restored"), "{err}");
+    assert_eq!(
+        git(root, &["rev-parse", "HEAD"]),
+        git(root, &["rev-parse", "main"])
+    );
+    std::fs::remove_file(root.join(".git/refs/heads/feat.lock")).unwrap();
+    let retry = rewrite_with_state(root, &options, None, fx.state.path()).unwrap_err();
+    assert!(retry.contains("branch restored"), "{retry}");
+    assert_eq!(git(root, &["rev-parse", "HEAD"]), before);
+}
+
+#[test]
+fn live_squash_should_push_only_the_observed_commit_if_the_branch_advances() {
+    let fx = fixture(true);
+    let work = fx.work.path().to_path_buf();
+    let probe = Box::new(move |phase: &str| {
+        if phase == "journal:push_started" {
+            commit_file(&work, "later", "later", "concurrent");
+        }
+        Ok(())
+    });
+    let options = opts(Some("main"), true);
+    let result =
+        rewrite_with_state(fx.work.path(), &options, Some(probe), fx.state.path()).unwrap();
+    assert_eq!(result["pushed"], true, "{result}");
+    assert_eq!(
+        result["new_head"],
+        git(fx.work.path(), &["rev-parse", "HEAD^"])
+    );
+    assert_eq!(
+        result["new_head"],
+        git(fx.remote.path(), &["rev-parse", "refs/heads/feat"])
+    );
+}
+
+#[test]
+fn live_squash_should_preserve_a_pending_merge_before_moving_the_branch() {
+    let fx = fixture(false);
+    let root = fx.work.path();
+    let before = git(root, &["rev-parse", "HEAD"]);
+    let pending = root.join(".git/MERGE_HEAD");
+    let base = git(root, &["rev-parse", "main"]);
+    std::fs::write(&pending, format!("{base}\n")).unwrap();
+    let err =
+        rewrite_with_state(root, &opts(Some("main"), false), None, fx.state.path()).unwrap_err();
+    assert!(err.starts_with("UNSUPPORTED_STATE:"), "{err}");
+    assert_eq!(git(root, &["rev-parse", "HEAD"]), before);
+    assert_eq!(
+        std::fs::read_to_string(pending).unwrap(),
+        format!("{base}\n")
+    );
+}
+
+#[test]
+fn live_squash_should_keep_orig_head_and_ignore_a_same_named_tag() {
+    let fx = fixture(true);
+    let root = fx.work.path();
+    let before = git(root, &["rev-parse", "HEAD"]);
+    git(root, &["tag", "feat", "main"]);
+    let result =
+        rewrite_with_state(root, &opts(Some("main"), true), None, fx.state.path()).unwrap();
+    assert_eq!(git(root, &["rev-parse", "ORIG_HEAD"]), before);
+    assert_eq!(result["branch"], "feat");
+    assert_eq!(result["pushed"], true, "{result}");
+    assert_eq!(
+        git(root, &["rev-parse", "refs/tags/feat"]),
+        result["base_oid"]
+    );
+    assert_eq!(
+        git(fx.remote.path(), &["rev-parse", "refs/heads/feat"]),
+        result["new_head"]
+    );
+}
+
+#[test]
+fn live_squash_should_not_publish_a_later_commit_as_the_squash() {
+    use std::os::unix::fs::PermissionsExt;
+    let fx = fixture(true);
+    let root = fx.work.path();
+    let remote = git(fx.remote.path(), &["rev-parse", "refs/heads/feat"]);
+    let hook = root.join(".git/hooks/post-commit");
+    git(root, &["config", "core.hooksPath", ".git/hooks"]);
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    std::fs::write(
+        &hook,
+        "#!/bin/sh\ngit -c core.hooksPath=/dev/null commit --allow-empty -qm later\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let options = opts(Some("main"), true);
+    for _ in 0..2 {
+        let err = rewrite_with_state(root, &options, None, fx.state.path()).unwrap_err();
+        assert!(err.starts_with("RECOVERY_CONFLICT:"), "{err}");
+        assert_eq!(git(root, &["log", "-1", "--format=%s"]), "later");
+        assert_eq!(
+            git(fx.remote.path(), &["rev-parse", "refs/heads/feat"]),
+            remote
+        );
+    }
+}

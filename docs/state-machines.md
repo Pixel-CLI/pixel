@@ -93,6 +93,7 @@ write it. Inputs include expected HEAD, file fingerprints, amend and push.
 
 | Journal / recovery | Event | Resulting state / required behavior |
 | --- | --- | --- |
+| Any retained publish record | Different intent or legacy digest | Idempotency conflict before recovery or replay. Leave HEAD, index and journal intact. |
 | Started / absent | HEAD/fingerprint guards pass | Capture exact index and HEAD before staging |
 | Started / Snapshotted | Stage requested paths | IndexStaged / Snapshotted |
 | IndexStaged / Snapshotted | Persist commit intent | IndexStaged / CommitStarted |
@@ -104,6 +105,15 @@ write it. Inputs include expected HEAD, file fingerprints, amend and push.
 | Started or IndexStaged / snapshot | Retry | Restore only owned state; otherwise retain evidence and refuse |
 | CommitObserved | Retry | Return recorded OID; if push was requested, explicitly refuse as incomplete and name that OID for a new push request |
 | PushStarted | Retry cannot prove remote outcome | NETWORK_AMBIGUITY; never blindly push |
+
+[#1575](https://github.com/Pixel-CLI/pixel/issues/1575) covers both admission
+paths. On `c6bd63e1`, a retry could amend after a crash at `journal:started`
+or replay a receipt for `["a,b"]` when asked for `["a","b"]`. The
+`publish-v2:` digest covers the structured inputs. An old digest cannot
+prove intent. Inspect Git state and recovery evidence before deciding
+whether any work remains. The `publish_identity` tests in
+[fail_closed.rs](../crates/pixel-ops/tests/all/fail_closed.rs) check
+conflicts, unchanged state and matching retries.
 
 Invariants: unrelated staged/unstaged/untracked data survives; restore uses the
 actual worktree Git index; HEAD/branch/worktree drift never authorizes rollback;
@@ -174,12 +184,23 @@ Owners: [reconcile.rs](../crates/pixel-ops/src/reconcile.rs),
 | Integrated/ahead | Push requested, lease still valid | Pushed |
 | Lease rejected | Re-read remote once | Reclassified result; no blind second push |
 | Rewrite Started | Guards pass; backup ref saved | RefUpdateStarted before reset/commit |
-| RefUpdateStarted | Commit recorded | CommitObserved |
+| RefUpdateStarted | Recorded branch still at old tip | Compare-and-swap that branch to the base and save ORIG_HEAD |
+| RefUpdateStarted | Same branch at base | Run normal Git commit, verify branch, tip and sole parent before CommitObserved |
+| RefUpdateStarted | Commit failed | Restore the named branch only from the expected base. Report RECOVERY_CONFLICT if restoration fails |
+| RefUpdateStarted | Branch or tip drift | Refuse further live changes and retain the journal and backup |
 | RefUpdateStarted | Retry | Require recorded branch and pre/reset HEAD; compare-and-swap that named ref, otherwise retain evidence and refuse |
-| CommitObserved | Optional leased push | PushStarted then Terminal |
+| CommitObserved | Optional leased push | PushStarted then Terminal using recorded squash OID and full destination ref |
 | PushStarted | Retry | Ambiguity rather than force-push |
 
-Default-branch/published-history protection, expected HEAD, clean index and
+[#1574](https://github.com/Pixel-CLI/pixel/issues/1574) covers the live
+window. At `c6bd63e1`, commit failure could unconditionally rewind a later
+commit and report success even if rollback failed. The `live_squash` cases
+in [rewrite_matrix.rs](../crates/pixel-ops/tests/all/rewrite_matrix.rs)
+exercise drift, retries, failed rollback and leased dispatch. Git commit
+still runs with normal hooks. Checks around it cannot serialize an
+independent Git client for the whole operation.
+
+Default-branch/published-history protection, expected HEAD and
 backup refs constrain rewrite. Reconcile's conflict marker is diagnostic, not the
 source of truth for Git's merge/rebase state. Empty request IDs get fresh UUIDs,
 so only explicit stable IDs support replay. M1 applies to rewrite recovery.

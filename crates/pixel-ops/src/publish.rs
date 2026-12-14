@@ -403,23 +403,31 @@ fn paths_needing_stage(root: &Path, runner: &GitRunner, files: &[String]) -> Vec
         .collect()
 }
 
+/// The journal key already contains the request ID. Match every other
+/// field before resume or replay, preserving list boundaries and the
+/// distinction between an absent and an empty expected HEAD.
 fn publish_input_hash(opts: &PublishOptions) -> String {
-    use crate::durable::sha256_hex;
-    let mut input = format!(
-        "{}\u{0}{}\u{0}{}\u{0}{}",
-        opts.message,
-        opts.files.join(","),
-        opts.expected_head.as_deref().unwrap_or(""),
-        opts.push,
-    );
-    let mut fps: Vec<String> = opts
-        .expected_fingerprints
-        .iter()
-        .map(|(k, v)| format!("{k}={v}"))
-        .collect();
-    fps.sort();
-    input.push_str(&fps.join(","));
-    sha256_hex(&input)
+    let PublishOptions {
+        message,
+        files,
+        expected_head,
+        expected_fingerprints,
+        push,
+        amend,
+        request_id: _,
+    } = opts;
+    // Fingerprints are a BTreeMap, so their encoding is deterministic.
+    let intent = serde_json::to_string(&(
+        message,
+        files,
+        expected_head,
+        expected_fingerprints,
+        push,
+        amend,
+    ))
+    .expect("publish intent contains only strings, string keys and booleans");
+    // Legacy bare digests cannot establish amend mode or path boundaries.
+    format!("publish-v2:{}", crate::durable::sha256_hex(&intent))
 }
 
 #[cfg(test)]

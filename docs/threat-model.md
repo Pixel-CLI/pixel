@@ -1067,9 +1067,15 @@ retention remain those described below.
   Journal admission and recovery hold the repository lock. A persistent
   `locks/<hash>.guard` OS lock serializes directory-owner recovery; its inode
   is never unlinked, and live legacy directory owners remain respected.
+  Publish retries require a matching digest of structured commit intent,
+  including amend mode and individual path boundaries. Legacy digests fail
+  closed before recovery or receipt replay.
   Publish recovery schema 2 binds snapshots to the worktree index and branch,
   takes Git’s index lock and refuses drift rather than rewinding later history.
   Legacy/unreadable snapshots are retained for manual recovery.
+  Squash checks the branch and tip around commit, uses conditional named
+  ref updates for reset and rollback, and pins the leased push to the
+  observed commit. External Git clients do not share Pixel’s lock.
 - **Status**: Accepted.
 - **Residual**: both are local, best-effort and writable by the same user;
   they help debugging, not forensics.
