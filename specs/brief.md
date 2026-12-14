@@ -41,7 +41,9 @@ A list that does not fit loses entries and says how many.
 In compact mode a larger result is replaced after probes with partial
 pointers. Definition headers and a short numbered line take priority.
 For a packet without region headers, keep complete evidence lines or file
-paths. Return no brief if no complete pointer fits. The projected text
+paths. If neither survives, a matching history block can supply commit IDs
+and dates without subjects or historical line numbers. Return no brief if
+no complete pointer fits. The projected text
 makes no coverage claim, keeps any staleness warning and records no
 full pack or excerpt as sent. It changes delivery size only. Retrieval
 still uses the normal window and budget.
