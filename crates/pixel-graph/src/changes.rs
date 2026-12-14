@@ -1065,10 +1065,21 @@ pub(crate) fn detect_diffs(
                 FileStatus::Deleted => true,
                 _ => overlaps(&fd.new_ranges, sym.start_line, sym.end_line),
             };
-            if !hit {
+            let method = file.lang == "ruby" && sym.kind == crate::store::SymbolKind::Method;
+            if !hit && !method {
                 continue;
             }
             let key = symbol_key(&sym.qualified, sym.kind.as_str());
+            if !hit
+                && !base
+                    .as_ref()
+                    .and_then(|b| b.signatures.get(&key))
+                    .is_some_and(|(old, _)| {
+                        crate::extract::ruby_generated::visibility_changed(old, &sym.sig)
+                    })
+            {
+                continue;
+            }
             if let Some(old) = base.as_ref().and_then(|b| b.containers.get(&key))
                 && let Some(new) = current.as_ref().and_then(|c| c.get(&key))
                 && !old.own_edit

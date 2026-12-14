@@ -2391,7 +2391,7 @@ struct RubyFrame {
     instance_self: bool,
     /// The visibility a bare `private`/`protected`/`public` gave the methods
     /// declared after it in this body; a block starts with its enclosing
-    /// frame's. Only accessor signatures read it (`ruby_generated`).
+    /// frame's. Methods and accessors share this visibility.
     visibility: ruby_generated::Visibility,
 }
 
@@ -2530,6 +2530,9 @@ fn walk_ruby(w: &mut Walker, locals: &mut RubyLocals, node: Node, role: RubyIden
     let mut pushed = false;
     let mut walked = false;
     let scope = ruby_scope_of(node.kind());
+    // A method opens a new frame below. Its declaration takes the
+    // visibility of the surrounding body, unlike an explicit def self.x.
+    let section = locals.current_visibility();
     // A group changes self but leaves Ruby's lexical constant namespace
     // intact. A class/module declaration in the block opens in that namespace.
     let groups = if matches!(node.kind(), "class" | "module") {
@@ -2589,7 +2592,14 @@ fn walk_ruby(w: &mut Walker, locals: &mut RubyLocals, node: Node, role: RubyIden
                         format!("{}{separator}{name}", w.stack.join("::")),
                     )
                 };
+                let index = w.symbols.len();
                 w.push_symbol(name, q, kind, node);
+                if kind == SymbolKind::Method && w.symbols.len() > index {
+                    let visibility = ruby_generated::inline_visibility(w, node)
+                        .map_or(section, |(_, visibility)| visibility);
+                    let sig = &mut w.symbols[index].sig;
+                    *sig = visibility.sign(sig);
+                }
             }
         }
         "singleton_method" => {
