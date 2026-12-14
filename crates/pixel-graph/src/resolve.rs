@@ -152,6 +152,25 @@ struct Candidate {
     trait_impl: bool,
 }
 
+/// The package qualifier is separate from exact symbol imports.
+struct GoImport {
+    path: String,
+    explicit: Option<String>,
+}
+
+impl GoImport {
+    fn binds(&self, package: &str) -> bool {
+        go_import_binds(&self.path, self.explicit.as_deref(), package)
+    }
+
+    fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            path: row.get("path")?,
+            explicit: row.get("go_name")?,
+        })
+    }
+}
+
 /// One import binding a name: T1 accepts a definition named `source` in
 /// `file_id` for a call on a line of `scope` (empty: anywhere in the file).
 struct ImportTarget {
@@ -212,8 +231,8 @@ pub struct ResolveIndex {
     /// file_id → the directory of every Go file and whether it is a
     /// `_test.go` one, for the package receiver rule (`go_package_match`).
     go_files: HashMap<i64, (String, bool)>,
-    /// file_id → the import paths a Go file states, as written.
-    go_imports: HashMap<i64, Vec<String>>,
+    /// file_id → Go package paths and their file-local names.
+    go_imports: HashMap<i64, Vec<GoImport>>,
     /// The graph's Rust edges are pixel-mvp's (`mvp_adapter::rust_is_walled`).
     walled: bool,
     /// Every name some symbol carries, whatever its kind or language
@@ -299,14 +318,17 @@ impl ResolveIndex {
             })?;
             rows.collect::<Result<HashMap<_, _>, _>>()?
         };
-        let mut go_imports: HashMap<i64, Vec<String>> = HashMap::default();
+        let mut go_imports: HashMap<i64, Vec<GoImport>> = HashMap::default();
         {
-            let mut stmt = conn.prepare("SELECT file_id, spec FROM imports")?;
-            let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
-            for row in rows {
-                let (file_id, spec) = row?;
+            let mut stmt = conn.prepare("SELECT file_id, path, go_name FROM imports")?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let file_id = row.get(0)?;
                 if go_files.contains_key(&file_id) {
-                    go_imports.entry(file_id).or_default().push(spec);
+                    go_imports
+                        .entry(file_id)
+                        .or_default()
+                        .push(GoImport::from_row(row)?);
                 }
             }
         }
@@ -515,8 +537,9 @@ impl ResolveIndex {
     ///   type, so `Options::default()` can only call `Options`'s `Default`
     ///   impl. Outside the shadow case it only fires where the name tiers
     ///   refused (`Unresolved`), so an import-resolved `Exact` target is never
-    ///   second-guessed. A Rust module path (`module_match`) and a Go package
-    ///   name (`go_package_match`) name their function the same way.
+    ///   second-guessed. A Rust module path (`module_match`) names its
+    ///   function the same way. Go package qualifiers are checked first,
+    ///   before a repo-wide guess can override the file's imports.
     /// - `sole-local-method`: when the graph holds exactly one callable
     ///   definition of `name`, it sits in the caller's own file, it is an
     ///   inherent method, and the receiver text is a value/path rather than a
@@ -760,6 +783,22 @@ impl ResolveIndex {
                 raw => raw,
             };
         }
+        if let Some(imports) = self.go_imports.get(&caller_file_id) {
+            if let Some(package) = receiver.map(str::trim) {
+                if imports.iter().any(|import| import.binds(package)) {
+                    return self
+                        .go_package_match(caller_file_id, package, name)
+                        .map_or(Decision::Unresolved, Decision::Probable);
+                }
+            } else if imports.iter().any(|i| i.binds("."))
+                && let Some(id) = self.go_package_match(caller_file_id, ".", name)
+                && !self.by_name[name]
+                    .iter()
+                    .any(|c| c.file_id == caller_file_id && c.kind == SymbolKind::Function)
+            {
+                return Decision::Probable(id);
+            }
+        }
         if has_real_receiver(receiver) && self.defines_in_file(caller_file_id, name) {
             if let Some(r) = receiver
                 && let Some(id) = self.receiver_match(caller_file_id, r, name, method_call)
@@ -859,8 +898,7 @@ impl ResolveIndex {
     /// The candidate a receiver names: the method of the type it ends with
     /// (`qualified_match`), else, for a path call (`util::run()`, never the
     /// method call `util.run()`, which calls a method of the value `util`),
-    /// the free function of the module it spells (`module_match`), else the
-    /// function of the Go package it names (`go_package_match`).
+    /// the free function of the module it spells (`module_match`).
     fn receiver_match(
         &self,
         caller_file_id: i64,
@@ -868,13 +906,11 @@ impl ResolveIndex {
         name: &str,
         method_call: bool,
     ) -> Option<i64> {
-        self.qualified_match(receiver, name)
-            .or_else(|| {
-                (!method_call)
-                    .then(|| self.module_match(caller_file_id, receiver, name))
-                    .flatten()
-            })
-            .or_else(|| self.go_package_match(caller_file_id, receiver, name))
+        self.qualified_match(receiver, name).or_else(|| {
+            (!method_call)
+                .then(|| self.module_match(caller_file_id, receiver, name))
+                .flatten()
+        })
     }
 
     /// The sole function `name` of the Go package the receiver names: in
@@ -887,37 +923,44 @@ impl ResolveIndex {
     /// a method, and never one declared in a `_test.go` file, which no
     /// other package can import.
     ///
-    /// `None` when the caller is not a Go file, no import ends with the
-    /// receiver, or the directory holds two functions of the name
-    /// (build-constrained twins: the graph cannot tell which one a build
-    /// keeps). An import under another name (`d "…/daemon"`) is not
-    /// followed: the extractor records no alias. The caller turns the hit
-    /// into `Probable`: a local variable named like the package shadows it,
-    /// which no row records.
+    /// Each import selects its own longest directory. Two dot imports
+    /// exporting the name compete even if one has a longer path. A unique
+    /// hit is still Probable because a local variable can shadow the name.
     fn go_package_match(&self, caller_file_id: i64, receiver: &str, name: &str) -> Option<i64> {
+        if !name.starts_with(char::is_uppercase) {
+            return None;
+        }
         let imports = self.go_imports.get(&caller_file_id)?;
-        let package = receiver.trim();
-        let in_package: Vec<(usize, i64)> = self
-            .by_name
-            .get(name)?
-            .iter()
-            .filter(|cand| cand.kind == SymbolKind::Function)
-            .filter_map(|cand| {
-                let (directory, test) = self.go_files.get(&cand.file_id)?;
-                (!test
-                    && imports
-                        .iter()
-                        .any(|import| go_import_names(import, package, directory)))
-                .then_some((directory.len(), cand.symbol_id))
-            })
-            .collect();
-        let longest = in_package.iter().map(|(length, _)| *length).max()?;
-        let mut hits = in_package
-            .iter()
-            .filter(|(length, _)| *length == longest)
-            .map(|(_, id)| *id);
-        let first = hits.next()?;
-        hits.next().is_none().then_some(first)
+        let candidates = self.by_name.get(name)?;
+        let mut target = None;
+        for import in imports.iter().filter(|i| i.binds(receiver.trim())) {
+            let mut longest = None;
+            let mut hit = None;
+            for cand in candidates {
+                let Some((directory, false)) = self.go_files.get(&cand.file_id) else {
+                    continue;
+                };
+                if cand.kind != SymbolKind::Function
+                    || !go_directory_matches(&import.path, directory)
+                {
+                    continue;
+                }
+                let length = Some(directory.len());
+                if length > longest {
+                    longest = length;
+                    hit = Some(cand.symbol_id);
+                } else if length == longest {
+                    hit = None;
+                }
+            }
+            if longest.is_some() {
+                let id = hit?;
+                if target.replace(id).is_some() {
+                    return None;
+                }
+            }
+        }
+        target
     }
 
     /// The sole free function `name` defined in the Rust file whose module
@@ -1118,6 +1161,18 @@ impl ResolveIndex {
         if files.len() == 1
             && let Some(id) = best(&cands)
         {
+            // T2 must not restore a function hidden by an explicit Go
+            // import. Value receivers can still call methods.
+            if let Some(imports) = self.go_imports.get(&caller_file_id)
+                && let Some(c) = cands.iter().find(|c| c.symbol_id == id)
+                && c.kind == SymbolKind::Function
+                && let Some((directory, _)) = self.go_files.get(&c.file_id)
+                && imports
+                    .iter()
+                    .any(|i| i.explicit.is_some() && go_directory_matches(&i.path, directory))
+            {
+                return Decision::Unresolved;
+            }
             return Decision::Probable(id);
         }
         Decision::Unresolved
@@ -1247,26 +1302,22 @@ fn go_assumed_name(element: &str) -> &str {
         .map_or(base, |end| &base[..end])
 }
 
-/// True iff `package` is one of the names the Go import path `import` may
-/// bind ([`go_package_names`]): the extractor's test for a package operand
-/// (`start` in `run(start.Run)`) and the first half of [`go_import_names`].
-pub(crate) fn go_import_binds(import: &str, package: &str) -> bool {
+/// [Go import declarations](https://go.dev/ref/spec#Import_declarations):
+/// an explicit name replaces the assumed one. A blank import binds nothing.
+/// The resolver uses `.` for unqualified access to exported names.
+pub(crate) fn go_import_binds(import: &str, explicit: Option<&str>, package: &str) -> bool {
+    if let Some(name) = explicit {
+        return name != "_" && name == package;
+    }
     let (last, parent) = go_package_names(import);
     last == package || parent == Some(package)
 }
 
-/// True iff the Go import path `import` names the package `package` kept
-/// in `directory`: the path may bind `package` ([`go_import_binds`]), and
-/// the path ends with the whole directory
-/// (`example.com/app/internal/daemon` with `internal/daemon` or
-/// `app/internal/daemon`, never `nal/daemon`). A root-level package has an
-/// empty directory: the whole path is then what stands in front of it,
-/// which never ends on a `/`, so it is never named.
-fn go_import_names(import: &str, package: &str, directory: &str) -> bool {
-    go_import_binds(import, package)
-        && import
-            .strip_suffix(directory)
-            .is_some_and(|front| front.is_empty() || front.ends_with('/'))
+/// Match a whole directory suffix, never a partial path component.
+fn go_directory_matches(import: &str, directory: &str) -> bool {
+    import
+        .strip_suffix(directory)
+        .is_some_and(|front| front.is_empty() || front.ends_with('/'))
 }
 
 /// A Rust method call's receiver, as the extractor records it: the value's
@@ -2436,6 +2487,20 @@ mod tests {
     }
 
     #[test]
+    fn go_explicit_imports_should_exclude_unexported_functions_and_blank_qualifiers() {
+        let mut store = GraphStore::open_in_memory().unwrap();
+        let main = store.replace_file("main.go", "o1", "go").unwrap();
+        let dep = store.replace_file("pkg/lib.go", "o2", "go").unwrap();
+        insert(&store, dep, "pkg/lib.go", "hidden");
+        store
+            .insert_import_row(main, ("pkg", "pkg"), Some(dep), &[], &[], Some("."))
+            .unwrap();
+        let idx = ResolveIndex::build(&store).unwrap();
+        assert_eq!(idx.decide(main, "hidden", None), Decision::Unresolved);
+        assert!(!go_import_binds("pkg", Some("_"), "_"));
+    }
+
+    #[test]
     fn go_import_names_reads_the_last_element_and_whole_directories() {
         let cases = [
             (
@@ -2480,7 +2545,7 @@ mod tests {
         ];
         for (import, package, directory, want) in cases {
             assert_eq!(
-                go_import_names(import, package, directory),
+                go_import_binds(import, None, package) && go_directory_matches(import, directory),
                 want,
                 "{import} names {package} in {directory:?}"
             );
