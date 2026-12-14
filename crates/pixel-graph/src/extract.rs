@@ -75,6 +75,9 @@ pub struct RawReference {
 
 #[derive(Debug, Clone)]
 pub struct RawImport {
+    /// Explicit Go package name, including `.` and `_`. Package names
+    /// never grant the exact symbol bindings used by T1 and rename.
+    pub go_name: Option<String>,
     /// The statement's import text as written; `rename` finds the statement
     /// by it, so it stays whole even when the statement names several paths.
     pub spec: String,
@@ -681,6 +684,7 @@ impl<'a> Walker<'a> {
     ) {
         if !spec.is_empty() {
             self.imports.push(RawImport {
+                go_name: None,
                 spec,
                 path,
                 scope,
@@ -829,7 +833,7 @@ fn member_reference(object: &str, arg_of: Option<&str>) -> String {
 
 /// The `(package, member)` of a Go selector `start.Run` whose operand is a
 /// plain identifier naming an import this file has stated so far (imports
-/// precede every other declaration of a Go file), under the name Go assumes
+/// precede other declarations), under its explicit name or the name Go assumes
 /// for it (`config` or `v2` for `…/config/v2`, `yaml` for `gopkg.in/yaml.v3`:
 /// [`crate::resolve::go_import_binds`]). A member of anything else
 /// (`user.Name`, `start.cfg.Hook`, `load().Run`) is data. A local variable
@@ -844,10 +848,9 @@ fn go_package_member(w: &Walker, arg: Node) -> Option<(String, String)> {
         return None;
     }
     let package = w.text(operand);
-    let imported = w
-        .imports
-        .iter()
-        .any(|import| crate::resolve::go_import_binds(&import.spec, &package));
+    let imported = w.imports.iter().any(|import| {
+        crate::resolve::go_import_binds(&import.path, import.go_name.as_deref(), &package)
+    });
     if !imported {
         return None;
     }
@@ -1982,8 +1985,16 @@ fn walk_go(w: &mut Walker, node: Node, depth: usize) {
         }
         "import_spec" => {
             if let Some(path) = node.child_by_field_name("path") {
-                let spec = strip_quotes(&w.text(path));
-                w.push_import(spec, Vec::new());
+                let path = strip_quotes(&w.text(path));
+                if !path.is_empty() {
+                    w.imports.push(RawImport {
+                        go_name: field_text(w, node, "name"),
+                        spec: path.clone(),
+                        path,
+                        bindings: Vec::new(),
+                        scope: Vec::new(),
+                    });
+                }
             }
         }
         _ => {}

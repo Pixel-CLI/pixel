@@ -289,12 +289,15 @@ impl BatchResolver {
                 idx.qualified_of.insert(id, row.get(2)?);
             }
             let mut stmt = conn.prepare_cached(
-                "SELECT resolved_file_id, bindings, scope, spec FROM imports WHERE file_id = ?1",
+                "SELECT resolved_file_id, bindings, scope, path, go_name FROM imports WHERE file_id = ?1",
             )?;
             let mut rows = stmt.query(params![file_id])?;
             while let Some(row) = rows.next()? {
                 if go_caller {
-                    idx.go_imports.entry(file_id).or_default().push(row.get(3)?);
+                    idx.go_imports
+                        .entry(file_id)
+                        .or_default()
+                        .push(super::GoImport::from_row(row)?);
                 }
                 let resolved: Option<i64> = row.get(0)?;
                 let bindings = decode_bindings(&row.get::<_, String>(1)?);

@@ -238,7 +238,8 @@ pub const EXTRACTOR_VERSION_KEY: &str = "extractor_version";
 /// 51: resolve Interactor entry points in singleton ancestor order.
 /// 52: Ruby method signatures include section, inline and named visibility.
 /// 53: Rails load hooks attach mixins to their framework base classes.
-pub const EXTRACTOR_VERSION: &str = "53";
+/// 54: Go package calls and references use the import's explicit name (#1477).
+pub const EXTRACTOR_VERSION: &str = "54";
 
 /// True iff the graph's rows were written by the current extractor, from
 /// the Rust and Ruby sources the switches ask for now
@@ -1212,13 +1213,13 @@ fn stage_extraction(
 ) -> Result<i64, BoxErr> {
     let (file_id, symbol_ids) = store_file_rows(store, e, concepts)?;
     for imp in &e.fx.imports {
-        store.insert_import_at(
+        store.insert_import_row(
             file_id,
-            &imp.spec,
-            &imp.path,
+            (&imp.spec, &imp.path),
             None,
             &imp.bindings,
             &imp.scope,
+            imp.go_name.as_deref(),
         )?;
     }
     for call in pending_calls_of(&mut e.fx, &symbol_ids) {
@@ -5207,7 +5208,7 @@ mod tests {
             ),
             (
                 "imports",
-                "SELECT f.path, i.spec, i.path, t.path, i.bindings, i.scope FROM imports i \
+                "SELECT f.path, i.spec, i.path, t.path, i.bindings, i.scope, i.go_name FROM imports i \
                  LEFT JOIN files f ON f.id = i.file_id LEFT JOIN files t ON t.id = i.resolved_file_id",
             ),
             (

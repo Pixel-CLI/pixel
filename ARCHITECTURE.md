@@ -970,6 +970,12 @@ envelope talks to the daemon socket directly.
   hash in the graph's `walked_files` table, which `rows_match_tree` and
   `tree_delta` read beside the source rows: an unchanged one neither
   withholds an update's signature nor reappears in every delta.
+- Go imports keep the explicit package name in `imports.go_name`, separate
+  from the symbol bindings used by exact resolution and rename. Calls and
+  callbacks use the alias when present, or the assumed package name otherwise.
+  A blank import binds nothing. A dot import exposes exported functions to
+  bare calls and references. Package matches stay probable because a local
+  value can shadow a package. Extractor version 54 rebuilds older graphs.
 - TS/JS bare specifiers resolve in `pixel-graph/src/imports/js.rs` through
   the nearest `tsconfig.json` above the importer, its relative `extends`
   merged in: `compilerOptions.paths` (exact pattern first, then the longest
