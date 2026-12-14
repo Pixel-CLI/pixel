@@ -237,7 +237,8 @@ pub const EXTRACTOR_VERSION_KEY: &str = "extractor_version";
 /// 50: literal Ruby delegators carry per-method signatures with all options.
 /// 51: resolve Interactor entry points in singleton ancestor order.
 /// 52: Ruby method signatures include section, inline and named visibility.
-pub const EXTRACTOR_VERSION: &str = "52";
+/// 53: Rails load hooks attach mixins to their framework base classes.
+pub const EXTRACTOR_VERSION: &str = "53";
 
 /// True iff the graph's rows were written by the current extractor, from
 /// the Rust and Ruby sources the switches ask for now

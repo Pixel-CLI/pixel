@@ -55,16 +55,60 @@ pub(super) fn walk_superclass(w: &mut Walker, class: Node) {
     });
 }
 
+/// Rails 8.1 runs :action_controller for both Base and API. Other
+/// framework hooks can yield configuration objects, so only model known
+/// class receivers. See actionpack/lib/action_controller/{base,api}.rb and
+/// <https://api.rubyonrails.org/classes/ActiveSupport/LazyLoadHooks.html>.
+const LOAD_HOOKS: &[(&str, &[&str])] = &[
+    (
+        ":action_controller",
+        &["ActionController::Base", "ActionController::API"],
+    ),
+    (":action_controller_base", &["ActionController::Base"]),
+    (":action_controller_api", &["ActionController::API"]),
+    (":active_record", &["ActiveRecord::Base"]),
+    (":active_job", &["ActiveJob::Base"]),
+    (":action_mailer", &["ActionMailer::Base"]),
+    (":action_view", &["ActionView::Base"]),
+    (":action_cable_channel", &["ActionCable::Channel::Base"]),
+    (
+        ":action_cable_connection",
+        &["ActionCable::Connection::Base"],
+    ),
+];
+
+pub(crate) fn is_load_hook_base(owner: &str) -> bool {
+    LOAD_HOOKS.iter().any(|(_, bases)| bases.contains(&owner))
+}
+
+/// Only the default hook executes in the base's class context. Options
+/// such as yield: true and run_once: true can change the receiver set.
+fn load_hook_bases(w: &Walker, call: Node) -> Option<&'static [&'static str]> {
+    let args = call.child_by_field_name("arguments")?;
+    let children = each_child(args);
+    let mut args = children
+        .iter()
+        .filter(|n| n.is_named() && n.kind() != "comment");
+    let arg = *args.next()?;
+    if arg.kind() != "simple_symbol" || args.next().is_some() {
+        return None;
+    }
+    let tag = w.text(arg);
+    LOAD_HOOKS
+        .iter()
+        .find_map(|&(key, bases)| (key == tag).then_some(bases))
+}
+
 /// Record the modules a receiver-less (or `self.`) `include`, `prepend` or
 /// `extend` call declares in a class or module body.
 pub(super) fn walk_mixin_call(w: &mut Walker, call: Node, method: &str) {
-    if !MIXIN_METHODS.contains(&method) || w.stack.is_empty() {
+    if !MIXIN_METHODS.contains(&method) {
         return;
     }
     if field_text(w, call, "receiver").is_some_and(|r| r != "self") {
         return;
     }
-    let Some(deferred) = owner_body(w, call) else {
+    let Some((owners, deferred)) = owner_body(w, call) else {
         return;
     };
     let Some(args) = call.child_by_field_name("arguments") else {
@@ -79,12 +123,14 @@ pub(super) fn walk_mixin_call(w: &mut Walker, call: Node, method: &str) {
         if arg.kind() == "comment" {
             continue;
         }
-        w.mixins.push(RawMixin {
-            owner: w.stack.join("::"),
-            kind: kind.clone(),
-            target: constant_text(w, arg),
-            site_line: line_start(call),
-        });
+        for owner in &owners {
+            w.mixins.push(RawMixin {
+                owner: owner.clone(),
+                kind: kind.clone(),
+                target: constant_text(w, arg),
+                site_line: line_start(call),
+            });
+        }
     }
 }
 
@@ -97,23 +143,29 @@ pub(super) fn is_class_methods_block(w: &Walker, call: Node) -> bool {
         && nearest_owner(call).is_some_and(|n| n.kind() == "module")
 }
 
-/// `Some(deferred)` when `node` sits in a class or module body, directly or
-/// through blocks, where `deferred` says one of those blocks is a concern's
-/// `included do` (its body runs on the includer). `None` inside a method
-/// body or outside any owner.
-fn owner_body(w: &Walker, node: Node) -> Option<bool> {
+/// Owners and whether the declaration runs on a concern's includer.
+/// A Rails hook changes self but leaves the argument's lexical scope intact.
+fn owner_body(w: &Walker, node: Node) -> Option<(Vec<String>, bool)> {
     let mut deferred = false;
     let mut current = node.parent();
     while let Some(n) = current {
         match n.kind() {
-            "class" | "module" => return Some(deferred),
+            "class" | "module" => {
+                return (!w.stack.is_empty()).then(|| (vec![w.stack.join("::")], deferred));
+            }
             "method" | "singleton_method" | "singleton_class" => return None,
             "block" | "do_block" => {
-                if let Some(call) = n.parent().filter(|p| p.kind() == "call")
-                    && call.child_by_field_name("receiver").is_none()
-                    && field_text(w, call, "method").as_deref() == Some("included")
-                {
-                    deferred = true;
+                if let Some(call) = n.parent().filter(|p| p.kind() == "call") {
+                    let receiver = field_text(w, call, "receiver");
+                    let method = field_text(w, call, "method");
+                    match (receiver.as_deref(), method.as_deref()) {
+                        (Some("ActiveSupport" | "::ActiveSupport"), Some("on_load")) => {
+                            let bases = load_hook_bases(w, call)?;
+                            return Some((bases.iter().map(|s| (*s).to_string()).collect(), false));
+                        }
+                        (None, Some("included")) => deferred = true,
+                        _ => {}
+                    }
                 }
             }
             _ => {}
@@ -178,6 +230,27 @@ mod tests {
         line: u32,
     ) -> (String, String, Option<String>, u32) {
         (owner.into(), kind.into(), target.map(Into::into), line)
+    }
+
+    #[test]
+    fn rails_load_hooks_should_require_a_known_class_context() {
+        let source = "module Config
+  ActiveSupport.on_load(:active_job) { include Jobs }
+  ActiveSupport.on_load(:action_mailer) { self.prepend Mail }
+  ActiveSupport.on_load(:active_job, yield: true) { include Yielded }
+  ActiveSupport.on_load(tag) { include Dynamic }
+  ActiveSupport.on_load(:unknown) { include Unknown }
+end
+Other.on_load(:active_record) { extend Wrong }
+ActiveSupport.on_load(:active_record) { other.extend Wrong }
+";
+        assert_eq!(
+            mixins(source),
+            [
+                row("ActiveJob::Base", "include", Some("Jobs"), 2),
+                row("ActionMailer::Base", "prepend", Some("Mail"), 3),
+            ]
+        );
     }
 
     #[test]

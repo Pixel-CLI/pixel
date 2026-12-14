@@ -644,3 +644,151 @@ fn rails_test_constructor_should_follow_the_effective_superclass_after_updates()
     update_file(root, &db, declaration).unwrap();
     assert_eq!(calls(), inherited);
 }
+
+const HOOKS: &str = "ActiveSupport.on_load(:action_controller) { include Auth }
+::ActiveSupport.on_load :active_record do
+  extend Searchable
+end
+ActiveSupport.on_load(:action_controller_base) { prepend Header }
+";
+const HELPERS: &str = "module Auth
+  def current_user; end
+end
+module Searchable
+  def search; end
+end
+module Header
+  def scope; end
+end
+";
+const CLIENTS: &str = "class ApplicationController < ActionController::Base; end
+class UsersController < ApplicationController
+  def show
+    current_user
+    scope
+  end
+  alias viewer current_user
+end
+class ApiController < ActionController::API
+  def show
+    current_user
+    scope
+  end
+end
+class ApplicationRecord < ::ActiveRecord::Base; end
+class User < ApplicationRecord
+  def self.query
+    search
+  end
+  def instance_query
+    search
+  end
+end
+";
+
+fn assert_load_hooks(db: &Path) {
+    let store = GraphStore::open(db).unwrap();
+    let calls = |q| calls_from(&store, &uid("clients.rb", q));
+    let user = edge("current_user", "Auth#current_user", Tier::Probable);
+    assert_eq!(
+        calls("UsersController#show"),
+        [user.clone(), edge("scope", "Header#scope", Tier::Probable)]
+    );
+    assert_eq!(calls("ApiController#show"), [user]);
+    assert_eq!(
+        calls("User.query"),
+        [edge("search", "Searchable#search", Tier::Probable)]
+    );
+    assert!(calls("User#instance_query").is_empty());
+    let auth = store
+        .symbol_by_uid(&uid("helpers.rb", "Auth#current_user"))
+        .unwrap()
+        .unwrap();
+    let refs = store.edges_to(auth.id, Some(EdgeKind::References)).unwrap();
+    assert_eq!(
+        refs.iter()
+            .map(|e| qualified(&store, e.src_id))
+            .collect::<Vec<_>>(),
+        ["UsersController#viewer"]
+    );
+}
+
+#[test]
+fn rails_load_hooks_should_reach_subclasses_across_updates() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    let db = dir.join("graph.db");
+    write(dir, "hooks.rb", HOOKS);
+    write(dir, "helpers.rb", HELPERS);
+    write(dir, "clients.rb", CLIENTS);
+    // Defeat the global unique-name fallback, including on the wrong side.
+    write(
+        dir,
+        "unrelated.rb",
+        "module Unrelated\n def scope; end\n def search; end\n def current_user; end\nend\n",
+    );
+    build_graph(dir, &db).unwrap();
+    assert_load_hooks(&db);
+    for (file, source) in [
+        ("clients.rb", CLIENTS),
+        ("helpers.rb", HELPERS),
+        (
+            "rival.rb",
+            "module Other\n def current_user; end\n def search; end\nend\n",
+        ),
+    ] {
+        write(dir, file, &format!("{source}\n"));
+        update_file(dir, &db, file).unwrap();
+        assert_load_hooks(&db);
+    }
+    write(dir, "hooks.rb", "");
+    update_file(dir, &db, "hooks.rb").unwrap();
+    {
+        let store = GraphStore::open(&db).unwrap();
+        for caller in ["UsersController#show", "ApiController#show", "User.query"] {
+            assert!(calls_from(&store, &uid("clients.rb", caller)).is_empty());
+        }
+    }
+    write(dir, "hooks.rb", HOOKS);
+    update_file(dir, &db, "hooks.rb").unwrap();
+    assert_load_hooks(&db);
+}
+
+#[test]
+fn rails_load_hook_should_make_an_unresolved_call_plausible_only_while_installed() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    let db = dir.join("graph.db");
+    write(dir, "helpers.rb", HELPERS);
+    write(
+        dir,
+        "rival.rb",
+        "module Other\n def current_user; end\nend\n",
+    );
+    // An external ancestor hides the exact target, but Auth is still reachable.
+    write(
+        dir,
+        "clients.rb",
+        "class UsersController < ActionController::Base\n include External\n def show\n current_user\n end\nend\n",
+    );
+    build_graph(dir, &db).unwrap();
+    for (hooks, want) in [(HOOKS, true), ("", false)] {
+        write(dir, "hooks.rb", hooks);
+        update_file(dir, &db, "hooks.rb").unwrap();
+        let store = GraphStore::open(&db).unwrap();
+        assert_eq!(
+            unresolved_from(&store, &uid("clients.rb", "UsersController#show")),
+            ["current_user"]
+        );
+        let auth = store
+            .symbol_by_uid(&uid("helpers.rb", "Auth#current_user"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            pixel_graph::resolve::UnresolvedReach::default()
+                .may_reach(&store, &auth, true)
+                .unwrap(),
+            want
+        );
+    }
+}
