@@ -362,7 +362,8 @@ repository file.
   search reads the 16M cache bytes directly, with no network fallback when
   a marker exists but weights are missing.
 - `pixel index-unpack <path|url>` (`crates/pixel/src/index_cmd.rs`,
-  `FETCH_CAP` 2 GiB).
+  `PACK_CAP` 16 GiB including tar headers and trailing bytes, 30 minutes
+  per HTTP transfer and 120 seconds per transport read).
 - `pixel reference setup`: `git clone`/`git fetch` (through `GitRunner`) from
   each repository URL recorded in `.pixel/reference.json`; the manifest is
   user-authored, so no destination is invented and no URL is guessed.
@@ -423,7 +424,9 @@ runs hourly at minute 17 with a five-minute timeout. Runs missed by the close
 event can therefore remain queued or running until a later sweep; scheduled
 execution may be delayed by GitHub. Open PRs, main runs and board sync are
 excluded from cancellation by the existing script.
-`board-sync.yml` runs on `pull_request_target` to move the project board.
+`board-event.yml` signals PR lifecycle changes without secrets.
+`board-sync.yml` runs on the default branch after a successful signal.
+Both workflows are exempt from the stale run sweep.
 `mutants.yml` runs the cumulative main diff nightly, with read-only contents
 and Actions metadata access. It accepts checkpoint metadata only from its
 own completed main runs, and validates checkpoint ancestry before selecting
@@ -975,16 +978,20 @@ retention remain those described below.
 
 - **Scenario**: `pixel index-unpack https://…` installs a bundle built by
   someone else.
-- **Mitigation**: each member's xxh3 is checked against the bundle's own
-  manifest; only the files `pixel index pack` writes are accepted as members
-  (since 0.7.0); the target `.pixel/` passes `pixel_git::sidecar::check` and
-  the staging directory is created without following links; a live index is
-  not overwritten without `--force`.
+- **Mitigation**: only regular tar members that `pixel index-pack` writes
+  are accepted. Each member is streamed to a private temporary directory,
+  then its size and xxh3 are checked against the bundle's own manifest
+  (at most 64 KiB). Duplicate, extra and missing members are rejected.
+  The target `.pixel/` passes `pixel_git::sidecar::check` before staging
+  and again before publication. A live daemon requires `--force`.
 - **Status**: Partial.
 - **Residual**: the check proves integrity against corruption, not
   authenticity: a bundle is exactly as trustworthy as whoever produced it and
   where it was fetched from (`http://` is accepted), and it lands in
-  `.pixel/` with the trust of T6.
+  `.pixel/` with the trust of T6. Staging needs disk space for the new
+  files alongside the old index. Abrupt termination can leave a private
+  `.unpack-*` directory. Publication uses one rename per file, so an I/O
+  error during publication can leave a mixture of generations.
 
 ### T20. The update path installs a tampered binary (T, E, B7)
 
@@ -1025,9 +1032,12 @@ retention remain those described below.
 - **Scenario**: a fork's pull request runs code with repository secrets or
   write tokens (a "pwn request"), or injects through an interpolated title or
   body.
-- **Mitigation**: `board-sync.yml` (`pull_request_target`) never checks out
-  the pull request, runs with `permissions: {}`, and never reads the
-  body: it takes the PR's closing issues from GitHub's GraphQL API; no workflow interpolates `github.event.*` or
+- **Mitigation**: `board-sync.yml` accepts successful `pull_request` runs of
+  `board-event.yml` via `workflow_run`. Both use `permissions: {}`. Only the
+  receiver uses `PROJECTS_TOKEN`. It consumes no code or artifacts from the
+  PR and treats the run name as an untrusted hint. It verifies the source
+  repository ID and branch against the PR, then reads the state and closing
+  issues from GitHub and matches issue IDs on project 3. No workflow interpolates `github.event.*` or
   `inputs.*` directly in a `run:` script; workflows default to `contents:
   read`; runs of outside contributors wait for a maintainer's approval;
   CodeQL always scans workflows, Python and JavaScript with default security

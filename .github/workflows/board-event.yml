@@ -1,0 +1,21 @@
+# SPDX-FileCopyrightText: The Pixel contributors
+# SPDX-License-Identifier: MIT
+
+name: Board event
+# workflow_run.pull_requests can be empty for forks and merged PRs. The
+# receiver verifies this hint against GitHub before moving any card.
+run-name: Board PR ${{ github.event.number }}
+
+on:
+  pull_request:
+    types: [opened, reopened, edited, closed]
+
+permissions: {}
+
+jobs:
+  notify:
+    if: github.event.action != 'edited' || github.event.pull_request.state == 'open'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - run: echo "Board sync will read the current PR state from GitHub."

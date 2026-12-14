@@ -6,8 +6,8 @@
 when a pull request closes and hourly at minute 17.
 
 It exists to stop validation runs whose verdict no longer matters. What it
-must leave alone matters as much: the board sync (a pull_request_target run
-the merge itself triggers) records the merge on the project board, and a
+must leave alone matters as much: the board sync (both the PR signal and
+its default-branch receiver) records the merge on the project board, and a
 sweep that cancels it leaves merged tasks In Progress; the sweep's own run,
 cancelled mid-loop, leaves the rest of the queue standing.
 
@@ -68,12 +68,15 @@ class CancelStaleRuns(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def runs(self, rows: list[tuple[int, str, str]], status: str = "in_progress") -> None:
-        lines = [f"{rid}\t{head}\t{event}\t{now()}" for rid, head, event in rows]
+    def runs(self, rows: list[tuple[int, str, str] | tuple[int, str, str, str]], status: str = "in_progress") -> None:
+        lines = [f"{rid}\t{head}\t{event}\t{now()}\t.github/workflows/{(path or ['ci.yml'])[0]}"
+                 for rid, head, event, *path in rows]
         (self.stub / f"{status}.tsv").write_text("\n".join(lines) + "\n")
 
     def sweep(self, *args: str, run_id: str = "") -> subprocess.CompletedProcess:
         env = dict(os.environ)
+        # Shell startup hooks can put the real gh ahead of the stub on PATH.
+        env.pop("BASH_ENV", None)
         env.update(
             PATH=f"{self.bin}:{env['PATH']}",
             STUB_DIR=str(self.stub),
@@ -93,7 +96,7 @@ class CancelStaleRuns(unittest.TestCase):
     def test_merge_cancels_validation_but_not_the_board_sync_or_itself(self):
         self.runs([
             (1, "feat", "pull_request"),         # CI on the merged head: moot
-            (2, "feat", "pull_request_target"),  # board sync of the merge
+            (2, "feat", "pull_request", "board-event.yml"),
             (3, "feat", "pull_request"),         # this sweep's own run
             (4, "other", "pull_request"),        # another branch's CI
         ])
@@ -104,12 +107,21 @@ class CancelStaleRuns(unittest.TestCase):
         (self.stub / "open_branches.txt").write_text("live\n")
         self.runs([
             (10, "gone", "pull_request"),         # closed PR's CI: cancelled
-            (11, "gone", "pull_request_target"),  # its board sync: kept
+            (11, "gone", "pull_request", "board-event.yml@main"),
             (12, "live", "pull_request"),         # open PR: kept
             (13, "main", "push"),                 # main: kept
         ])
         self.sweep("--closed", "--apply")
         self.assertEqual(self.cancelled(), {10})
+
+    def test_backlog_purge_preserves_both_halves_of_board_sync(self):
+        self.runs([
+            (14, "feat", "pull_request", "board-event.yml"),
+            (15, "main", "workflow_run", "board-sync.yml@main"),
+            (16, "main", "workflow_run", "other.yml"),
+        ], status="queued")
+        self.sweep("--all", "--apply")
+        self.assertEqual(self.cancelled(), {16})
 
     def test_dry_run_cancels_nothing(self):
         self.runs([(20, "feat", "pull_request")])

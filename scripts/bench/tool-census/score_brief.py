@@ -41,8 +41,8 @@ its recorded ``oracle`` lines (``question_source.py``); ``--census-db`` scores a
 recorded calls. For each session the repo is cloned (``cp -c`` of ``cache/<repo>``), indexed once per binary and sha
 (``<bin> prepare-repo .``, cached under ``score/clones/``) and the brief is built in it: by default as the prompt-submit
 hook builds it (``--route hook``: ``<bin> run-hook task-event --provider pi --event prompt-submit`` with a
-``brief_only`` payload, the hook's 3 s window and probe floor, all parts in one text), or with ``--route command``
-by ``<bin> brief --json "<prompt>"`` (750 ms, no probe floor, one part; plain ``brief`` when the binary has no
+``brief_only`` payload, the hook's shared 3 s window, all parts in one text), or with ``--route command``
+by ``<bin> brief --json "<prompt>"`` (750 ms, one part; plain ``brief`` when the binary has no
 ``--json``), the route of runs scored before 2026-10-18. Standard library only; run with ``python3 -I``.
 
 The brief runs the probes of ``$HOME/.pixel/plugins``, and the installed ones drift from any commit (two differed from
@@ -996,8 +996,8 @@ def brief_status(text, meta, code):
 
 def run_hook_brief(info, clone, prompt, session, timeout=PROCESS_TIMEOUT_S):
     """The brief as a prompt-submit hook builds it: Pi's ``brief_only`` payload, which gets the hook's window (3 s),
-    its probe floor and the configured parts' budget as one message, without binding a task. The ``brief`` command
-    gets 750 ms, no probe floor and one part, so a probe near the edge times out on one run and not the next; this
+    and the configured parts' budget as one message, without binding a task. The ``brief`` command
+    gets 750 ms and one part, so a probe near the edge times out on one run and not the next; this
     route is the live budget, and the decision row the hook appends gives the timing and the gate."""
     payload = json.dumps({"session_id": session, "cwd": str(clone), "prompt": prompt, "brief_only": True})
     env = bin_env(info)
@@ -1291,7 +1291,7 @@ def pct(v):
     return "n/a" if v is None else f"{100 * v:.0f}%"
 
 
-ROUTES = {"hook": "prompt-submit hook (`run-hook task-event`, Pi `brief_only`: 3 s window, probe floor, all parts)",
+ROUTES = {"hook": "prompt-submit hook (`run-hook task-event`, Pi `brief_only`: shared 3 s window, all parts)",
           "command": "`brief` command (750 ms window, no probe floor, one part)"}
 
 
