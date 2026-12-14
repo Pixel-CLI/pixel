@@ -15,7 +15,7 @@ import sys
 
 CASES = [
     ("Where is GraphStore defined and how does GraphStore::open configure SQLite?", "crates/pixel-graph/src/store.rs", "pub struct GraphStore "),
-    ("Where is the function probe_deadline defined and used?", "crates/pixel/src/execution_brief/chain.rs", "fn probe_deadline("),
+    ("Where is the function gate_enforced defined and used?", "crates/pixel/src/execution_brief/chain.rs", "fn gate_enforced("),
     ("Who calls brief_extension_source in pi_global.rs?", "crates/pixel-setup/src/pi_global.rs", "fn brief_extension_source("),
     ("How does finish_with_record build a brief?", "crates/pixel/src/execution_brief/chain.rs", "fn finish_with_record("),
     ("What does op_status return in crates/pixel-daemon/src/api.rs?", "crates/pixel-daemon/src/api.rs", "fn op_status("),
