@@ -543,6 +543,9 @@ remain separate from this traversal bound. Risk uses direct-call counts and
 the unresolved-call envelope, independently of the optional cached process
 context populated by `list-flows`. The shared risk helper still uses process
 counts for `what-changed`; that command's assessment is a separate contract.
+A removed call site on the old side contributes neither a consumer nor
+caller or process risk. A current indexed call on a replacement line remains
+live even when the line number matches the old site.
 Its caller count leaves out callers in a changed symbol's own file, which the
 review of the diff reads anyway; they stay listed in `consumers` with
 `same_file: true`. For a symbol removed during a rename, that flag uses the
