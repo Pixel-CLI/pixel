@@ -416,3 +416,29 @@ fn stage_rows_stop_at_the_byte_cap_like_the_script_read() {
     let many: Vec<String> = (0..25_000).map(|n| n.to_string()).collect();
     assert_eq!(stage_rows(&many).len(), 20_000);
 }
+
+#[test]
+fn definition_scan_should_only_rule_out_files_without_any_module_spelling() {
+    use std::time::{Duration, Instant};
+
+    let dir = repo(&[
+        ("miss.rs", "fn unrelated() {}\0mod exit_codes;"),
+        ("hit.rs", "mod exit_codes;"),
+        ("also.rs", "use other_module::parse;"),
+        ("hidden.rs", "mod exit_codes;"),
+    ]);
+    let ctx = Ctx::new(dir.path(), EXIT_PROMPT, "", Instant::now() + Duration::from_secs(5));
+    let listing = ["miss.rs", "hit.rs", "also.rs", "gone.rs"].map(str::to_owned);
+    let mut misses = HashSet::new();
+    let modules = [("a".into(), "exit_codes".into()), ("b".into(), "other_module".into())];
+    definitions(&ctx, &listing, &compounds(EXIT_PROMPT), &modules, &mut misses);
+    assert_eq!(misses, HashSet::from(["miss.rs"]));
+    let rows = ["miss.rs", "hidden.rs", "hit.rs", "also.rs"];
+    let safe = Safe::new(dir.path());
+    let found = module_references(&ctx, &safe, &rows, &["exit_codes", "other_module"], &misses);
+    assert_eq!(found, [
+        ("also.rs".into(), 1, "other_module".into()),
+        ("hidden.rs".into(), 1, "exit_codes".into()),
+        ("hit.rs".into(), 1, "exit_codes".into()),
+    ]);
+}

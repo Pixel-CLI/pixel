@@ -25,7 +25,7 @@
 
 use std::cell::RefCell;
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::sync::LazyLock;
 
@@ -120,7 +120,11 @@ fn run(ctx: &Ctx) -> String {
     let Some(listing) = source_files(ctx) else {
         return String::new();
     };
-    let defs = definitions(ctx, &listing, &pairs);
+    let rows = stage_rows(files);
+    let safe = Safe::new(ctx.root());
+    let candidates = module_paths(&safe, &rows, prompt);
+    let mut misses = HashSet::new();
+    let defs = definitions(ctx, &listing, &pairs, &candidates, &mut misses);
     let mut found: Vec<String> = Vec::new();
     for (index, pair) in pairs.iter().enumerate() {
         for (path, line) in defs.get(&index).into_iter().flatten().take(2) {
@@ -133,9 +137,7 @@ fn run(ctx: &Ctx) -> String {
             found.extend(body(ctx, path, line.saturating_sub(3).max(1), DEFINITION_LINES));
         }
     }
-    let rows = stage_rows(files);
-    let safe = Safe::new(ctx.root());
-    found.extend(module_evidence(ctx, &safe, &rows, prompt));
+    found.extend(module_evidence(ctx, &safe, &rows, &candidates, &misses));
     if ctx.timed_out() {
         return String::new();
     }
@@ -363,7 +365,13 @@ fn text_part(text: &str) -> &str {
 /// Every camel and snake spelling joins one alternation, and a hit is
 /// attributed to the pair whose spelling it carries (longest spelling first,
 /// so `BookingAvailability` wins over a prefix).
-fn definitions(ctx: &Ctx, listing: &[String], pairs: &[Pair]) -> BTreeMap<usize, Vec<(String, usize)>> {
+fn definitions<'a>(
+    ctx: &Ctx,
+    listing: &'a [String],
+    pairs: &[Pair],
+    modules: &[(String, String)],
+    misses: &mut HashSet<&'a str>,
+) -> BTreeMap<usize, Vec<(String, usize)>> {
     let spellings: Vec<(usize, &str)> = pairs
         .iter()
         .enumerate()
@@ -399,6 +407,12 @@ fn definitions(ctx: &Ctx, listing: &[String], pairs: &[Pair]) -> BTreeMap<usize,
             continue;
         };
         let text = text_part(&text);
+        // Both searches use the same read limit and stop at the first NUL.
+        // Retain only proven misses. The tracked scan also covers paths the
+        // working-tree walk omitted and must keep its own order and row caps.
+        if !modules.is_empty() && !modules.iter().any(|(_, name)| text.contains(name)) {
+            misses.insert(path.as_str());
+        }
         // Cheap and a superset: `\s` here also crosses lines.
         if !line_rx.is_match(text) {
             continue;
@@ -575,7 +589,13 @@ fn module_paths(safe: &Safe, rows: &[&str], prompt: &str) -> Vec<(String, String
 
 /// The first line-matching places that import a module in the tracked
 /// sources, one per file, at most [`MAX_MODULE_REFS`]: `(path, line, module)`.
-fn module_references(ctx: &Ctx, safe: &Safe, rows: &[&str], modules: &[&str]) -> Vec<(String, usize, String)> {
+fn module_references(
+    ctx: &Ctx,
+    safe: &Safe,
+    rows: &[&str],
+    modules: &[&str],
+    misses: &HashSet<&str>,
+) -> Vec<(String, usize, String)> {
     let sources: Vec<&str> = rows
         .iter()
         .copied()
@@ -594,6 +614,9 @@ fn module_references(ctx: &Ctx, safe: &Safe, rows: &[&str], modules: &[&str]) ->
     'files: for rel in sources {
         if ctx.timed_out() {
             return Vec::new();
+        }
+        if misses.contains(rel) {
+            continue;
         }
         let Some(text) = ctx.read(rel, READ_LIMIT) else {
             continue;
@@ -636,13 +659,18 @@ fn module_references(ctx: &Ctx, safe: &Safe, rows: &[&str], modules: &[&str]) ->
 }
 
 /// A short source excerpt and the exact imports of a module the prompt names.
-fn module_evidence(ctx: &Ctx, safe: &Safe, rows: &[&str], prompt: &str) -> Vec<String> {
-    let candidates = module_paths(safe, rows, prompt);
+fn module_evidence(
+    ctx: &Ctx,
+    safe: &Safe,
+    rows: &[&str],
+    candidates: &[(String, String)],
+    misses: &HashSet<&str>,
+) -> Vec<String> {
     if candidates.is_empty() {
         return Vec::new();
     }
     let modules: Vec<&str> = candidates.iter().map(|(_, name)| name.as_str()).collect();
-    let refs = module_references(ctx, safe, rows, &modules);
+    let refs = module_references(ctx, safe, rows, &modules, misses);
     let mut out: Vec<String> = Vec::new();
     let mut used = 0;
     let mut add = |block: Vec<String>| {
@@ -652,7 +680,7 @@ fn module_evidence(ctx: &Ctx, safe: &Safe, rows: &[&str], prompt: &str) -> Vec<S
             used += cost;
         }
     };
-    for (rel, _) in &candidates {
+    for (rel, _) in candidates {
         if !safe.regular(rel) {
             continue;
         }
