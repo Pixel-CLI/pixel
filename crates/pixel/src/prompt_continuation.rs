@@ -13,9 +13,31 @@ pub(crate) fn is_trivial_continuation(prompt: &str) -> bool {
     }
     let trimmed = user_request(prompt)
         .trim()
-        .trim_end_matches(['.', '!', '?'])
+        .trim_end_matches(|c: char| c.is_whitespace() || matches!(c, '.' | '!' | '?'))
         .to_lowercase();
     if trimmed.is_empty() {
+        return true;
+    }
+    // Only whole turns. A symbol, path or instruction after the phrase
+    // must still reach retrieval. Preserve identifiers such as NextSteps.
+    if matches!(
+        trimmed.as_str(),
+        "next steps"
+            | "what are the next steps"
+            | "what's next"
+            | "what’s next"
+            | "what next"
+            | "do what you have to do"
+            | "keep going"
+            | "continue please"
+            | "please continue"
+            | "et maintenant"
+            | "et ensuite"
+            | "prochaines étapes"
+            | "quelle est la suite"
+            | "vas-y"
+            | "fais le nécessaire"
+    ) {
         return true;
     }
     let words = trimmed.split_whitespace().count();
@@ -130,6 +152,44 @@ mod tests {
         assert!(is_trivial_continuation("sounds good"));
         assert!(is_trivial_continuation("ship it"));
         assert!(is_trivial_continuation(""));
+    }
+
+    #[test]
+    fn standalone_followups_should_skip_evidence_but_keep_explicit_tasks() {
+        for phrase in [
+            "Next steps ?",
+            "what are the next steps?",
+            "What’s next?!",
+            "What's next",
+            "What next",
+            "Do what you have to do",
+            "keep going",
+            "continue please",
+            "please continue",
+            "et maintenant ?",
+            "et ensuite",
+            "prochaines étapes",
+            "quelle est la suite ?",
+            "vas-y !",
+            "Fais le nécessaire.",
+            "OK ?",
+        ] {
+            assert!(is_trivial_continuation(phrase), "{phrase}");
+            assert!(is_trivial_continuation(&format!(
+                "## My request:\n{phrase}"
+            )));
+            assert!(!is_trivial_continuation(&format!("{phrase}\nFix auth.rs")));
+        }
+        for task in [
+            "NextSteps",
+            "next_steps()",
+            "next steps for deploy.rb?",
+            "continue debugging",
+            "Fais le nécessaire dans config.rb",
+            "vas-y, corrige auth",
+        ] {
+            assert!(!is_trivial_continuation(task), "{task}");
+        }
     }
 
     #[test]

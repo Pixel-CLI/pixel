@@ -7588,6 +7588,7 @@ mod tests {
         let root = Path::new("/repo");
         for (declined, prompt) in [
             (Some(&Declined::Unindexed), "thanks"),
+            (Some(&Declined::Unindexed), "Do what you have to do"),
             (Some(&Declined::Unindexed), "hello there"),
             (
                 Some(&Declined::NotAboutCode),
@@ -7637,6 +7638,9 @@ mod tests {
         assert_eq!(why("callers of `fetchUser`", closed), Some("disabled"));
         assert_eq!(why("callers of `fetchUser`", unindexed), Some("unindexed"));
         assert_eq!(why("ok", OPEN), Some("continuation"));
+        for prompt in ["Next steps ?", "Do what you have to do", "Et maintenant ?"] {
+            assert_eq!(why(prompt, OPEN), Some("continuation"));
+        }
         // Codex's envelopes are the harness speaking, whatever their body names.
         let delegation = [
             "<realtime_delegation>",

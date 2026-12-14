@@ -1,0 +1,1 @@
+**brief:** Pixel skips standalone conversational follow-ups such as “Next steps ?” and “Et maintenant ?” before starting retrieval. A prompt that adds a file, symbol or task still goes through the normal checks.
