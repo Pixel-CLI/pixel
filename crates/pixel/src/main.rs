@@ -47,6 +47,8 @@ mod decide_infisical;
 mod decide_jev;
 mod decide_ollaya;
 mod decide_remote;
+mod diagnostics;
+use diagnostics::Phase;
 mod edit_hook;
 mod evaluate_cmd;
 mod execution_brief;
@@ -1405,6 +1407,9 @@ fn route_through_daemon_with(
     let probe_ms = serve_trace::millis_since(clock);
     // Retiring a stale daemon is the first part of starting its replacement,
     // not a queue at the probe: `start_ms` counts it.
+    if probe == DaemonProbe::Stale {
+        diagnostics::phase(Phase::Start);
+    }
     let mut start_clock = Instant::now();
     let mut request_ms = None;
     let route = route_for_probe(root, probe).unwrap_or_else(|| {
@@ -1420,6 +1425,7 @@ fn route_through_daemon_with(
         // running and serve this command in process, without starting ours.
         DaemonRoute::Declined => (None, ServeStep::in_process(InProcessReason::NewerDaemon)),
         DaemonRoute::Absent => {
+            diagnostics::phase(Phase::Start);
             let started = auto_start(root, req);
             let start_ms = serve_trace::millis_since(start_clock);
             let (response, mut step) = match started {
@@ -1544,10 +1550,10 @@ fn open_daemon_stream(root: &Path) -> Option<UnixStream> {
     // connection; on a cold or loaded host that drain can outlast a short
     // probe timeout. 5s covers the drain without masking a dead daemon.
     stream
-        .set_read_timeout(Some(Duration::from_millis(5000)))
+        .set_read_timeout(Some(diagnostics::PROBE_TIMEOUT))
         .ok()?;
     stream
-        .set_write_timeout(Some(Duration::from_millis(5000)))
+        .set_write_timeout(Some(diagnostics::PROBE_TIMEOUT))
         .ok()?;
     Some(stream)
 }
@@ -1575,6 +1581,7 @@ fn classify_ping(ping: &Response) -> DaemonProbe {
 }
 
 fn probe_daemon(root: &Path) -> DaemonProbe {
+    diagnostics::phase(Phase::Probe);
     open_daemon_stream(root)
         .and_then(|mut stream| roundtrip(&mut stream, &Request::Ping))
         .map_or(DaemonProbe::Absent, |ping| classify_ping(&ping))
@@ -1632,13 +1639,14 @@ fn route_for_probe(root: &Path, probe: DaemonProbe) -> Option<DaemonRoute> {
 
 /// Send `req` to the daemon a probe found current.
 fn send_to_daemon(root: &Path, req: &Request) -> DaemonRoute {
+    diagnostics::phase(Phase::Request);
     // Each request gets its own connection. Besides removing a head-of-line
     // wait behind the Ping handshake, this keeps the client compatible with
     // a daemon that intentionally serves one request per connection.
     let served = open_daemon_stream(root).and_then(|mut stream| {
         // Real request may legitimately take a while (lazy graph build).
         stream
-            .set_read_timeout(Some(Duration::from_secs(600)))
+            .set_read_timeout(Some(diagnostics::REQUEST_TIMEOUT))
             .ok()?;
         stream
             .set_write_timeout(Some(Duration::from_secs(30)))
@@ -1666,10 +1674,12 @@ fn execute(path: &Path, req: Request, no_daemon: bool) -> Result<Value, String> 
             (None, step) => step,
         }
     };
+    diagnostics::phase(Phase::Open);
     let clock = Instant::now();
     let opened = Service::open(&root);
     step.open_ms = Some(serve_trace::millis_since(clock));
     let resp = opened.map(|mut svc| {
+        diagnostics::phase(Phase::Handle);
         let clock = Instant::now();
         let resp = svc.handle(req);
         step.handle_ms = Some(serve_trace::millis_since(clock));
@@ -4385,7 +4395,11 @@ fn run() -> Result<(), String> {
     // envelope, so it must not return `Err` — that would add a second
     // diagnostic to stderr — nor exit before the action log is written.
     let owned_exit: std::cell::Cell<Option<i32>> = std::cell::Cell::new(None);
+    if !protected && let Ok(root) = &root {
+        diagnostics::begin(root, &command_label);
+    }
     let result = run_command(cli.command, &logger, &owned_exit);
+    diagnostics::finish();
     let owned_exit = owned_exit.get();
     if let Err(error) = &result {
         // The stdout contract under `--json`: a failing command answers with a
@@ -4627,10 +4641,12 @@ fn run_command(
                         .unwrap_or(0),
                 );
                 if history {
+                    diagnostics::phase(Phase::History);
                     history_index::build(&path)?;
                 }
                 return Ok(());
             }
+            diagnostics::phase(Phase::IndexBuild);
             // In-process fallback (with build lock to prevent concurrent
             // build races when multiple CLI invocations hit the same root).
             let _lock =
@@ -4642,6 +4658,7 @@ fn run_command(
                 stats.files, stats.bytes, stats.grams, stats.shard_bytes, stats.elapsed_ms
             );
             if history {
+                diagnostics::phase(Phase::History);
                 history_index::build(&path)?;
             }
             Ok(())

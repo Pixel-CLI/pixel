@@ -182,3 +182,26 @@ first line. Lines over 256 KiB count as invalid. Records with the same invocatio
 the window. The report flags missing or truncated inputs, invalid records and
 duplicates. Rotation, disabled logging and killed processes can leave gaps.
 The reporter platform describes the machine reading the logs.
+
+### Investigating an external timeout
+
+Set `PIXEL_DIAGNOSTICS=1` for the process reproducing the problem. For
+example, run `PIXEL_DIAGNOSTICS=1 pixel status .` and then `pixel report`.
+This optional mode adds local disk writes at phase boundaries. It covers
+prepare-repo, build-index, rebuild-graph, status, find-code, find-symbol,
+search-content, search-meaning, who-calls, impact, call-path, pack-context,
+scope-task, what-changed, list-signatures and repo-map on the CLI dispatch
+thread. Hooks, statusline and plugins are outside this mode.
+
+`diagnostics.active` counts locked records at report time. `unfinished`
+groups unlocked records by command, version, last observed phase and socket
+read timeout. The window uses the start time. `max_ms_before_phase` measures
+elapsed time up to entry into that phase. Neither the duration of a killed
+call nor an agent's deadline is known. A stale record can also mean a crash
+or failed cleanup. Only the explicit `reasons.start_timed_out` counter in
+completed actions establishes a daemon start timeout.
+
+Up to 64 active or unfinished records fit under `.pixel/diagnostics-v1/`.
+Normal returns free a slot, including errors. If `full` is true, new calls
+may be missed. After review, with no diagnostic calls running, remove the
+diagnostic directory to reset the sample.

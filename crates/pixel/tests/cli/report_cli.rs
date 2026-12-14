@@ -95,3 +95,109 @@ fn report_should_leave_an_unindexed_tree_alone_and_refuse_linked_logs() {
     assert!(out.stdout.is_empty());
     assert!(!String::from_utf8_lossy(&out.stderr).contains("private"));
 }
+
+#[test]
+fn report_should_distinguish_a_live_probe_from_a_killed_process() {
+    use std::os::unix::net::UnixListener;
+    use std::time::{Duration, Instant};
+
+    let dir = Scratch::for_test("pixel-report", "kill");
+    git(&dir, &["init", "-q"]);
+    let runtime = tempfile::tempdir_in("/tmp").unwrap();
+    let socket = runtime
+        .path()
+        .join(pixel_daemon::socket_path(&dir).file_name().unwrap());
+    let listener = UnixListener::bind(socket).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let mut child = pixel_command()
+        .current_dir(&dir)
+        .env("XDG_RUNTIME_DIR", runtime.path())
+        .env("PIXEL_DIAGNOSTICS", "1")
+        .args(["status", "--json"])
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(4);
+    let stream = loop {
+        if let Ok((stream, _)) = listener.accept() {
+            break stream;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("status never reached the probe")
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let report = || {
+        pixel_command()
+            .current_dir(&dir)
+            .args(["report", "--share"])
+            .output()
+            .unwrap()
+    };
+    let live = report();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    drop(stream);
+    drop(listener);
+    let read = |output: std::process::Output| {
+        assert!(output.status.success(), "{output:?}");
+        let v: Value = serde_json::from_slice(&output.stdout).unwrap();
+        v["diagnostics"].clone()
+    };
+    let active = read(live);
+    assert_eq!(active["active"], 1);
+    assert_eq!(active["unfinished"], json!([]));
+    let after = read(report());
+    assert_eq!(after["active"], 0);
+    assert_eq!(after["unfinished"].as_array().unwrap().len(), 1);
+    let row = &after["unfinished"][0];
+    assert_eq!(row["command"], "status");
+    assert_eq!(row["phase"], "probe");
+    assert_eq!(row["read_timeout_ms"], 5000);
+    assert_eq!(row["count"], 1);
+    assert_eq!(row["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(row["cause"], "unknown");
+    let done = pixel_command()
+        .current_dir(&dir)
+        .env("XDG_RUNTIME_DIR", runtime.path())
+        .env("PIXEL_DIAGNOSTICS", "1")
+        .args(["status", "--json"])
+        .output()
+        .unwrap();
+    assert!(done.status.success(), "{done:?}");
+    assert_eq!(read(report()), after);
+}
+
+#[test]
+fn report_should_validate_progress_slots_and_respect_the_start_window() {
+    let dir = Scratch::for_test("pixel-report", "slots");
+    let slots = dir.join(".pixel/diagnostics-v1");
+    fs::create_dir_all(&slots).unwrap();
+    let now = pixel_actionlog::now_ms();
+    for (i, (ts, elapsed)) in [(now, 20), (now, 4), (1, 100)].into_iter().enumerate() {
+        let row = json!({"ts":ts,"command":"private","phase":"open","elapsed_ms":elapsed,
+            "provenance":{"pixel_version":"private"},"read_timeout_ms":"private"});
+        fs::write(slots.join(format!("{i}.json")), row.to_string()).unwrap();
+    }
+    fs::write(
+        slots.join("3.json"),
+        r#"{"ts":1,"phase":"private","elapsed_ms":42}"#,
+    )
+    .unwrap();
+    std::os::unix::fs::symlink("0.json", slots.join("4.json")).unwrap();
+    let out = pixel_command()
+        .current_dir(&dir)
+        .args(["report", "--share"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        v["diagnostics"],
+        json!({"active":0,"full":false,"invalid":2,
+        "unfinished":[{"command":"other","version":"unknown","phase":"open","cause":"unknown",
+            "read_timeout_ms":null,"count":2,"max_ms_before_phase":20}]})
+    );
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("private"));
+}
