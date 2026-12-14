@@ -379,10 +379,12 @@ fn better(a: &(i64, f64, String, usize), b: &(i64, f64, String, usize)) -> bool 
 /// to the code that names its key.
 fn described(walk: &mut Walk, prompt: &str) -> Option<Option<Described>> {
     let words = prompt_words(prompt);
-    let mut frequency: HashMap<&str, usize> = HashMap::new();
-    for word in &words {
-        frequency.insert(word, walk.count_ci(SRC_AND_JSON, &word.to_lowercase())?);
+    if words.len() < MIN_SHARED {
+        return Some(None);
     }
+    let needles: Vec<_> = words.iter().map(|word| word.to_lowercase()).collect();
+    let counts = walk.count_ci(SRC_AND_JSON, &needles)?;
+    let frequency: HashMap<&str, usize> = words.iter().map(String::as_str).zip(counts).collect();
     let mut present: Vec<&String> = words.iter().filter(|word| frequency[word.as_str()] > 0).collect();
     present.sort_by(|a, b| {
         frequency[a.as_str()]
