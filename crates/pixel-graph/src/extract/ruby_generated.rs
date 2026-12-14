@@ -364,11 +364,21 @@ fn delegate(w: &Walker, args: Node, separator: char) -> Option<Generated> {
         Prefix::Target => format!("{}_", target.clone()?),
         Prefix::Custom(custom) => format!("{custom}_"),
     };
-    let names = positional(args)
-        .into_iter()
-        .filter_map(|arg| literal_name(w, arg))
+    let methods = positional(args);
+    let literals: Vec<_> = methods
+        .iter()
+        .filter_map(|&arg| literal_name(w, arg))
+        .collect();
+    let names = literals
+        .iter()
         .map(|name| format!("{prefix}{name}"))
         .collect();
+    // Never use a partial or truncated signature as proof of equality.
+    let sigs = if literals.len() == methods.len() {
+        delegate_signatures(w, args, &literals).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     let forwards_to = target
         .filter(|t| is_method_name(t) && t != "class")
         .map(|t| (DELEGATE_REFERENCE, t));
@@ -376,8 +386,62 @@ fn delegate(w: &Walker, args: Node, separator: char) -> Option<Generated> {
         names,
         separator,
         forwards_to,
-        sigs: Vec::new(),
+        sigs,
     })
+}
+
+/// Keep literal options from every line in a stable order. Shorthand,
+/// splats and computed values retain the conservative first-line fallback.
+fn delegate_signatures(w: &Walker, args: Node, methods: &[String]) -> Option<Vec<String>> {
+    if args.has_error() {
+        return None;
+    }
+    let mut options = std::collections::BTreeMap::new();
+    for pair in each_child(args).into_iter().filter(Node::is_named) {
+        match pair.kind() {
+            "comment" | "simple_symbol" | "string" | "delimited_symbol" => continue,
+            "pair" => {}
+            _ => return None,
+        }
+        let key = field_text(w, pair, "key")?;
+        let key = key.trim_matches(':');
+        let value = pair.child_by_field_name("value")?;
+        if !matches!(key, "to" | "prefix" | "allow_nil" | "private")
+            || !(matches!(value.kind(), "true" | "false" | "nil")
+                || literal_name(w, value).is_some())
+        {
+            return None;
+        }
+        let raw = w.text(value);
+        if raw.contains(char::is_whitespace) || options.insert(key.to_owned(), raw).is_some() {
+            return None;
+        }
+    }
+    let suffix = options
+        .into_iter()
+        .map(|(key, value)| format!(", {key}: {value}"))
+        .collect::<String>();
+    if suffix.len() > super::SIG_CAP {
+        return None;
+    }
+    methods
+        .iter()
+        .map(|method| {
+            if method.contains([',', '#', '.']) || method.contains(char::is_whitespace) {
+                return None;
+            }
+            let sig = format!("delegate :{method}{suffix}");
+            (sig.len() <= super::SIG_CAP).then_some(sig)
+        })
+        .collect()
+}
+
+/// The original method name survives a change of prefix. Only complete
+/// signatures produced above have this format.
+pub(crate) fn delegated_name(sig: &str) -> Option<&str> {
+    sig.strip_prefix("delegate :")?
+        .split_once(", ")
+        .map(|(name, _)| name)
 }
 
 enum Prefix {

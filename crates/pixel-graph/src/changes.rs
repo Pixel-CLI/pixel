@@ -805,6 +805,62 @@ fn base_signatures(
     })
 }
 
+/// A prefix change renames the exported method. Compare the new signature
+/// to the missing one only for a one-to-one match on owner and original
+/// method. The independent unanchored scan still reports the old UID.
+fn pair_renamed_delegates(
+    base: &mut HashMap<String, (String, bool)>,
+    symbols: &[SymbolRow],
+    complete: &HashSet<i64>,
+) {
+    use crate::extract::ruby_generated::delegated_name;
+
+    let mut added = HashMap::<_, Vec<String>>::default();
+    for s in symbols.iter().filter(|s| complete.contains(&s.id)) {
+        let Some(name) = delegated_name(&s.sig) else {
+            continue;
+        };
+        let key = symbol_key(&s.qualified, s.kind.as_str());
+        if !base.contains_key(&key)
+            && let Some(i) = s.qualified.rfind(['#', '.'])
+        {
+            added
+                .entry(format!("{}{name}", &s.qualified[..=i]))
+                .or_default()
+                .push(key);
+        }
+    }
+    if added.is_empty() {
+        return;
+    }
+    let current: HashSet<_> = symbols
+        .iter()
+        .map(|s| symbol_key(&s.qualified, s.kind.as_str()))
+        .collect();
+    let mut removed = HashMap::<_, Vec<String>>::default();
+    for (key, (sig, full)) in base.iter() {
+        if *full
+            && !current.contains(key)
+            && let Some(name) = delegated_name(sig)
+            && let Some(q) = key.strip_suffix("#method")
+            && let Some(i) = q.rfind(['#', '.'])
+        {
+            removed
+                .entry(format!("{}{name}", &q[..=i]))
+                .or_default()
+                .push(key.clone());
+        }
+    }
+    for (identity, keys) in added {
+        if let [new] = keys.as_slice()
+            && let Some([old]) = removed.get(&identity).map(Vec::as_slice)
+            && let Some(previous) = base.remove(old)
+        {
+            base.insert(new.clone(), previous);
+        }
+    }
+}
+
 /// How a symbol the diff touched changed: `(change, change_basis,
 /// signature_changed)`. A modified file's symbols are judged against its
 /// base symbols when they are known; otherwise the file status stands in.
@@ -978,16 +1034,15 @@ pub(crate) fn detect_diffs(
         let in_file = store.symbols_in_file(file.id)?;
         // Same cap as the uncovered scan: past it a symbol is judged by its
         // file status, which `change_basis: "file"` says.
-        let base = if fd.status == FileStatus::Modified && base_reads < BASE_EXTRACTION_CAP {
+        let mut base = if fd.status == FileStatus::Modified && base_reads < BASE_EXTRACTION_CAP {
             base_reads += 1;
             base_signatures(&runner, base_ref, fd)
         } else {
             None
         };
         let mut complete_signatures = HashSet::default();
-        if base
-            .as_ref()
-            .is_some_and(|base| base.signatures.values().any(|(_, complete)| *complete))
+        if let Some(base) = &mut base
+            && base.signatures.values().any(|(_, complete)| *complete)
         {
             let mut stmt = store.conn().prepare_cached(
                 "SELECT id FROM symbols WHERE file_id = ?1 AND sig_is_definition = 1",
@@ -995,6 +1050,7 @@ pub(crate) fn detect_diffs(
             for id in stmt.query_map([file.id], |row| row.get::<_, i64>(0))? {
                 complete_signatures.insert(id?);
             }
+            pair_renamed_delegates(&mut base.signatures, &in_file, &complete_signatures);
         }
         let current = base.as_ref().filter(|b| !b.containers.is_empty()).map(|_| {
             containers(
