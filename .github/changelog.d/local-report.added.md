@@ -1,0 +1,1 @@
+**report:** Run `pixel report --since 7d --share` to review local latency, daemon fallbacks and brief timings as aggregate JSON. Pixel sends nothing and excludes prompts, arguments, identifiers and raw errors.

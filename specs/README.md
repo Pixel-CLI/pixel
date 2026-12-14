@@ -95,6 +95,7 @@ A command with `—` has no spec yet; its description stays in ARCHITECTURE.md,
 | `coverage` | — |  |
 | `audit` | — |  |
 | `metrics` | `metrics.md` | the live lines and the local records as well |
+| `report` | `metrics.md` | local performance diagnostics |
 | `prepare-repo` | — |  |
 | `daemon` | `ops.md` | the socket, the request, the envelope and the deadline; process control is in ARCHITECTURE.md |
 | `classify` | `classify.md` | `classify-eval` and `classify-history` are pointers only |

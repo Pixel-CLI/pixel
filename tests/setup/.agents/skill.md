@@ -57,6 +57,7 @@ index unavailable: continue normally.
 | evidence for a code task, no brief given | `pixel brief '<task>'` |
 | rename safely | `pixel rename <old> <new> --dry-run`, then without the flag |
 | what my diff touches | `pixel what-changed . --base <merge-base> --tests` |
+| diagnose slow Pixel calls locally | `pixel report --since 7d --share` (aggregate JSON, review before sharing) |
 
 `impact` and `who-calls` take a symbol, never a file path. A unique bare name
 works; an ambiguous one prints candidate uids: re-run with one. The second

@@ -80,6 +80,12 @@ the update prompt's `update_notice::run_upgrade` (`sh -c` on the command
 through `logged_args` (`crates/pixel/src/main.rs`). Stdout is capped at
 256 KB (`PIXEL_OUTPUT_CAP_BYTES`).
 
+`pixel report` bypasses logging and release checks. It checks the sidecar,
+reads bounded tails of regular local journals and projects numbers, numeric
+version triples, built-in command names and typed routes and reasons. Raw
+records, plugin names, paths, prompts, errors and IDs stay out of the report.
+Anyone sharing stdout should first review the aggregates for sensitive patterns.
+
 ### 3.2 Daemon socket and protocol (B4)
 
 One NDJSON `Op` per line in, one `Envelope` out (ARCHITECTURE.md, "Daemon and

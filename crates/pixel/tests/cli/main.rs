@@ -41,6 +41,7 @@ mod region_pack_cli;
 mod regions_cli;
 mod release_check_cli;
 mod rename_cli;
+mod report_cli;
 mod run_recipe_cli;
 mod scope_task_precision;
 mod search_compat_cli;
