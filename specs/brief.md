@@ -203,6 +203,7 @@ stays within `CLI_CHARS` (3,900 characters).
 | `PIXEL_BRIEF_WINDOW_MS`, `brief_window_ms` | the window |
 | `PIXEL_BRIEF_PARTS`, `brief_parts` | hook parts of a pack (1 to 8) |
 | `PIXEL_BRIEF_PACK=0` | the packet instead of the pack |
+| `PIXEL_PI_BRIEF_HISTORY=current` | experimental Pi option at startup. Hide previous turns’ Pixel briefs from model requests, retaining the session file and the current brief across tool calls. Allows repeated ranges. Removing older messages may reduce prefix cache reuse. Unset to restore normal history. |
 | `PIXEL_BRIEF_DEDUPE=0` | send every range again |
 | `PIXEL_BRIEF_CONTEXT=0` | ignore the session's files |
 | `PIXEL_BRIEF_RECEIPT=0`, `PIXEL_BRIEF_ANSWER=0` | drop the search receipt, the excerpts |
