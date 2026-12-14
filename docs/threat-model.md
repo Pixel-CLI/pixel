@@ -903,6 +903,10 @@ retention remain those described below.
   directory, written atomically, with the path as a hash and the line numbers,
   forgotten after 24 hours, refused through a linked `.pixel` or `brief-sessions`,
   and never creating `.pixel`; `PIXEL_BRIEF_DEDUPE=0|false|off` turns it off.
+  In Pi, `PIXEL_PI_BRIEF_HISTORY=current` filters earlier Pixel custom
+  messages from outgoing context by role and type, without editing the
+  session file or inspecting message text. Only the prompt child gets
+  deduplication disabled.
 - **Status**: Partial.
 - **Residual**: the recall corpus and the error sink store transcripts and
   argv unredacted (the sink keeps the whole output of every failed `sniper
