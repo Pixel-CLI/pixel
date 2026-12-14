@@ -82,7 +82,9 @@ through `logged_args` (`crates/pixel/src/main.rs`). Stdout is capped at
 
 `pixel report` bypasses logging and release checks. It checks the sidecar,
 reads bounded tails of regular local journals and projects numbers, numeric
-version triples, built-in command names and typed routes and reasons. Raw
+version triples, built-in commands, bundled probe names, known providers
+and typed routes and reasons. It uses session keys only to total printed
+bytes locally and reads index file lengths from regular file metadata. Raw
 records, plugin names, paths, prompts, errors and IDs stay out of the report.
 Opt-in progress slots use an owner-only directory and private files. Writers
 take a nonblocking lock and refuse occupied, linked or group-readable slots.
