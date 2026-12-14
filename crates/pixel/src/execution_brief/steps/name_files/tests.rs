@@ -314,6 +314,22 @@ fn a_file_of_exactly_the_longest_size_is_cut_to_a_hundred_and_eighty_lines() {
 }
 
 #[test]
+fn a_filename_lead_should_respect_the_first_definition_when_packages_share_the_same_filename() {
+    let files = [("a/model.rs", "sibling\n"), ("b/model.rs", "local\n")];
+    let brief = "### b/model.rs:1 — definition\n### a/model.rs:1 — usage\n";
+    let out = ask(&files, "model", brief);
+    assert!(out.contains("### b/model.rs:1-1"), "{out}");
+    assert!(!out.contains("sibling"), "{out}");
+}
+
+#[test]
+fn a_missing_identifier_should_not_inject_files_named_after_lookup_verbs() {
+    let files = [("src/used.rs", "noise\n"), ("src/defined.rs", "noise\n")];
+    let out = ask(&files, "Where is MissingItem defined and used?", "### src/other.rs:2 — hint\n");
+    assert_eq!(out, "");
+}
+
+#[test]
 fn the_closest_file_wins_when_two_are_named() {
     let files = [
         ("a/b/model.rs", "deep\n"),

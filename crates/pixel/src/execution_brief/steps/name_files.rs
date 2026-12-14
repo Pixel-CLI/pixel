@@ -171,7 +171,17 @@ fn run(ctx: &Ctx) -> String {
         }
     }
     candidates.sort();
-    if let Some((_, name)) = candidates.first()
+    // A lead goes before the answer. Preserve its choice of package when
+    // the same filename occurs in several directories. Only promote an
+    // existing candidate, never read an arbitrary path from the brief.
+    let selected = candidates.first().map(|(_, best)| {
+        near.first()
+            .and_then(|first| candidates.iter().find(|(_, name)| {
+                name == first && Path::new(name).file_name() == Path::new(best).file_name()
+            }))
+            .map_or(best, |(_, name)| name)
+    });
+    if let Some(name) = selected
         && let Some(text) = ctx.read(name, READ_LIMIT)
     {
         let count = line_count(&universal_newlines(&text));
