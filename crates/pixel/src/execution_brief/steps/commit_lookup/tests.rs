@@ -223,3 +223,23 @@ fn an_untagged_commit_that_shares_no_word_with_the_prompt_is_not_named() {
         Vec::<(String, String)>::new()
     );
 }
+
+#[test]
+fn winner_rendering_should_preserve_rank_and_gits_unique_abbreviations() {
+    let dir = history(&["newer alpha bravo", "older alpha bravo", "unrelated"]);
+    ctx_for(dir.path(), "", |ctx| {
+        let expected = super::git(ctx, &["log", "-2", "--format=%H%x09%h %as %s"]);
+        let reverse: Vec<_> = expected
+            .lines()
+            .rev()
+            .map(|row| row.split_once('\t').unwrap())
+            .map(|(id, line)| (id.to_owned(), line.to_owned()))
+            .collect();
+        assert_eq!(reverse.len(), 2);
+        let ids: Vec<_> = reverse.iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(render_subjects(ctx, &ids), reverse);
+        assert!(render_subjects(ctx, &[]).is_empty());
+        assert!(render_subjects(ctx, &["HEAD"]).is_empty());
+        assert!(render_subjects(ctx, &[&"z".repeat(40)]).is_empty());
+    });
+}
