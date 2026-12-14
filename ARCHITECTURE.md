@@ -276,6 +276,9 @@ Machine-wide:
   incomplete error. Rewrite checks branch and tip at the reset and commit
   boundaries. Reset and rollback compare and swap the named branch. The
   leased push sends the observed squash OID to the full destination ref.
+  Push records the source OID, full destination ref, push endpoint hash
+  and optional lease at `push_started`. Incomplete older records without
+  destination evidence return `NETWORK_AMBIGUITY` on retry.
   Branch creation and fast-forward journal `ref_update_started` intent with
   worktree/branch identity before Git runs; retries acknowledge the exact target.
   Branch creation uses one atomic Git create-and-checkout operation.
