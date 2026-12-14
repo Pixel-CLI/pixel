@@ -1,20 +1,40 @@
 # Runtime state machines
 
-Audited on 2026-11-08 from `7c9f8063d57b96c70f3e71cf4db0c8249657f305`.
-Tracking: [#1388](https://github.com/Pixel-CLI/pixel/issues/1388).
-This is the single inventory for explicit enums and implicit multi-step runtime
-protocols. State names below describe reachable storage/control combinations;
-an enum alone does not enforce its table. Tables describe the intended contract;
-the findings distinguish violations in the audited baseline from that contract.
+The [December audit](https://github.com/Pixel-CLI/pixel/issues/1573) compares
+`c6bd63e1` with `80ec811f` on 2026-12-14. The
+[November audit](https://github.com/Pixel-CLI/pixel/issues/1388) started at
+`7c9f8063` on 2026-11-08. The numbered tables describe the contract after
+the December repairs. A state may span an enum, an on-disk record and a
+live process. Source inspection alone cannot prove all interleavings.
 
-Scope: the core CLI and its 20 workspace crates. Extractor/parser enums, query
-result classifications and pure ranking functions are values, not lifecycle
-machines. Extracted flow/ultraflow plugins are not in this workspace. CI, release
-orchestration and external agent internals are outside this runtime audit.
-Source inspection is not a proof of all interleavings. Regression evidence below
-is narrower: deterministic operation probes and real temporary Git repositories.
+## December findings and disposition
 
-## Confirmed violations, highest impact first
+P1 covers history, commit intent and remote publication. P2 covers a lost
+update, a stranded task or skipped evidence. The first five counterexamples
+are reachable at the December baseline even with the November fixes in place.
+
+| Impact and issue | Baseline execution | Required invariant and evidence on main |
+| --- | --- | --- |
+| P1 [#1574](https://github.com/Pixel-CLI/pixel/issues/1574) | A new tip arrives during squash. A failed commit rewinds it or reports a failed rollback as success. | §6 compares the named ref against its expected value. [#1581](https://github.com/Pixel-CLI/pixel/pull/1581) `7170e1ca`, `live_squash` |
+| P1 [#1575](https://github.com/Pixel-CLI/pixel/issues/1575) | Amend changes after Started or a comma in one filename aliases two paths on replay. | §3 requires the same structured intent on both paths. [#1580](https://github.com/Pixel-CLI/pixel/pull/1580) `20bc9881`, `publish_identity` |
+| P1 [#1576](https://github.com/Pixel-CLI/pixel/issues/1576) | Moving a branch after recording push intent changes the object sent. A same-named tag can mislead confirmation. | §4 binds dispatch and confirmation to one plan. [#1582](https://github.com/Pixel-CLI/pixel/pull/1582) `9ce42ad8` and [#1583](https://github.com/Pixel-CLI/pixel/pull/1583) `f2e355d0`, `pinned_push` |
+| P2 [#1577](https://github.com/Pixel-CLI/pixel/issues/1577) | A second command consumes the pending verification ID or cancellation replaces a terminal outcome. | §7 reserves the ID through finalization and preserves terminal outcomes. [#1584](https://github.com/Pixel-CLI/pixel/pull/1584) `3aa4125b`, `pending_verification` and `completion_requires_actual` |
+| P2 [#1578](https://github.com/Pixel-CLI/pixel/issues/1578) | A page of 200 certifies ID 201, or a concurrent insertion advances the watermark after the read. | §11 binds the cursor to delivery or one snapshot. [#1585](https://github.com/Pixel-CLI/pixel/pull/1585) `a3fb2064`, `error_pages_should_never_skip` and `snapshot_should_leave` |
+| P2, open (§14) | Two workspace writers load the same membership. The last rename can discard an acknowledged add. | Serialize registry mutation from read through replacement. No repair included in this audit. |
+
+### Coverage against the [crate map](../ARCHITECTURE.md#crates)
+
+| Workspace owners | State and authority |
+| --- | --- |
+| `pixel-cli`, `pixel-git`, `pixel-ops` | §§1–6 cover shared Git and machine-local recovery. §§12–14 cover CLI installation, delivery and registration. |
+| `pixel-task`, `pixel-session` | §§7 and 11 distinguish task revisions, run ownership and error IDs. |
+| `pixel-daemon`, `pixel-index`, `pixel-graph`, `mvp-store` | §§8–10 distinguish writer queues, published snapshots and the independent adapter generation. |
+| `pixel-recall`, `pixel-facts`, `pixel-actionlog` | §§10–11 and 13 cover vector caches, durable ingest progress and best-effort usage logs. |
+| `pixel-setup`, `pixel-plugin` | §12 covers installation, restoration and digest-bound trust. |
+| `pixel-proto`, `pixel-rank`, `pixel-context`, `mvp-model` | Request, result, score, rendering and model values pass through these libraries. The caller owns persistence and retry. |
+| `pixel-bench`, `pixel-release` | Evaluation and release validation are outside the installed request lifecycle. External plugins, CI, pr-swarm and host internals have independent lifecycles. |
+
+## November findings, repaired before the December baseline
 
 | ID / impact | Reachable baseline execution and violated invariant | Fix group / status |
 | --- | --- | --- |
@@ -27,11 +47,8 @@ is narrower: deterministic operation probes and real temporary Git repositories.
 | M6 / P2: half-created branch | `git branch new target` succeeds, checkout rejects overlapping dirty changes, retry encounters `REF_EXISTS`; a crash after successful checkout also leaves an unrecognized applied effect. | [#1391](https://github.com/Pixel-CLI/pixel/issues/1391), implemented; validation below |
 | M7 / P2: applied fast-forward cannot resume | Process exits after successful merge but before terminal journal write; HEAD is target, yet retry requires the old expected HEAD and returns `STALE_STATE`. | #1391, implemented; validation below |
 
-P1 means potential corruption of staged intent or branch history. P2 means a
-wrong receipt, missing requested work, or an operation stranded after failure.
-These are concrete control-flow counterexamples, not findings based merely on
-representable enum combinations. The fixes and failing/passing tests are recorded
-here as they are implemented; an open PR is not a merged or deployed fix.
+The M identifiers below refer only to these November findings. Their original
+regression runs and limits appear at the end of this inventory.
 
 ## 1. Repository ownership (implicit)
 
@@ -56,6 +73,12 @@ Invariant: admission, journal reads, effects, recovery and completion share one
 ownership interval. Never delete a replacement owner's lock using an earlier
 observation. Native Git and older processes are separate concurrency actors;
 Pixel's lock does not make arbitrary external Git commands transactional. M1/M2/M5.
+
+A background status read can compete with native checkout for Git's own
+index lock. [#1579](https://github.com/Pixel-CLI/pixel/pull/1579) disables
+optional locks in `GitRunner` ([#1558](https://github.com/Pixel-CLI/pixel/issues/1558)).
+Required writes retain Git's locking. This is separate from the ownership
+guard above.
 
 ## 2. Durable request journal (explicit)
 
@@ -147,6 +170,12 @@ exercise branch drift, tag names, missing sources, endpoint changes and lease ra
 Ship is two independently journaled operations,
 not one atomic commit-and-network transaction; local success can precede push
 failure. External ref movement is possible between them. M5 covers retry locking.
+
+Started has no recorded dispatch yet. A retry there resolves a plan.
+PushStarted already has one, even if the process died before the network
+call. A retry there only observes. The endpoint digest is checked again
+before dispatch, but the check and Git reading its config are separate
+operations. A matching remote proves current state, not who wrote it.
 
 ## 5. Branch creation and fast-forward (implicit)
 
@@ -241,6 +270,20 @@ review according to contract. Claims are not evidence. Editing/Prepare during a
 run can change phase, but the independent running marker still denies admission;
 source/contract IDs prevent old receipts from satisfying changed work.
 
+### Task storage and host binding
+
+The [store](../crates/pixel-task/src/store.rs) persists the source manifest,
+appends and syncs a checksummed revision to `tasks/<id>/journal.jsonl`, then
+writes the rebuildable `task.json` view. An interruption after append can
+leave an old view. Session lookup uses journal identity and rejects tied
+authorities. A subsequent append discards an unterminated tail. Journal
+limits fail the update. A missing view does not authorize replaying effects.
+
+The [host bridge](../crates/pixel/src/task_bridge.rs) uses session and route
+locks for binding and routing. A cached prompt, source digest cache,
+`task-runtime.json` packet or hook observation can help select work.
+Only current receipts and the contract decide completion.
+
 ## 8. Daemon lifecycle, transport and request scheduling (implicit)
 
 Owners: [daemon.rs](../crates/pixel-daemon/src/daemon.rs),
@@ -283,6 +326,26 @@ generation; lag is disclosed, never silently called fresh. Failed publication is
 not repaired merely by clearing a flag. Existing consecutive-batch contracts in
 `api/contract_tests.rs` and `daemon/contract_tests.rs` exercise this boundary.
 
+### The auxiliary graph has its own generation
+
+The [adapter](../crates/pixel-graph/src/mvp_adapter.rs) waits up to 60 seconds
+for the [writer](../crates/mvp-store/src/write.rs) of `.pixel-mvp/graph.db`.
+A timeout fails refresh. The stat cache helps plan the scan. The
+[checked stamp](../crates/mvp-store/src/checked.rs) can save an integrity
+check when file identities and versions still match. Neither certifies
+the outer graph as fresh.
+
+| From | Guard or event | Result |
+| --- | --- | --- |
+| Writer acquired | Missing or unusable index | Build from empty |
+| Planned generation | Publish transaction commits | New readers can observe it. Existing readers keep their generation. |
+| Publishing | Transaction fails | Roll back. If damage forced an empty rebuild, `Writer::retried` permits one retry. |
+| Refresh failed | Retry unavailable or also fails | Forget the check stamp. Recheck on next open. |
+| Adapter published | Outer graph write fails | No joint commit across the two databases. Reconcile generations on refresh. |
+
+The [store regressions](../crates/mvp-store/src/tests.rs) exercise a waiting
+writer, a failed publish and a reader held across a publish.
+
 ## 10. Resident semantic index (implicit)
 
 Owner: [meaning.rs](../crates/pixel-daemon/src/meaning.rs).
@@ -302,6 +365,14 @@ requested generation; embedder ownership is separate.
 
 Release uses panic=abort: a panic terminates the process rather than executing
 catch_unwind recovery. Auto-start is process recovery, not evidence a request ran.
+
+The [persistent vector cache](../crates/pixel-recall/src/code_vectors.rs)
+has a different lifetime. A reader pins the live segment list under a shared
+lock. A writer takes the exclusive lock, publishes segments, replaces
+`manifest.json` and can remove unlisted segments. A crash before publishing
+the manifest can leave an orphan. A bad live segment is an error. A later
+write can rebuild from available vectors. Model, embedder revision and
+chunker version scope reuse.
 
 ## 11. History facts and transcript recall (checkpoint machines)
 
@@ -345,6 +416,13 @@ boundary and empty polls. The snapshot test in `query.rs` interleaves a second
 writer. Failed reads return no cursor. IDs track new rows, so a deduplicated
 occurrence on an existing row does not advance this stream.
 
+[Command capture](../crates/pixel-session/src/run.rs) streams output while
+the child runs. A failure yields parsed records or a fallback summary.
+[Recording](../crates/pixel-session/src/store.rs) inserts a new identity
+or updates the count and last timestamp of an existing one. Runs and
+events have their own rows. Retention can remove old rows, so a saved
+cursor cannot recover history that expired before the next poll.
+
 ## 12. Setup/uninstall and plugins (ownership machines)
 
 Owners: [receipt.rs](../crates/pixel-setup/src/receipt.rs),
@@ -368,6 +446,15 @@ Receipt and plugin workflows contain several filesystem writes, not one atomic
 transaction. A failed command is not a proof that nothing was installed. Source
 inspection here establishes the states and guards; crash/fault injection across
 all installer writes was not part of the regression campaign below.
+
+The CLI's [update notice](../crates/pixel/src/update_notice.rs) claims a
+refresh in `release-check.json` before the request. An interrupted attempt
+can defer the next check for a day. An accepted upgrade and a successful
+relaunch are separate outcomes. For a local binary replacement,
+[`install_staged`](../crates/pixel/src/main.rs) refuses a symlink destination,
+copies and checks a temporary file, then renames it. A failed check leaves
+the previous binary in place. A later failure stopping a daemon cannot
+roll back that rename.
 
 ## 13. Brief delivery, session evidence and advisory bookkeeping
 
@@ -394,6 +481,37 @@ identical prompts and best-effort read/modify/write logs are not exactly-once
 ledgers. Do not use their counts to authorize edits or certify completion. Session
 clear/compact invalidates sent ranges; resume retains them. Advisory I/O fails open.
 
+The optional [edit hook](../crates/pixel/src/edit_hook.rs) reads a fresh
+graph before an edit and records cards and outstanding callers under
+`edit-hooks/`. After the edit it can report callers still using the old
+declaration. Missing evidence, a stale graph or timeout can suppress a card.
+The [action log](../crates/pixel-actionlog/src/lib.rs) queues events for
+`actions.jsonl`. `finish` closes the sender without waiting. `finish_flush`
+bounds the wait. Late events can be lost in either case.
+
+## 14. Workspace membership (open concurrency finding)
+
+[workspace_cmd.rs](../crates/pixel/src/workspace_cmd.rs) loads a missing
+`workspace.json` as empty and rejects malformed JSON. Add canonicalizes and
+deduplicates a path. Remove canonicalizes and requires membership. Each
+successful change replaces the registry atomically. Fan-out reads one list
+and keeps each member's error alongside the other results.
+
+The replacement protects readers from a torn file. It leaves an interval
+between load and save where two writers can both read S, compute S+A and
+S+B, and report success with only S+B on disk. A fix needs to cover both
+add and remove under the same ownership interval. Retrying one add cannot
+detect an unrelated lost member. Until repaired, serialize registry writes
+and check `pixel workspace list` after overlapping changes.
+
+On macOS arm64 with Pixel 0.12.3 (`ed7f8af6`, same registry source at
+`c6bd63e1` and `80ec811f`), seed a disposable repository with 1,000 prior
+member names. Release eight distinct `pixel workspace add "$member" "$root"
+--metrics off` processes together and compare the saved set with the
+successful additions. Three fresh trials retained 8, 7 and 8 additions.
+All commands exited successfully. Three empty-registry controls retained
+all eight each. This demonstrates reachability, not a frequency estimate.
+
 ## Regression evidence and maintenance
 
 Baseline and fixed runs below record exact commands, revisions and results. Do not mark a finding fixed solely because a unit helper passes: exercise
@@ -401,6 +519,22 @@ the production entry point, and retain negative controls for drift and busy owne
 When adding a lifecycle or phase, update its table and its producer/readers in this
 file in the same PR. Existing state-machine tests remain part of normal CI; no
 local or manually triggered mutation campaign is required or run by this audit.
+
+### December verification
+
+At `80ec811f` on macOS arm64 with Rust 1.100.1, the first selection below
+passed 28 tests and the second passed three. These exercise the five repairs,
+related cursor contracts and the auxiliary writer and reader boundaries.
+They do not cover every interruption in the inventory.
+
+```sh
+cargo test -p pixel-ops -p pixel-task -p pixel-session -p mvp-store -- \
+  live_squash publish_identity pinned_push pending_verification completion_requires_actual \
+  cursor snapshot_should_leave since_ts since_should a_failed_publish_leaves \
+  a_second_writer_gives a_reader_keeps_the_generation
+cargo test -p pixel-session -p pixel-task -- error_pages_should_never_skip \
+  session_binding_chooses recovering_interrupted_verification
+```
 
 ### Ownership regression evidence (#1389)
 
@@ -472,7 +606,7 @@ Final local-transition validation (the pinned-target follow-up to `7b9d0746` in
 `cargo fmt --all -- --check` and `git diff --check` passed.
 Current-head workspace CI validates the PR.
 
-### Delivery and remaining limits
+### November delivery and remaining limits
 
 The review stack is inventory ([#1392](https://github.com/Pixel-CLI/pixel/pull/1392)),
 exclusive ownership ([#1393](https://github.com/Pixel-CLI/pixel/pull/1393)),
