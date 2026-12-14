@@ -291,14 +291,23 @@ pub fn facts_visibility(root: &Path) -> Value {
     let total = pixel_git::GitRunner::new(root)
         .rev_list_count_all()
         .unwrap_or(0);
-    visibility_of(&facts, refs.as_deref(), total)
+    visibility_of(
+        &facts,
+        refs.as_deref(),
+        total,
+        count_text_hunks(&facts).unwrap_or_default(),
+    )
 }
 
 /// [`facts_visibility`] of an open store, its freshness judged against
 /// `refs` and `rev_list_total` the repository's `rev-list --all` count.
-fn visibility_of(facts: &FactsStore, refs: Option<&str>, rev_list_total: u64) -> Value {
+fn visibility_of(
+    facts: &FactsStore,
+    refs: Option<&str>,
+    rev_list_total: u64,
+    text_hunks: u64,
+) -> Value {
     let state = facts.index_state_at(refs);
-    let count = |sql: &str| -> i64 { facts.conn().query_row(sql, [], |r| r.get(0)).unwrap_or(0) };
     let phase_a_done: bool = facts
         .conn()
         .query_row(
@@ -320,9 +329,7 @@ fn visibility_of(facts: &FactsStore, refs: Option<&str>, rev_list_total: u64) ->
         "commits_indexed": state.commits_indexed,
         "total_commits": total_commits,
         "diff_indexed_pct": state.diff_indexed_pct,
-        "hunks_with_text": count(
-            "SELECT count(*) FROM hunks WHERE length(added) > 0 OR length(removed) > 0"
-        ),
+        "hunks_with_text": text_hunks,
         "used_bytes": facts.used_bytes().unwrap_or(0),
         "budget_bytes": pixel_facts::store::HistoryLimits::from_env().budget_bytes,
         "diffs_evicted": state.diffs_evicted,
@@ -361,6 +368,59 @@ fn embedding_status(
 struct OpenFacts {
     store: FactsStore,
     file: (u64, u64),
+    text_hunks: Option<TextHunkCount>,
+    #[cfg(test)]
+    hunk_scans: usize,
+}
+
+struct TextHunkCount {
+    data_version: i64,
+    local_changes: u64,
+    count: u64,
+}
+
+fn count_text_hunks(store: &FactsStore) -> Option<u64> {
+    store
+        .conn()
+        .query_row(
+            "SELECT count(*) FROM hunks WHERE length(added) > 0 OR length(removed) > 0",
+            [],
+            |row| row.get(0),
+        )
+        .ok()
+}
+
+impl OpenFacts {
+    /// Reuse the text scan only on this connection. The data version catches
+    /// other writers and total_changes catches ingestion on this connection.
+    /// Sample before counting so a racing commit forces another scan next time.
+    fn text_hunks(&mut self) -> u64 {
+        let conn = self.store.conn();
+        let data_version = conn
+            .query_row("PRAGMA data_version", [], |row| row.get::<_, i64>(0))
+            .ok()
+            .filter(|_| conn.is_autocommit());
+        let local_changes = conn.total_changes();
+        if let Some(saved) = &self.text_hunks
+            && Some(saved.data_version) == data_version
+            && saved.local_changes == local_changes
+        {
+            return saved.count;
+        }
+        #[cfg(test)]
+        {
+            self.hunk_scans += 1;
+        }
+        let count = count_text_hunks(&self.store);
+        self.text_hunks = data_version
+            .zip(count)
+            .map(|(data_version, count)| TextHunkCount {
+                data_version,
+                local_changes,
+                count,
+            });
+        count.unwrap_or_default()
+    }
 }
 
 /// Device and inode of the history db, `None` when it does not exist.
@@ -3953,7 +4013,13 @@ impl Service {
             };
             let file = history_db_identity(&self.root)
                 .ok_or_else(|| "history db vanished on open".to_string())?;
-            self.facts = Some(OpenFacts { store, file });
+            self.facts = Some(OpenFacts {
+                store,
+                file,
+                text_hunks: None,
+                #[cfg(test)]
+                hunk_scans: 0,
+            });
         }
         Ok(self.facts.as_mut().map(|open| &mut open.store))
     }
@@ -3988,9 +4054,10 @@ impl Service {
         };
         let open = self
             .facts
-            .as_ref()
+            .as_mut()
             .expect("cached_facts just returned the open store");
-        visibility_of(&open.store, refs.as_deref(), total)
+        let text_hunks = open.text_hunks();
+        visibility_of(&open.store, refs.as_deref(), total, text_hunks)
     }
 
     /// The facts db exactly as it stands, for a `read_only` history
@@ -11167,6 +11234,52 @@ mod tests {
         let refused = svc.handle(history_query(true));
         assert!(!refused.ok, "{refused:?}");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn status_should_recount_text_hunks_after_local_and_external_commits() {
+        let (_scratch, root) = signals_repo("status-text-count");
+        let mut svc = Service::open(&root).unwrap();
+        let peer = FactsStore::open(&root).unwrap();
+        peer.conn()
+            .execute_batch(
+                "INSERT INTO commits (id,oid) VALUES (1,'sample');
+             INSERT INTO hunks (commit_id,path,added,removed)
+             VALUES (1,'a.rs','text',''),(1,'b.rs','','text'),(1,'empty.rs','','');",
+            )
+            .unwrap();
+        let count = |svc: &mut Service| {
+            let response = svc.handle(Request::Status {});
+            assert!(response.ok, "{response:?}");
+            response.data()["facts"]["hunks_with_text"]
+                .as_u64()
+                .unwrap()
+        };
+        assert_eq!(count(&mut svc), 2);
+        assert_eq!(count(&mut svc), 2);
+        assert_eq!(svc.facts.as_ref().unwrap().hunk_scans, 1);
+        peer.conn()
+            .execute("UPDATE hunks SET added='new' WHERE path='empty.rs'", [])
+            .unwrap();
+        assert_eq!(count(&mut svc), 3);
+        let open = svc.facts.as_mut().unwrap();
+        open.store
+            .conn()
+            .execute("UPDATE hunks SET added='',removed=''", [])
+            .unwrap();
+        assert_eq!(count(&mut svc), 0);
+        assert_eq!(count(&mut svc), 0);
+        assert_eq!(svc.facts.as_ref().unwrap().hunk_scans, 3);
+
+        // A count from an uncommitted transaction must not outlive rollback.
+        let open = svc.facts.as_mut().unwrap();
+        open.store
+            .conn()
+            .execute_batch("BEGIN; UPDATE hunks SET removed='text';")
+            .unwrap();
+        assert_eq!(open.text_hunks(), 3);
+        open.store.conn().execute_batch("ROLLBACK").unwrap();
+        assert_eq!(open.text_hunks(), 0);
     }
 
     /// `status` counts the repository's commits once per refs state: the
