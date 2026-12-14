@@ -138,8 +138,7 @@ fn ruby_declarations_outside_an_owner_body_should_generate_nothing() {
 /// Each accessor of a multi-name declaration has its own signature, the
 /// whole of its definition: outline, find-symbol and the change report show
 /// `attr_accessor :email` for `email`, not the line that also declares
-/// `name`. A declaration whose names forward together (`delegate`) keeps
-/// its text, which is not the whole definition when it spans lines.
+/// `name`. A literal delegate keeps shared options alongside its own name.
 #[test]
 fn ruby_accessors_should_each_carry_their_own_declaration_as_signature() {
     let fx = extract_file("app/models/admin/account.rb", ACCOUNT.as_bytes()).unwrap();
@@ -164,7 +163,7 @@ fn ruby_accessors_should_each_carry_their_own_declaration_as_signature() {
     }
     assert_eq!(
         sig("Admin::Account#city"),
-        ("delegate :street, :city, to: :address", false)
+        ("delegate :city, to: :address", true)
     );
     assert_eq!(sig("Admin::Account#status"), ("def status", false));
 }
@@ -481,6 +480,28 @@ end
             ),
         ]
     );
+}
+
+#[test]
+fn delegate_signatures_require_complete_literal_options() {
+    for declaration in [
+        "delegate :email, to: :user, allow_nil:".to_string(),
+        "delegate :email, to: :user, **options".into(),
+        "delegate :email, *others, to: :user".into(),
+        "delegate :email, to: target".into(),
+        "delegate :email, to: :user if enabled?".into(),
+        "delegate :email, to: :user, other: true".into(),
+        format!("delegate :email, to: :{}", "x".repeat(200)),
+    ] {
+        let source = format!("class Account\n  {declaration}\nend\n");
+        let fx = extract_file("account.rb", source.as_bytes()).unwrap();
+        let method = fx
+            .symbols
+            .iter()
+            .find(|s| s.qualified == "Account#email")
+            .unwrap();
+        assert!(!method.sig_is_definition, "{declaration}");
+    }
 }
 
 #[test]

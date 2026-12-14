@@ -870,7 +870,13 @@ envelope talks to the daemon socket directly.
   after `private :a`). The graph stores whether the signature fully describes
   a standalone declaration. When both sides qualify, `changes` skips equal
   signatures on a touched line. A guarded declaration stays eligible for
-  impact reporting. An alias or delegator stores a
+  impact reporting. Each literal Ruby `delegate` signature keeps its own
+  argument and the sorted shared options across all lines. Dynamic,
+  unsupported and oversized options stay conservative. When changing a
+  prefix renames a method, a unique old and new delegate with the same
+  owner and argument count as a signature change. The old UID remains
+  unanchored so existing callers stay visible.
+  An alias or delegator stores a
   `references` edge to its own owner's target (`arg_of` `:alias` /
   `:delegate`), never to the delegate's method, whose type is unknown.
   A Ruby `alias` with a parser-inserted missing name is ignored: it defines

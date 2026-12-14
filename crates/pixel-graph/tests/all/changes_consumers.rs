@@ -481,6 +481,112 @@ fn method_changes(r: &ChangesReport) -> Vec<(String, String, Option<bool>)> {
     got
 }
 
+fn delegate_report(before: &str, after: &str) -> ChangesReport {
+    let source = |declaration: &str| {
+        format!("class Order\n  {declaration}\n  def total\n    email\n  end\nend\n")
+    };
+    let dir = ruby_repo_with_source("delegates", &source(before));
+    std::fs::write(dir.path().join("app/order.rb"), source(after)).unwrap();
+    report(dir.path(), Some("HEAD"))
+}
+
+#[test]
+fn delegate_edits_affect_only_added_or_removed_methods() {
+    for sep in [" ", "\n    "] {
+        let before = format!("delegate :email,{sep}:phone,{sep}to: :user");
+        let extra = before.replace(":phone,", ":phone, :locale,");
+        let added = delegate_report(&before, &extra);
+        assert_eq!(
+            method_changes(&added),
+            [("locale".into(), "added".into(), None)]
+        );
+        assert!(added.consumers.is_empty(), "{:?}", added.consumers);
+        assert_eq!(added.risk, "LOW");
+
+        let removed = delegate_report(&extra, &before);
+        assert!(method_changes(&removed).is_empty());
+        assert_eq!(
+            removed
+                .unanchored
+                .iter()
+                .map(|s| s.name.as_str())
+                .collect::<Vec<_>>(),
+            ["locale"]
+        );
+        let reordered = delegate_report(
+            &before,
+            &format!("delegate :phone,{sep}:email,{sep}to: :user"),
+        );
+        assert!(method_changes(&reordered).is_empty());
+        assert!(reordered.consumers.is_empty());
+    }
+}
+
+#[test]
+fn delegate_options_apply_to_all_names_even_on_a_later_line() {
+    let before = "delegate :email, :phone,\n    to: :user";
+    for (options, prefix) in [
+        ("to: :buyer", ""),
+        ("to: :user, private: true", ""),
+        ("to: :user, allow_nil: true", ""),
+        ("to: :user, prefix: false", ""),
+        ("to: :user, prefix: true", "user_"),
+        ("to: :user, prefix: :buyer", "buyer_"),
+    ] {
+        let r = delegate_report(before, &before.replace("to: :user", options));
+        assert_eq!(
+            method_changes(&r),
+            ["email", "phone"].map(|name| (
+                format!("{prefix}{name}"),
+                "modified".into(),
+                Some(true)
+            )),
+            "{options}"
+        );
+        assert!(
+            r.consumers
+                .iter()
+                .any(|c| c.of.ends_with("#Order#email#method")),
+            "{options}: {:?}",
+            r.consumers
+        );
+        if !prefix.is_empty() {
+            assert_eq!(r.unanchored.len(), 2);
+        }
+    }
+}
+
+#[test]
+fn delegate_option_order_is_irrelevant_but_ambiguous_renames_are_additions() {
+    let same = delegate_report(
+        "delegate :email, to: :user, allow_nil: true",
+        "delegate :email, allow_nil: true,\n    to: :user",
+    );
+    assert!(method_changes(&same).is_empty());
+    let ambiguous = delegate_report(
+        "delegate :email, to: :user, prefix: :a\n  delegate :email, to: :user, prefix: :b",
+        "delegate :email, to: :user, prefix: :c",
+    );
+    assert_eq!(
+        method_changes(&ambiguous),
+        [("c_email".into(), "added".into(), None)]
+    );
+    assert_eq!(ambiguous.unanchored.len(), 2);
+}
+
+#[test]
+fn delegate_new_prefix_alongside_original_is_an_addition() {
+    let before = "delegate :email, to: :user";
+    let r = delegate_report(
+        before,
+        &format!("{before}\n  delegate :email, to: :user, prefix: true"),
+    );
+    assert_eq!(
+        method_changes(&r),
+        [("user_email".into(), "added".into(), None)]
+    );
+}
+
 /// Appending a name to an `attr_reader` line adds that reader and changes
 /// no other: `pick` keeps its definition, so `total`, which calls it, is no
 /// consumer of the change and the risk stays where the new reader puts it.

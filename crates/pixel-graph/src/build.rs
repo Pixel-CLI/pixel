@@ -234,7 +234,8 @@ pub const EXTRACTOR_VERSION_KEY: &str = "extractor_version";
 /// 47: named RSpec memoized helpers are callable group methods.
 /// 48: Ruby calls through parenthesized `self` retain the same receiver as `self`.
 /// 49: apply the shared test-path rules to stored string concepts.
-pub const EXTRACTOR_VERSION: &str = "49";
+/// 50: literal Ruby delegators carry per-method signatures with all options.
+pub const EXTRACTOR_VERSION: &str = "50";
 
 /// True iff the graph's rows were written by the current extractor, from
 /// the Rust and Ruby sources the switches ask for now
