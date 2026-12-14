@@ -440,8 +440,18 @@ fn execute_output(
 
 /// Effective stderr cap for a command: never exceeds `stderr_ceiling` even
 /// when stdout uses a wider cap, while preserving any stricter stdout budget.
-fn effective_stderr_cap(max_stdout: Option<usize>, stderr_ceiling: usize) -> Option<usize> {
-    Some(max_stdout.map_or(stderr_ceiling, |cap| cap.min(stderr_ceiling)))
+fn effective_stderr_cap(max_stdout: Option<usize>, stderr_ceiling: usize) -> usize {
+    max_stdout.map_or(stderr_ceiling, |cap| cap.min(stderr_ceiling))
+}
+
+/// Read at most `cap` bytes from `r` for diagnostics, then drain any remaining
+/// bytes to `io::sink()` until EOF so a chatty child never receives SIGPIPE or
+/// blocks on a full stderr pipe.
+fn read_stderr_capped<R: Read>(mut r: R, cap: usize) -> Vec<u8> {
+    let mut kept = Vec::new();
+    let _ = (&mut r).take(cap as u64).read_to_end(&mut kept);
+    let _ = std::io::copy(&mut r, &mut std::io::sink());
+    kept
 }
 
 /// `execute_output` with an optional stdin payload. `None` closes the
@@ -507,9 +517,7 @@ fn execute_output_with_caps(
     });
     let sender = tx.clone();
     std::thread::spawn(move || {
-        let _ = sender.send(ProcessEvent::Stderr(
-            read_capped(stderr, max_err).unwrap_or_default(),
-        ));
+        let _ = sender.send(ProcessEvent::Stderr(read_stderr_capped(stderr, max_err)));
     });
     let pid = child.id();
     std::thread::spawn(move || {
@@ -1159,15 +1167,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(out.stdout.len(), 200);
-        assert!(
-            out.stderr.len() <= 32,
-            "stderr must not buffer past its own ceiling when stdout is widened: len={}",
-            out.stderr.len()
-        );
-        assert!(
-            out.stderr.is_empty(),
-            "overflowed stderr must be dropped by read_capped: {:?}",
-            out.stderr
+        assert_eq!(
+            out.stderr.len(),
+            32,
+            "stderr must retain at most its own ceiling when stdout is widened"
         );
     }
 
@@ -1201,11 +1204,61 @@ mod tests {
         )
         .unwrap();
         assert_eq!(out.stdout.len(), 10);
-        assert!(
-            out.stderr.is_empty(),
-            "stderr exceeding the stricter stdout cap must not be buffered: {:?}",
-            out.stderr
+        assert_eq!(
+            out.stderr.len(),
+            16,
+            "stderr must retain at most the stricter stdout cap"
         );
+    }
+
+    #[test]
+    fn large_stderr_drains_without_sigpipe_and_preserves_stdout() {
+        // Writing more stderr than the pipe buffer (4 MiB) under a small
+        // stderr budget must drain the remainder to a sink instead of closing
+        // the pipe early and killing the child with SIGPIPE (exit 141) before
+        // it writes stdout.
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "head -c 4194304 /dev/zero >&2 && printf done"]);
+        let out = execute_output_with_caps(
+            cmd,
+            vec!["sh".into()],
+            Some(Duration::from_secs(10)),
+            Some(256),
+            64,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            out.code,
+            Some(0),
+            "child must not die from SIGPIPE: {out:?}"
+        );
+        assert_eq!(out.stdout, b"done");
+        assert_eq!(
+            out.stderr.len(),
+            64,
+            "stderr must retain at most the 64-byte budget and drain the rest"
+        );
+
+        // Redaction still applies to the retained prefix when stderr overflows.
+        let mut secret = Command::new("sh");
+        secret.args([
+            "-c",
+            "printf 'token=verysecret123 ' >&2 && head -c 262144 /dev/zero >&2 && printf done",
+        ]);
+        let out = execute_output_with_caps(
+            secret,
+            vec!["sh".into()],
+            Some(Duration::from_secs(10)),
+            Some(256),
+            64,
+            None,
+        )
+        .unwrap();
+        assert_eq!(out.code, Some(0));
+        assert_eq!(out.stdout, b"done");
+        assert!(!out.stderr.contains("verysecret123"));
+        assert!(out.stderr.len() <= 64);
     }
 
     #[test]
