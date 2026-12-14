@@ -2642,7 +2642,7 @@ impl Service {
     fn op_symbol(&mut self, name: &str) -> Result<Value, String> {
         let built = self.ensure_graph()?;
         let store = self.graph.as_ref().unwrap();
-        let files = file_map(store)?;
+        let mut files = ResponseFiles::new(store);
         let syms = store
             .symbols_named(name, None, 50)
             .map_err(|e| e.to_string())?;
@@ -2651,7 +2651,7 @@ impl Service {
         let called = syms.first().map_or(name, |s| s.name.as_str());
         let envelope = store.envelope_for_name(called).map_err(|e| e.to_string())?;
         let mut out = json!({
-            "symbols": syms.iter().map(|s| symbol_json(s, &files)).collect::<Vec<_>>(),
+            "symbols": syms.iter().map(|s| files.symbol(s)).collect::<Result<Vec<_>, _>>()?,
             "envelope": envelope,
         });
         merge_build_info(&mut out, built);
@@ -2663,7 +2663,6 @@ impl Service {
     fn op_skeleton(&mut self, file: &str) -> Result<Value, String> {
         let built = self.ensure_graph()?;
         let store = self.graph.as_ref().unwrap();
-        let files = file_map(store)?;
         // Normalize the user path to repo-relative (strip root, forward slashes).
         let rel = normalize_file_arg(&self.root, file);
         let file_row = store
@@ -2676,7 +2675,7 @@ impl Service {
         let mut out = json!({
             "file": file_row.path,
             "lang": file_row.lang,
-            "symbols": syms.iter().map(|s| symbol_json(s, &files)).collect::<Vec<_>>(),
+            "symbols": syms.iter().map(|s| symbol_json(s, &file_row.path)).collect::<Vec<_>>(),
         });
         merge_build_info(&mut out, built);
         Ok(out)
@@ -2685,7 +2684,7 @@ impl Service {
     fn op_context(&mut self, uid: &str, budget_tokens: Option<usize>) -> Result<Value, String> {
         let built = self.ensure_graph()?;
         let store = self.graph.as_ref().unwrap();
-        let files = file_map(store)?;
+        let mut files = ResponseFiles::new(store);
         let budget = budget_tokens.unwrap_or(2000);
         let value_tokens =
             |value: &Value| estimate_tokens(&serde_json::to_string(value).unwrap_or_default());
@@ -2706,7 +2705,7 @@ impl Service {
         let envelope = store
             .envelope_for_name(&sym.name)
             .map_err(|e| e.to_string())?;
-        let sym_json = symbol_json(&sym, &files);
+        let sym_json = files.symbol(&sym)?;
 
         // `budget_basis` declares the approximation behind the token cap:
         // `estimate_tokens` is a bytes/4 heuristic, not a real tokenizer, so
@@ -2741,10 +2740,12 @@ impl Service {
             }
             Ok(response)
         };
-        if validated_context_source(&self.root, store, sym.file_id, &files, &mut sources).is_none()
-        {
+        let Some(file) = files.row(sym.file_id)? else {
             return stale_response(minimum_response);
-        }
+        };
+        let Some(source) = validated_context_source(&self.root, file, &mut sources) else {
+            return stale_response(minimum_response);
+        };
 
         let mut incoming = store.edges_to(sym.id, None).map_err(|e| e.to_string())?;
         let mut outgoing = store.edges_from(sym.id, None).map_err(|e| e.to_string())?;
@@ -2768,12 +2769,9 @@ impl Service {
         let mut items = Vec::new();
         let target_cap = source_remaining.min(MAX_TARGET_SNIPPET_BYTES);
         let target = context_item(
-            sources
-                .get(&sym.file_id)
-                .and_then(Option::as_deref)
-                .unwrap(),
+            source,
             &sym,
-            &files,
+            &file.path,
             target_cap,
             &store
                 .symbol_crux_by_id(sym.id)
@@ -2801,19 +2799,17 @@ impl Service {
                 continue;
             }
             if let Some(other) = store.symbol_by_id(symbol_id).map_err(|e| e.to_string())? {
-                if validated_context_source(&self.root, store, other.file_id, &files, &mut sources)
-                    .is_none()
-                {
+                let Some(file) = files.row(other.file_id)? else {
                     return stale_response(minimum_response);
-                }
+                };
+                let Some(source) = validated_context_source(&self.root, file, &mut sources) else {
+                    return stale_response(minimum_response);
+                };
                 let cap = source_remaining.min(MAX_NEIGHBOR_SNIPPET_BYTES);
                 let item = context_item(
-                    sources
-                        .get(&other.file_id)
-                        .and_then(Option::as_deref)
-                        .unwrap(),
+                    source,
                     &other,
-                    &files,
+                    &file.path,
                     cap,
                     &store
                         .symbol_crux_by_id(symbol_id)
@@ -2829,8 +2825,8 @@ impl Service {
 
         let incoming_total = incoming.len();
         let outgoing_total = outgoing.len();
-        let incoming_compact = compact_edges(store, &incoming, &files, false, EDGE_LIMIT)?;
-        let outgoing_compact = compact_edges(store, &outgoing, &files, true, EDGE_LIMIT)?;
+        let incoming_compact = compact_edges(&incoming, &mut files, false, EDGE_LIMIT)?;
+        let outgoing_compact = compact_edges(&outgoing, &mut files, true, EDGE_LIMIT)?;
         let mut response = minimum_response;
         response["truncated"] = json!(
             incoming_total > EDGE_LIMIT || outgoing_total > EDGE_LIMIT || source_elided_items > 0
@@ -2971,7 +2967,7 @@ impl Service {
             Resolved::One(s) => s,
             Resolved::Many(v) => return candidates_value(store, &v),
         };
-        let files = file_map(store)?;
+        let mut files = ResponseFiles::new(store);
         let (edges, other_is_src) = match role {
             "callees" => (store.edges_from(sym.id, Some(EdgeKind::Calls)), false),
             _ => (store.edges_to(sym.id, Some(EdgeKind::Calls)), true),
@@ -2991,7 +2987,7 @@ impl Service {
             let other_id = if other_is_src { e.src_id } else { e.dst_id };
             let other = store.symbol_by_id(other_id).map_err(|e| e.to_string())?;
             arr.push(json!({
-                "symbol": other.as_ref().map(|s| symbol_json(s, &files)),
+                "symbol": other.as_ref().map(|s| files.symbol(s)).transpose()?,
                 "tier": e.tier.as_str(),
                 "site_line": e.site_line,
             }));
@@ -3021,7 +3017,7 @@ impl Service {
         let returned_edges = arr.len();
         let has_more = page_has_more(offset, returned_edges, total_edges);
         let mut out = json!({
-            "symbol": symbol_json(&sym, &files),
+            "symbol": files.symbol(&sym)?,
             "role": if role == "callees" { "callees" } else { "callers" },
             "edges": arr,
             "total_edges": total_edges,
@@ -3643,7 +3639,7 @@ impl Service {
     ) -> Result<Value, String> {
         let built = self.ensure_graph()?;
         let store = self.graph.as_ref().unwrap();
-        let files = file_map(store)?;
+        let mut files = ResponseFiles::new(store);
         if !new_name
             .chars()
             .next()
@@ -3691,7 +3687,7 @@ impl Service {
 
         let plan = pixel_graph::rename::plan(store, &self.root, &sym, new_name)?;
         let mut out = json!({
-            "symbol": symbol_json(&sym, &files),
+            "symbol": files.symbol(&sym)?,
             "old_name": sym.name,
             "new_name": new_name,
             "dry_run": dry_run,
@@ -5520,9 +5516,9 @@ pub fn impact_on_graph(
 }
 
 fn candidates_value(store: &GraphStore, syms: &[SymbolRow]) -> Result<Value, String> {
-    let files = file_map(store)?;
+    let mut files = ResponseFiles::new(store);
     Ok(json!({
-        "candidates": syms.iter().map(|s| symbol_json(s, &files)).collect::<Vec<_>>(),
+        "candidates": syms.iter().map(|s| files.symbol(s)).collect::<Result<Vec<_>, _>>()?,
         "hint": "ambiguous name; re-call with uid",
     }))
 }
@@ -5541,13 +5537,39 @@ fn budget_fit_error(used: usize, budget: usize, symbols: usize) -> Result<(), St
     Ok(())
 }
 
-fn file_map(store: &GraphStore) -> Result<HashMap<i64, String>, String> {
-    Ok(store
-        .files()
-        .map_err(|e| e.to_string())?
-        .into_iter()
-        .map(|f| (f.id, f.path))
-        .collect())
+/// Load file metadata only for the symbols in this response. Request scope
+/// reuses a single row for a path and its source hash.
+struct ResponseFiles<'a> {
+    store: &'a GraphStore,
+    rows: HashMap<i64, Option<FileRow>>,
+}
+
+impl<'a> ResponseFiles<'a> {
+    fn new(store: &'a GraphStore) -> Self {
+        Self {
+            store,
+            rows: HashMap::default(),
+        }
+    }
+
+    fn row(&mut self, id: i64) -> Result<Option<&FileRow>, String> {
+        use std::collections::hash_map::Entry;
+        let row = match self.rows.entry(id) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                entry.insert(self.store.file_by_id(id).map_err(|e| e.to_string())?)
+            }
+        };
+        Ok(row.as_ref())
+    }
+
+    fn path(&mut self, id: i64) -> Result<&str, String> {
+        Ok(self.row(id)?.map_or("", |row| row.path.as_str()))
+    }
+
+    fn symbol(&mut self, s: &SymbolRow) -> Result<Value, String> {
+        Ok(symbol_json(s, self.path(s.file_id)?))
+    }
 }
 
 /// Normalize a user-supplied file path to repo-relative form (strip root,
@@ -5564,13 +5586,13 @@ fn normalize_file_arg(root: &Path, file: &str) -> String {
     }
 }
 
-fn symbol_json(s: &SymbolRow, files: &HashMap<i64, String>) -> Value {
+fn symbol_json(s: &SymbolRow, path: &str) -> Value {
     json!({
         "uid": s.uid,
         "name": s.name,
         "qualified": s.qualified,
         "kind": s.kind.as_str(),
-        "path": files.get(&s.file_id).cloned().unwrap_or_default(),
+        "path": path,
         "start_line": s.start_line,
         "end_line": s.end_line,
         "sig": s.sig,
@@ -5583,17 +5605,19 @@ fn symbol_json(s: &SymbolRow, files: &HashMap<i64, String>) -> Value {
 )]
 #[cfg_attr(test, mutants::skip)] // no caller: a mutation here is unobservable by design
 fn edges_by_kind(
-    store: &GraphStore,
     edges: &[EdgeRow],
-    files: &HashMap<i64, String>,
+    files: &mut ResponseFiles<'_>,
     other_is_dst: bool,
 ) -> Result<Value, String> {
     let mut grouped: BTreeMap<&'static str, Vec<Value>> = BTreeMap::new();
     for e in edges {
         let other_id = if other_is_dst { e.dst_id } else { e.src_id };
-        let other = store.symbol_by_id(other_id).map_err(|e| e.to_string())?;
+        let other = files
+            .store
+            .symbol_by_id(other_id)
+            .map_err(|e| e.to_string())?;
         grouped.entry(e.kind.as_str()).or_default().push(json!({
-            "symbol": other.as_ref().map(|s| symbol_json(s, files)),
+            "symbol": other.as_ref().map(|s| files.symbol(s)).transpose()?,
             "tier": e.tier.as_str(),
             "site_line": e.site_line,
         }));
@@ -5605,9 +5629,8 @@ fn edges_by_kind(
 /// tier per edge, grouped by kind. Preserves relationship metadata without
 /// the full symbol JSON (no sig, no uid, no line range).
 fn compact_edges(
-    store: &GraphStore,
     edges: &[EdgeRow],
-    files: &HashMap<i64, String>,
+    files: &mut ResponseFiles<'_>,
     other_is_dst: bool,
     limit: usize,
 ) -> Result<Value, String> {
@@ -5618,9 +5641,12 @@ fn compact_edges(
             break;
         }
         let other_id = if other_is_dst { e.dst_id } else { e.src_id };
-        let other = store.symbol_by_id(other_id).map_err(|e| e.to_string())?;
+        let other = files
+            .store
+            .symbol_by_id(other_id)
+            .map_err(|e| e.to_string())?;
         let entry = if let Some(s) = &other {
-            let path = files.get(&s.file_id).cloned().unwrap_or_default();
+            let path = files.path(s.file_id)?.to_owned();
             if !seen.insert((
                 e.kind.as_str(),
                 s.name.clone(),
@@ -5659,17 +5685,13 @@ fn page_has_more(offset: usize, returned: usize, total: usize) -> bool {
 /// Failed/unavailable files are cached too, so neighbors never retry a bad read.
 fn validated_context_source<'a>(
     root: &Path,
-    store: &GraphStore,
-    file_id: i64,
-    files: &HashMap<i64, String>,
+    row: &FileRow,
     sources: &'a mut HashMap<i64, Option<String>>,
 ) -> Option<&'a str> {
     sources
-        .entry(file_id)
+        .entry(row.id)
         .or_insert_with(|| {
-            let path = files.get(&file_id)?;
-            let row = store.file_by_path(path).ok()??;
-            let file = open_regular_bounded(&root.join(path), MAX_FILE_BYTES).ok()?;
+            let file = open_regular_bounded(&root.join(&row.path), MAX_FILE_BYTES).ok()?;
             let mut bytes = Vec::new();
             file.take(MAX_FILE_BYTES.saturating_add(1))
                 .read_to_end(&mut bytes)
@@ -5687,17 +5709,16 @@ fn validated_context_source<'a>(
 fn context_item(
     source: &str,
     s: &SymbolRow,
-    files: &HashMap<i64, String>,
+    path: &str,
     max_snippet_bytes: usize,
     crux: &[(u32, String)],
 ) -> bridge::Item {
-    let path = files.get(&s.file_id).cloned().unwrap_or_default();
     let (snippet, snippet_cut) =
         read_snippet(source, s.start_line, s.end_line, 60, max_snippet_bytes);
     bridge::Item {
         name: s.name.clone(),
         kind: s.kind.as_str().to_string(),
-        path,
+        path: path.to_owned(),
         start_line: s.start_line,
         end_line: s.end_line,
         sig: s.sig.clone(),
@@ -8402,6 +8423,40 @@ mod tests {
         }
         let miss = resolve_symbol(&store, "Absent#run").err().unwrap();
         assert!(miss.contains("pixel find-symbol run"), "{miss}");
+    }
+
+    #[test]
+    fn symbol_pages_should_read_only_the_files_they_return() {
+        let (_scratch, root) = rename_root("sparse-page");
+        let mut svc = Service::open(&root).unwrap();
+        svc.ensure_graph().unwrap();
+        // This unrelated row cannot decode as a FileRow. It will trip a
+        // full table read even on a tiny graph, without a timing assertion.
+        svc.graph
+            .as_ref()
+            .unwrap()
+            .conn()
+            .execute(
+                "INSERT INTO files(path,blob_oid,lang) VALUES (x'ff', 'unused', 'rust')",
+                [],
+            )
+            .unwrap();
+        let incoming = svc.op_uses("loginUser", "callers", None).unwrap();
+        assert_eq!(incoming["symbol"]["path"], "login.ts");
+        assert_eq!(incoming["edges"][0]["symbol"]["path"], "caller.ts");
+        let outgoing = svc.op_uses("go", "callees", None).unwrap();
+        assert_eq!(outgoing["edges"][0]["symbol"]["path"], "login.ts");
+        assert_eq!(
+            svc.op_symbol("go").unwrap()["symbols"][0]["path"],
+            "caller.ts"
+        );
+        assert_eq!(
+            svc.op_skeleton("login.ts").unwrap()["symbols"][0]["path"],
+            "login.ts"
+        );
+        let context = svc.op_context("loginUser", None).unwrap();
+        assert_eq!(context["symbol"]["path"], "login.ts");
+        assert_eq!(context["context_items_loaded"], 2);
     }
 
     #[test]
@@ -12650,14 +12705,13 @@ mod context_crux_coordinate_tests {
         let dir = scratch.path().to_path_buf();
         let body = "pub fn check(flag: bool) -> i32 {\n    if flag {\n        return 1;\n    }\n    0\n}\n";
         let crux = vec![(2, "if flag {".to_owned()), (3, "return 1;".to_owned())];
-        let files = HashMap::from_iter([(1, "sample.rs".to_owned())]);
         for padding in [10, 20] {
             let source = format!("{}{body}", "// padding\n".repeat(padding));
             std::fs::write(dir.join("sample.rs"), &source).unwrap();
             let item = context_item(
                 &source,
                 &symbol(padding as u32 + 1, padding as u32 + 6),
-                &files,
+                "sample.rs",
                 4096,
                 &crux,
             );
@@ -12672,21 +12726,20 @@ mod context_crux_coordinate_tests {
 
     #[test]
     fn context_crux_rejects_zero_out_of_span_and_overflow_coordinates() {
-        let files = HashMap::default();
         let crux = vec![
             (0, "invalid".to_owned()),
             (2, "valid".to_owned()),
             (9, "outside".to_owned()),
         ];
-        let item = context_item("", &symbol(11, 16), &files, 0, &crux);
+        let item = context_item("", &symbol(11, 16), "sample.rs", 0, &crux);
         assert_eq!(item.crux, vec![(12, "valid".to_owned())]);
         assert!(
-            context_item("", &symbol(0, 6), &files, 0, &crux)
+            context_item("", &symbol(0, 6), "sample.rs", 0, &crux)
                 .crux
                 .is_empty()
         );
         assert!(
-            context_item("", &symbol(u32::MAX, u32::MAX), &files, 0, &crux)
+            context_item("", &symbol(u32::MAX, u32::MAX), "sample.rs", 0, &crux)
                 .crux
                 .is_empty()
         );
