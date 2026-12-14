@@ -177,12 +177,23 @@ Owners: [reconcile.rs](../crates/pixel-ops/src/reconcile.rs),
 | Integrated/ahead | Push requested, lease still valid | Pushed |
 | Lease rejected | Re-read remote once | Reclassified result; no blind second push |
 | Rewrite Started | Guards pass; backup ref saved | RefUpdateStarted before reset/commit |
-| RefUpdateStarted | Commit recorded | CommitObserved |
+| RefUpdateStarted | Recorded branch still at old tip | Compare-and-swap that branch to the base and save ORIG_HEAD |
+| RefUpdateStarted | Same branch at base | Run normal Git commit, verify branch, tip and sole parent before CommitObserved |
+| RefUpdateStarted | Commit failed | Restore the named branch only from the expected base. Report RECOVERY_CONFLICT if restoration fails |
+| RefUpdateStarted | Branch or tip drift | Refuse further live changes and retain the journal and backup |
 | RefUpdateStarted | Retry | Require recorded branch and pre/reset HEAD; compare-and-swap that named ref, otherwise retain evidence and refuse |
-| CommitObserved | Optional leased push | PushStarted then Terminal |
+| CommitObserved | Optional leased push | PushStarted then Terminal using recorded squash OID and full destination ref |
 | PushStarted | Retry | Ambiguity rather than force-push |
 
-Default-branch/published-history protection, expected HEAD, clean index and
+[#1574](https://github.com/Pixel-CLI/pixel/issues/1574) covers the live
+window. At `c6bd63e1`, commit failure could unconditionally rewind a later
+commit and report success even if rollback failed. The `live_squash` cases
+in [rewrite_matrix.rs](../crates/pixel-ops/tests/all/rewrite_matrix.rs)
+exercise drift, retries, failed rollback and leased dispatch. Git commit
+still runs with normal hooks. Checks around it cannot serialize an
+independent Git client for the whole operation.
+
+Default-branch/published-history protection, expected HEAD and
 backup refs constrain rewrite. Reconcile's conflict marker is diagnostic, not the
 source of truth for Git's merge/rebase state. Empty request IDs get fresh UUIDs,
 so only explicit stable IDs support replay. M1 applies to rewrite recovery.
