@@ -76,6 +76,17 @@ fn completion_requires_actual_current_receipts_and_review() {
         .update(&task.task_id, task.revision, "finish", Action::Finish)
         .unwrap();
     assert_eq!(task.phase, Phase::Complete);
+    assert!(matches!(
+        store.update(&task.task_id, task.revision, "late", Action::Cancel),
+        Err(Error::Blocked(_))
+    ));
+    assert_eq!(store.status(&task.task_id).unwrap(), task);
+    assert_eq!(
+        store
+            .update(&task.task_id, task.revision - 1, "finish", Action::Finish)
+            .unwrap(),
+        task
+    );
     fs::write(directory.path().join("source.txt"), "wrong\n").unwrap();
     assert!(!store.decision(&task.task_id, Gate::Finish).unwrap().allowed);
 }
@@ -1655,4 +1666,78 @@ fn finish_rehashes_source_instead_of_trusting_a_damaged_digest_cache() {
     assert_eq!(input.task_id, task.task_id);
     assert_eq!(input.receipts[0].outcome, CheckOutcome::Passed);
     assert!(pixel_task::policy::decide(&input, Gate::Finish, Some(&source_id)).allowed);
+}
+
+#[test]
+fn pending_verification_owns_its_request_even_across_cancellation() {
+    let directory = repo();
+    let store = Store::open(directory.path()).unwrap();
+    // Keep the real check alive until another client has cancelled the task.
+    let barrier = tempfile::tempdir().unwrap();
+    let release = barrier.path().join("release");
+    let mut checks = contract(r#": > "$1.started"; while [ ! -f "$1" ]; do sleep 0.02; done"#);
+    checks.checks[0].timeout_ms = 15000;
+    checks.checks[0]
+        .argv
+        .extend(["sh".into(), release.to_str().unwrap().into()]);
+    let task = store.begin(checks, "pi", None, "begin").unwrap();
+    let prepared = store
+        .update(
+            &task.task_id,
+            task.revision,
+            "prepare",
+            Action::Prepare {
+                observations: observations(),
+            },
+        )
+        .unwrap();
+    let id = &prepared.task_id;
+    let other = Store::open(directory.path()).unwrap();
+    let (collision, retry, cancelled, finished) = std::thread::scope(|scope| {
+        let handle = scope.spawn(|| store.verify(id, &[], "verify"));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !release.with_extension("started").exists() {
+            assert!(std::time::Instant::now() < deadline && !handle.is_finished());
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let running = other.status(id).unwrap();
+        assert_eq!(running.running.as_ref().unwrap().request_id, "verify");
+        let collision = other.update(id, running.revision, "verify", Action::Edited);
+        let cancelled = other.update(id, running.revision, "cancel", Action::Cancel);
+        let retry = other.update(id, running.revision + 1, "verify", Action::Cancel);
+        fs::write(&release, "").unwrap();
+        (collision, retry, cancelled, handle.join().unwrap().unwrap())
+    });
+    for result in [collision, retry] {
+        assert!(
+            matches!(&result, Err(Error::Idempotency(key)) if key == "verify"),
+            "{result:?}"
+        );
+    }
+    let cancelled = cancelled.unwrap();
+    assert_eq!(cancelled.phase, Phase::Cancelled);
+    assert_eq!(
+        store
+            .update(id, cancelled.revision - 1, "cancel", Action::Cancel)
+            .unwrap(),
+        cancelled
+    );
+    assert_eq!(finished.phase, Phase::Cancelled);
+    assert!(finished.running.is_none());
+    assert_eq!(finished.receipts[0].outcome, CheckOutcome::Passed);
+    assert_eq!(store.verify(id, &[], "verify").unwrap(), finished);
+    assert!(matches!(
+        other.update(id, finished.revision, "later", Action::Cancel),
+        Err(Error::Blocked(_))
+    ));
+    assert_eq!(store.status(id).unwrap(), finished);
+    assert_eq!(
+        store
+            .events(id)
+            .unwrap()
+            .iter()
+            .filter(|e| e.id == "verify")
+            .count(),
+        1
+    );
 }

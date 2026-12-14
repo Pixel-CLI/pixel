@@ -217,12 +217,18 @@ rather than persisting that phase. Running lease is an independent dimension.
 | Active run | Child finishes/fails/times out/source changes | Receipts; Reviewing unless Cancelled |
 | Nonterminal | Review of current prepared source | Reviewing + source/contract-bound receipt |
 | Eligible | Finish gate passes | Complete |
-| Any | Cancel | Cancelled; active lease remains until completion/recovery |
+| Nonterminal | Cancel with a distinct ID | Cancelled; active lease remains until completion/recovery |
 | Interrupted run | Owner dead; child recovery safe | Incomplete (or retain Cancelled), clear lease |
 | Nonterminal | Bounded correction | Same phase; increment continuation/repeat budget |
 
 Updates serialize under task lock, compare revision and deduplicate request/input.
-Verification runs outside the transaction; finalization rechecks run identity.
+Verification runs outside the transaction. The start event uses `run:<uuid>`.
+Its durable running marker reserves the client ID for finalization, even after
+cancellation. Finalization rechecks run identity. Recovery releases the
+reservation if the run was interrupted. Matching retries replay the original
+result before revision and terminal checks. See [#1577](https://github.com/Pixel-CLI/pixel/issues/1577)
+and the `pending_verification` and `completion_requires_actual` regressions
+in [core.rs](../crates/pixel-task/tests/all/core.rs).
 Finish requires fresh source, required passing receipts, acceptance criteria and
 review according to contract. Claims are not evidence. Editing/Prepare during a
 run can change phase, but the independent running marker still denies admission;

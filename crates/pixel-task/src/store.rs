@@ -510,6 +510,15 @@ impl Store {
             || self.legacy(task_id),
             |last| self.hydrate(last.task.clone()),
         )?;
+        // The start event uses a run ID. Its client ID belongs to the
+        // pending finish event, even after a concurrent phase change.
+        if task
+            .running
+            .as_ref()
+            .is_some_and(|run| run.request_id == request_id)
+        {
+            return Err(Error::Idempotency(request_id.into()));
+        }
         if task.revision != expected_revision {
             return Err(Error::Conflict {
                 expected: expected_revision,
@@ -596,6 +605,7 @@ impl Store {
                 "completed"
             }
             Action::Cancel => {
+                nonterminal(&task)?;
                 task.phase = Phase::Cancelled;
                 "cancelled"
             }
