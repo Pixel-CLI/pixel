@@ -710,19 +710,22 @@ fn weak_filename_matches<'a>(
         return Ok((Vec::new(), false));
     }
     let mut matches = Vec::new();
-    let mut files = store.files()?;
-    files.sort_by(|a, b| a.path.cmp(&b.path));
-    for file in files {
-        let stem = file
-            .path
+    // The unique path index already orders UTF-8 bytes like Rust's str.
+    // Stream its (rowid, path) pairs so the candidate cap can stop the scan.
+    let mut statement = store
+        .conn()
+        .prepare("SELECT id, path FROM files ORDER BY path")?;
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        let path: String = row.get(1)?;
+        let stem = path
             .rsplit('/')
             .next()
-            .unwrap_or(&file.path)
+            .unwrap_or(&path)
             .split('.')
             .next()
-            .unwrap_or_default()
-            .to_string();
-        let components = symbol_words(&stem);
+            .unwrap_or_default();
+        let components = symbol_words(stem);
         let overlap: Vec<&str> = qwords
             .iter()
             .filter(|word| components.contains(word))
@@ -735,16 +738,16 @@ fn weak_filename_matches<'a>(
             + overlap.len() as f64 / qwords.len() as f64 * SCORE_OVERLAP_SPAN
             + FILENAME_COMPONENT_BONUS)
             .min(SCORE_SUBSTRING);
-        let id = u64::MAX - file.id as u64;
+        let id = u64::MAX - row.get::<_, i64>(0)? as u64;
         matches.push((
             id,
             ConceptMatch {
-                path: file.path,
                 start_line: 0,
                 end_line: 0,
                 kind: ConceptKind::String,
                 raw: format!("filename: {stem}"),
-                norm: stem,
+                norm: stem.to_owned(),
+                path,
                 detail: String::new(),
                 owner: None,
                 symbol_kind: None,
@@ -1944,6 +1947,32 @@ mod tests {
                 .any(|reason| reason.contains("filename component")),
             "filename evidence must be explicit: {out:?}"
         );
+    }
+
+    #[test]
+    fn filename_fallback_should_stop_decoding_at_the_cap_in_path_order() {
+        let mut store = store();
+        // Insert in reverse order, with unrelated files that cannot consume
+        // the candidate cap. A BLOB sorts after text and fails path decoding
+        // if the fallback eagerly materializes rows beyond the last hit.
+        add_file(&mut store, "a/other.rs");
+        for i in (0..=FILENAME_CANDIDATE_CAP).rev() {
+            add_file(&mut store, &format!("src/{i:04}_impact.rs"));
+        }
+        store
+            .conn()
+            .execute(
+                "INSERT INTO files(path,blob_oid,lang) VALUES (x'ff', 'unused', 'rust')",
+                [],
+            )
+            .unwrap();
+        let (hits, capped) = weak_filename_matches(&store, "impact trace", []).unwrap();
+        assert!(capped);
+        let paths: Vec<_> = hits.iter().map(|(_, hit)| hit.path.as_str()).collect();
+        let expected: Vec<_> = (0..FILENAME_CANDIDATE_CAP)
+            .map(|i| format!("src/{i:04}_impact.rs"))
+            .collect();
+        assert_eq!(paths, expected);
     }
 
     #[test]
