@@ -39,6 +39,23 @@ fn signature(block: &str) -> Option<&str> {
     })
 }
 
+/// A history row starts with a short object ID and ISO date. Preserve
+/// only those fields, never subjects, patch text or historical line numbers
+/// that could be mistaken for locations in the current checkout.
+fn history_pointer(line: &str) -> Option<String> {
+    let (sha, rest) = line.split_once(' ')?;
+    let date = rest.split(' ').next()?;
+    if !(7..=64).contains(&sha.len()) || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let dated = date.len() == 10
+        && date.bytes().enumerate().all(|(i, b)| match i {
+            4 | 7 => b == b'-',
+            _ => b.is_ascii_digit(),
+        });
+    dated.then(|| format!("commit {sha} {date}"))
+}
+
 pub(super) fn project(
     text: &str,
     stale: Option<&str>,
@@ -95,6 +112,15 @@ pub(super) fn project(
         }
     }
     if out.len() == initial {
+        for block in text.split("\n### ").skip(1) {
+            if block.starts_with("history — commits matching ") {
+                for pointer in block.lines().skip(1).filter_map(history_pointer) {
+                    push(&mut out, &pointer);
+                }
+            }
+        }
+    }
+    if out.len() == initial {
         return (None, paths);
     }
     out.push('\n');
@@ -106,6 +132,28 @@ pub(super) fn project(
 mod tests {
     use super::*;
     use crate::execution_brief::chain::STALENESS_LINE;
+
+    #[test]
+    fn history_only_briefs_should_point_to_commits_without_claiming_current_lines() {
+        let text = format!(
+            "{BRIEF_TAG}\n### history — commits matching login\n0123abcdef 2025-12-03 fix login\n  changed src/a.rs:12 +1 -1\nnot-a-sha 2025-01-02 message\nabcdef1 bad-date message\nabcdef2 2024-02-01 subject\n### patch\nabcdef3 2024-02-02 ignore"
+        );
+        let (brief, paths) = project(&text, None, &[]);
+        assert_eq!(
+            brief.unwrap(),
+            format!(
+                "{BRIEF_TAG}\n{NOTICE}\ncommit 0123abcdef 2025-12-03\ncommit abcdef2 2024-02-01\n{SKILL_LINE}"
+            )
+        );
+        assert!(paths.is_empty());
+        let long = format!(
+            "{BRIEF_TAG}\n### history — commits matching x\n{}",
+            "abcdef1 2024-01-01 message\n".repeat(150)
+        );
+        let brief = project(&long, None, &[]).0.unwrap();
+        assert!(brief.len() <= BRIEF_BYTES);
+        assert!(brief.ends_with(&format!("commit abcdef1 2024-01-01\n{SKILL_LINE}")));
+    }
 
     #[test]
     fn definitions_should_survive_a_probe_filling_the_budget_and_a_stale_warning() {
