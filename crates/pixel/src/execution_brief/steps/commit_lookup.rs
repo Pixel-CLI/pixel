@@ -282,7 +282,7 @@ pub(super) fn quoted(prompt: &str) -> Vec<String> {
 pub(super) fn by_subject(ctx: &Ctx, prompt: &str) -> Vec<(String, String)> {
     let Some(log) = git_within(
         ctx,
-        &["log", "-n", LOG_LIMIT, "--format=%H\t%h %as %s"],
+        &["log", "-n", LOG_LIMIT, "--format=%H\t%s"],
         Some(SUBJECT_TIME),
         SUBJECT_BYTES,
     ) else {
@@ -291,7 +291,7 @@ pub(super) fn by_subject(ctx: &Ctx, prompt: &str) -> Vec<(String, String)> {
     let records: Vec<(&str, &str)> = log.lines().filter_map(|row| row.split_once('\t')).collect();
     let corpus: Vec<BTreeSet<String>> = records
         .iter()
-        .map(|(_, line)| subject_words(subject_of(line)).into_iter().collect())
+        .map(|(_, line)| subject_words(line).into_iter().collect())
         .collect();
     let mut counts: HashMap<&str, usize> = HashMap::new();
     for word in corpus.iter().flatten() {
@@ -315,7 +315,7 @@ pub(super) fn by_subject(ctx: &Ctx, prompt: &str) -> Vec<(String, String)> {
         if shared.len() < SUBJECT_SHARED_MIN {
             continue;
         }
-        let subject = subject_of(record.1).to_lowercase();
+        let subject = record.1.to_lowercase();
         let seq: Vec<&str> = runs(&subject, |ch| {
             ch.is_ascii_lowercase() || ch.is_ascii_digit()
         })
@@ -350,10 +350,34 @@ pub(super) fn by_subject(ctx: &Ctx, prompt: &str) -> Vec<(String, String)> {
             .then(b.1.cmp(&a.1))
             .then(a.2.cmp(&b.2))
     });
-    ranked
+    // Git resolves each %h against the object store. Pay that cost for
+    // the winners only, keeping Git's collision handling and abbreviation
+    // settings. --no-walk=unsorted preserves score order across dates.
+    let winners: Vec<_> = ranked
         .into_iter()
         .take(SUBJECT_CANDIDATES)
-        .map(|(_, _, _, (sha, line))| ((*sha).to_owned(), (*line).to_owned()))
+        .map(|(_, _, _, (sha, _))| *sha)
+        .collect();
+    render_subjects(ctx, &winners)
+}
+
+fn render_subjects(ctx: &Ctx, winners: &[&str]) -> Vec<(String, String)> {
+    if winners.is_empty()
+        || winners.iter().any(|id| {
+            !matches!(id.len(), 40 | 64) || !id.bytes().all(|byte| byte.is_ascii_hexdigit())
+        })
+    {
+        return Vec::new();
+    }
+    let mut args = vec!["log", "--no-walk=unsorted", "--format=%H\t%h %as %s"];
+    args.extend_from_slice(winners);
+    args.push("--");
+    let Some(log) = git_within(ctx, &args, None, SUBJECT_BYTES) else {
+        return Vec::new();
+    };
+    log.lines()
+        .filter_map(|line| line.split_once('\t'))
+        .map(|(sha, line)| (sha.to_owned(), line.to_owned()))
         .collect()
 }
 
