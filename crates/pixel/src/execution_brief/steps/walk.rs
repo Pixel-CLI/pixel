@@ -210,22 +210,31 @@ impl<'a, 'b> Walk<'a, 'b> {
         Some(hits)
     }
 
-    /// `rg -c -i -F needle`, summed: the lines that hold `needle` (lowercase) in any case.
-    pub(super) fn count_ci(&mut self, exts: &[&str], needle: &str) -> Option<usize> {
-        let mut total = 0;
+    /// Count matching lines for every lowercase literal in a single walk.
+    pub(super) fn count_ci(&mut self, exts: &[&str], needles: &[String]) -> Option<Vec<usize>> {
+        let mut totals = vec![0; needles.len()];
+        // Negative filter only. A single regex match cannot credit overlapping
+        // terms, and each term counts at most once per line. If compilation
+        // exceeds the regex size limit, keep the same literal comparisons.
+        let alternatives: Vec<_> = needles.iter().map(|s| regex::escape(s)).collect();
+        let any = regex::Regex::new(&alternatives.join("|")).ok();
         for path in self.files(exts)? {
             if self.ctx.timed_out() {
                 return None;
             }
-            if let Some(doc) = self.doc(&path) {
-                total += doc
-                    .lower()
-                    .iter()
-                    .filter(|row| row.contains(needle))
-                    .count();
+            let Some(doc) = self.doc(&path) else {
+                continue;
+            };
+            for row in doc.lower() {
+                if any.as_ref().is_some_and(|pattern| !pattern.is_match(row)) {
+                    continue;
+                }
+                for (count, needle) in totals.iter_mut().zip(needles) {
+                    *count += usize::from(row.contains(needle));
+                }
             }
         }
-        Some(total)
+        Some(totals)
     }
 
     /// `rg -l`: the first `limit` files with a line that `matches`.
@@ -257,6 +266,27 @@ impl<'a, 'b> Walk<'a, 'b> {
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn counts_should_include_overlapping_literals_once_per_line_even_without_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, text) in [
+            ("a.js", "Payload payload PAY\nPAY\r\nÉchec a.b\n"),
+            ("b.json", "payload axb\n"),
+            ("c.js", "payload\0binary"),
+            ("d.md", "payload"),
+        ] {
+            std::fs::write(dir.path().join(name), text).unwrap();
+        }
+        let ctx = Ctx::new(dir.path(), "", "", Instant::now() + Duration::from_secs(5));
+        let mut walk = Walk::new(&ctx);
+        walk.cache_cap = 0;
+        let needles = ["pay", "payload", "load", "échec", "a.b", "absent"].map(str::to_owned);
+        assert_eq!(
+            walk.count_ci(&[".js", ".json"], &needles),
+            Some(vec![3, 2, 2, 1, 1, 0])
+        );
+    }
 
     #[test]
     fn the_byte_limits_are_16_64_and_96_mebibytes() {
