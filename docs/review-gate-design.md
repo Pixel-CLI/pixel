@@ -102,7 +102,9 @@ HIGH/CRITICAL → MEDIUM, a SUGGESTION that no edit of the change can clear),
 `uncovered-change` (a changed range maps to no symbol; LOW for a non-text
 change, MEDIUM otherwise), `unanchored-symbol` (a deleted symbol with no
 anchor in the current graph → HIGH), and `unresolved-callers-lower-bound`
-(the `detect` envelope note's `"lower bound:"` marker → MEDIUM). Findings are
+(`detect` reports unresolved same-name sites → MEDIUM). The review also
+records their count in `caps`. This keeps the daemon's `epistemics.lower_bound`
+and warning in sync even if the finding falls outside the page. Findings are
 sorted CRITICAL-first and truncated at `MAX_FINDINGS = 200`; the truncation
 is a cap, named, never silent.
 

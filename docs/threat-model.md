@@ -1061,6 +1061,9 @@ retention remain those described below.
   Pixel mutation.
 - **Mitigation**: `actions.jsonl` records each invocation; `pixel-ops`
   journals each guarded mutation under `~/.local/state/pixel/journals/`.
+  Push dispatch uses a pinned object and full ref. Recovery confirms
+  that pair at the recorded push endpoint, storing only its digest to
+  avoid copying URL credentials into the journal.
   Journal admission and recovery hold the repository lock. A persistent
   `locks/<hash>.guard` OS lock serializes directory-owner recovery; its inode
   is never unlinked, and live legacy directory owners remain respected.
