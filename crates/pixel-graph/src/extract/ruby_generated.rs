@@ -52,9 +52,9 @@ impl Visibility {
         }
     }
 
-    /// An accessor's signature with this visibility: `private attr_reader
+    /// A method or accessor's signature with this visibility: `private attr_reader
     /// :a`, or the declaration alone when public.
-    fn sign(self, declaration: &str) -> String {
+    pub(super) fn sign(self, declaration: &str) -> String {
         match self {
             Self::Public => declaration.to_string(),
             Self::Private => format!("private {declaration}"),
@@ -206,7 +206,10 @@ pub(super) fn walk_alias_keyword(w: &mut Walker, node: Node, defs: RubyDefs) {
 /// The visibility of a receiver-less `private`/`protected`/`public` call
 /// whose argument `call` is: `private attr_reader :a` makes `a` private
 /// whatever the section says.
-fn inline_visibility<'tree>(w: &Walker, call: Node<'tree>) -> Option<(Node<'tree>, Visibility)> {
+pub(super) fn inline_visibility<'tree>(
+    w: &Walker,
+    call: Node<'tree>,
+) -> Option<(Node<'tree>, Visibility)> {
     let wrapper = call
         .parent()
         .filter(|p| p.kind() == "argument_list")?
@@ -216,6 +219,16 @@ fn inline_visibility<'tree>(w: &Walker, call: Node<'tree>) -> Option<(Node<'tree
     }
     let visibility = Visibility::from_word(&field_text(w, wrapper, "method")?)?;
     Some((wrapper, visibility))
+}
+
+/// A section boundary or named modifier can lie outside the declaration.
+pub(crate) fn visibility_changed(old: &str, new: &str) -> bool {
+    let visibility = |sig: &str| {
+        sig.split_whitespace()
+            .next()
+            .and_then(Visibility::from_word)
+    };
+    visibility(old) != visibility(new)
 }
 
 /// A direct class or module body statement has no surrounding guard.
@@ -230,9 +243,7 @@ fn standalone_declaration(node: Node) -> bool {
 }
 
 /// `private :a, :b` (or `protected`, `public`) in an owner body: Ruby sets
-/// the visibility of the methods already defined under those names, so the
-/// accessors among them take it into their signature. A name defined by a
-/// `def` keeps its signature: visibility in `def` signatures is #1549's.
+/// the visibility of methods already defined under those names.
 pub(super) fn walk_visibility_call(w: &mut Walker, call: Node, method: &str, defs: RubyDefs) {
     let Some(visibility) = Visibility::from_word(method) else {
         return;
@@ -266,7 +277,8 @@ pub(super) fn walk_visibility_call(w: &mut Walker, call: Node, method: &str, def
             .strip_prefix("private ")
             .or_else(|| symbol.sig.strip_prefix("protected "))
             .unwrap_or(&symbol.sig);
-        if declaration.starts_with("attr_reader ")
+        if declaration.split_whitespace().next() == Some("def")
+            || declaration.starts_with("attr_reader ")
             || declaration.starts_with("attr_writer ")
             || declaration.starts_with("attr_accessor ")
         {
@@ -364,11 +376,21 @@ fn delegate(w: &Walker, args: Node, separator: char) -> Option<Generated> {
         Prefix::Target => format!("{}_", target.clone()?),
         Prefix::Custom(custom) => format!("{custom}_"),
     };
-    let names = positional(args)
-        .into_iter()
-        .filter_map(|arg| literal_name(w, arg))
+    let methods = positional(args);
+    let literals: Vec<_> = methods
+        .iter()
+        .filter_map(|&arg| literal_name(w, arg))
+        .collect();
+    let names = literals
+        .iter()
         .map(|name| format!("{prefix}{name}"))
         .collect();
+    // Never use a partial or truncated signature as proof of equality.
+    let sigs = if literals.len() == methods.len() {
+        delegate_signatures(w, args, &literals).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     let forwards_to = target
         .filter(|t| is_method_name(t) && t != "class")
         .map(|t| (DELEGATE_REFERENCE, t));
@@ -376,8 +398,62 @@ fn delegate(w: &Walker, args: Node, separator: char) -> Option<Generated> {
         names,
         separator,
         forwards_to,
-        sigs: Vec::new(),
+        sigs,
     })
+}
+
+/// Keep literal options from every line in a stable order. Shorthand,
+/// splats and computed values retain the conservative first-line fallback.
+fn delegate_signatures(w: &Walker, args: Node, methods: &[String]) -> Option<Vec<String>> {
+    if args.has_error() {
+        return None;
+    }
+    let mut options = std::collections::BTreeMap::new();
+    for pair in each_child(args).into_iter().filter(Node::is_named) {
+        match pair.kind() {
+            "comment" | "simple_symbol" | "string" | "delimited_symbol" => continue,
+            "pair" => {}
+            _ => return None,
+        }
+        let key = field_text(w, pair, "key")?;
+        let key = key.trim_matches(':');
+        let value = pair.child_by_field_name("value")?;
+        if !matches!(key, "to" | "prefix" | "allow_nil" | "private")
+            || !(matches!(value.kind(), "true" | "false" | "nil")
+                || literal_name(w, value).is_some())
+        {
+            return None;
+        }
+        let raw = w.text(value);
+        if raw.contains(char::is_whitespace) || options.insert(key.to_owned(), raw).is_some() {
+            return None;
+        }
+    }
+    let suffix = options
+        .into_iter()
+        .map(|(key, value)| format!(", {key}: {value}"))
+        .collect::<String>();
+    if suffix.len() > super::SIG_CAP {
+        return None;
+    }
+    methods
+        .iter()
+        .map(|method| {
+            if method.contains([',', '#', '.']) || method.contains(char::is_whitespace) {
+                return None;
+            }
+            let sig = format!("delegate :{method}{suffix}");
+            (sig.len() <= super::SIG_CAP).then_some(sig)
+        })
+        .collect()
+}
+
+/// The original method name survives a change of prefix. Only complete
+/// signatures produced above have this format.
+pub(crate) fn delegated_name(sig: &str) -> Option<&str> {
+    sig.strip_prefix("delegate :")?
+        .split_once(", ")
+        .map(|(name, _)| name)
 }
 
 enum Prefix {

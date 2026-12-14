@@ -445,20 +445,36 @@ fn base_blob(runner: &GitRunner, base_ref: Option<&str>, rel: &str) -> Option<Ve
     }
 }
 
-/// Keep the first ranges in report order and count the rest without
-/// allocating their paths.
+/// Retain the first range per path, then the earliest extra ranges that
+/// fit. Both the sample and its bookkeeping stay bounded by the cap.
 #[derive(Default)]
 struct UncoveredRanges {
     entries: Vec<UncoveredChange>,
+    extra_indices: Vec<usize>,
     total: usize,
 }
 
 impl UncoveredRanges {
-    fn record(&mut self, entry: impl FnOnce() -> UncoveredChange) {
+    fn record(&mut self, path: &str, entry: impl FnOnce(String) -> UncoveredChange) {
         self.total += 1;
-        if self.entries.len() < UNCOVERED_CAP {
-            self.entries.push(entry());
+        let full = self.entries.len() == UNCOVERED_CAP;
+        if full && self.extra_indices.is_empty() {
+            return;
         }
+        // Hunks of the same path normally arrive together.
+        let represented = self.entries.iter().rev().any(|e| e.path == path);
+        if full {
+            if represented {
+                return;
+            }
+            // Evict the last extra so earlier indices and diff order hold.
+            if let Some(index) = self.extra_indices.pop() {
+                self.entries.remove(index);
+            }
+        } else if represented {
+            self.extra_indices.push(self.entries.len());
+        }
+        self.entries.push(entry(path.to_owned()));
     }
 
     fn truncated_total(&self) -> Option<usize> {
@@ -544,8 +560,8 @@ fn scan_uncovered<'diff>(
 
     for fd in file_diffs {
         if !fd.text {
-            changes.record(|| UncoveredChange {
-                path: fd.path.clone(),
+            changes.record(&fd.path, |path| UncoveredChange {
+                path,
                 motif: UncoveredMotif::NonTextChange,
                 old_lines: None,
                 new_lines: None,
@@ -564,8 +580,8 @@ fn scan_uncovered<'diff>(
                         .collect();
                     for &(start, end) in &fd.added_ranges {
                         for (a, b) in residues(start, end, &spans) {
-                            changes.record(|| UncoveredChange {
-                                path: fd.path.clone(),
+                            changes.record(&fd.path, |path| UncoveredChange {
+                                path,
                                 motif: UncoveredMotif::OutsideSymbol,
                                 old_lines: None,
                                 new_lines: Some([a, b]),
@@ -576,8 +592,8 @@ fn scan_uncovered<'diff>(
                 None => {
                     let motif = absent_motif(root, &fd.path, cap_hit);
                     for &(start, end) in &fd.added_ranges {
-                        changes.record(|| UncoveredChange {
-                            path: fd.path.clone(),
+                        changes.record(&fd.path, |path| UncoveredChange {
+                            path,
                             motif,
                             old_lines: None,
                             new_lines: Some([start, end]),
@@ -593,8 +609,8 @@ fn scan_uncovered<'diff>(
         }
         let unexamined = |changes: &mut UncoveredRanges, motif| {
             for &(start, end) in &fd.old_ranges {
-                changes.record(|| UncoveredChange {
-                    path: fd.old_path.clone(),
+                changes.record(&fd.old_path, |path| UncoveredChange {
+                    path,
                     motif,
                     old_lines: Some([start, end]),
                     new_lines: None,
@@ -633,8 +649,8 @@ fn scan_uncovered<'diff>(
                 .filter(|(s, _)| overlaps(&[(s.start_line, s.end_line)], start, end))
                 .collect();
             if hits.is_empty() {
-                changes.record(|| UncoveredChange {
-                    path: fd.old_path.clone(),
+                changes.record(&fd.old_path, |path| UncoveredChange {
+                    path,
                     motif: UncoveredMotif::OutsideSymbol,
                     old_lines: Some([start, end]),
                     new_lines: None,
@@ -691,29 +707,158 @@ fn symbol_key(qualified: &str, kind: &str) -> String {
     format!("{qualified}#{kind}")
 }
 
-/// The base side's symbols of `old_path`, keyed by [`symbol_key`] to their
-/// signature and whether that signature is their whole definition
-/// (`RawSymbol::sig_is_definition`); `None` when the blob cannot be read or
-/// parsed.
+struct BaseSymbols {
+    signatures: HashMap<String, (String, bool)>,
+    containers: HashMap<String, Container>,
+}
+
+#[derive(Default)]
+struct Container {
+    members: Vec<String>,
+    own_edit: bool,
+}
+
+/// Attribute each side of the diff in its own coordinates. A class owns
+/// its header and mixins, but a hunk wholly within an existing method
+/// belongs to the method. Only direct children determine membership.
+fn containers<'a>(
+    symbols: impl Iterator<Item = (&'a str, crate::store::SymbolKind, u32, u32)>,
+    ranges: &[(u32, u32)],
+) -> HashMap<String, Container> {
+    use crate::store::SymbolKind::{Class, Function, Method, Module, Script};
+    use std::cmp::Reverse;
+
+    let mut spans: Vec<_> = symbols.collect();
+    spans.sort_by_key(|&(_, kind, start, end)| (start, Reverse(end), kind != Script));
+    let mut owners: Vec<(usize, u32)> = Vec::new();
+    let mut members = HashMap::<usize, Vec<usize>>::default();
+    for (i, &(_, kind, start, end)) in spans.iter().enumerate() {
+        while owners.last().is_some_and(|&(owner, limit)| {
+            limit < end || (limit == end && spans[owner].2 == start && spans[owner].1 != Script)
+        }) {
+            owners.pop();
+        }
+        if let Some(&(parent, _)) = owners.last()
+            && let Some(children) = members.get_mut(&parent)
+        {
+            children.push(i);
+        }
+        if matches!(kind, Class | Module | Script) {
+            members.entry(i).or_default();
+        }
+        // A function added inside a method is not a class member.
+        if matches!(kind, Class | Module | Script | Method | Function) {
+            owners.push((i, end));
+        }
+    }
+
+    let mut result = HashMap::<String, Container>::default();
+    for (i, children) in members {
+        let (name, kind, start, end) = spans[i];
+        let container = result.entry(symbol_key(name, kind.as_str())).or_default();
+        let mut covered = Vec::new();
+        for index in children {
+            let (child, child_kind, first, last) = spans[index];
+            container
+                .members
+                .push(symbol_key(child, child_kind.as_str()));
+            covered.push((first, last));
+        }
+        container.own_edit |= residues(start, end, &covered)
+            .into_iter()
+            .any(|(a, b)| overlaps(ranges, a, b));
+    }
+    for container in result.values_mut() {
+        container.members.sort_unstable();
+    }
+    result
+}
+
+/// Base signatures and direct membership, captured in one extraction.
 fn base_signatures(
     runner: &GitRunner,
     base_ref: Option<&str>,
-    old_path: &str,
-) -> Option<HashMap<String, (String, bool)>> {
-    let content = base_blob(runner, base_ref, old_path)?;
-    let extraction = extract_file(old_path, &content)?;
-    Some(
+    fd: &FileDiff,
+) -> Option<BaseSymbols> {
+    let content = base_blob(runner, base_ref, &fd.old_path)?;
+    let extraction = extract_file(&fd.old_path, &content)?;
+    let containers = containers(
         extraction
             .symbols
-            .into_iter()
-            .map(|s| {
-                (
-                    symbol_key(&s.qualified, s.kind.as_str()),
-                    (s.sig, s.sig_is_definition),
-                )
-            })
-            .collect(),
-    )
+            .iter()
+            .map(|s| (s.qualified.as_str(), s.kind, s.start_line, s.end_line)),
+        &fd.old_ranges,
+    );
+    let signatures = extraction
+        .symbols
+        .into_iter()
+        .map(|s| {
+            (
+                symbol_key(&s.qualified, s.kind.as_str()),
+                (s.sig, s.sig_is_definition),
+            )
+        })
+        .collect();
+    Some(BaseSymbols {
+        signatures,
+        containers,
+    })
+}
+
+/// A prefix change renames the exported method. Compare the new signature
+/// to the missing one only for a one-to-one match on owner and original
+/// method. The independent unanchored scan still reports the old UID.
+fn pair_renamed_delegates(
+    base: &mut HashMap<String, (String, bool)>,
+    symbols: &[SymbolRow],
+    complete: &HashSet<i64>,
+) {
+    use crate::extract::ruby_generated::delegated_name;
+
+    let mut added = HashMap::<_, Vec<String>>::default();
+    for s in symbols.iter().filter(|s| complete.contains(&s.id)) {
+        let Some(name) = delegated_name(&s.sig) else {
+            continue;
+        };
+        let key = symbol_key(&s.qualified, s.kind.as_str());
+        if !base.contains_key(&key)
+            && let Some(i) = s.qualified.rfind(['#', '.'])
+        {
+            added
+                .entry(format!("{}{name}", &s.qualified[..=i]))
+                .or_default()
+                .push(key);
+        }
+    }
+    if added.is_empty() {
+        return;
+    }
+    let current: HashSet<_> = symbols
+        .iter()
+        .map(|s| symbol_key(&s.qualified, s.kind.as_str()))
+        .collect();
+    let mut removed = HashMap::<_, Vec<String>>::default();
+    for (key, (sig, full)) in base.iter() {
+        if *full
+            && !current.contains(key)
+            && let Some(name) = delegated_name(sig)
+            && let Some(q) = key.strip_suffix("#method")
+            && let Some(i) = q.rfind(['#', '.'])
+        {
+            removed
+                .entry(format!("{}{name}", &q[..=i]))
+                .or_default()
+                .push(key.clone());
+        }
+    }
+    for (identity, keys) in added {
+        if let [new] = keys.as_slice()
+            && let Some([old]) = removed.get(&identity).map(Vec::as_slice)
+            && let Some(previous) = base.remove(old)
+        {
+            base.insert(new.clone(), previous);
+        }
+    }
 }
 
 /// How a symbol the diff touched changed: `(change, change_basis,
@@ -889,16 +1034,15 @@ pub(crate) fn detect_diffs(
         let in_file = store.symbols_in_file(file.id)?;
         // Same cap as the uncovered scan: past it a symbol is judged by its
         // file status, which `change_basis: "file"` says.
-        let base = if fd.status == FileStatus::Modified && base_reads < BASE_EXTRACTION_CAP {
+        let mut base = if fd.status == FileStatus::Modified && base_reads < BASE_EXTRACTION_CAP {
             base_reads += 1;
-            base_signatures(&runner, base_ref, &fd.old_path)
+            base_signatures(&runner, base_ref, fd)
         } else {
             None
         };
         let mut complete_signatures = HashSet::default();
-        if base
-            .as_ref()
-            .is_some_and(|base| base.values().any(|(_, complete)| *complete))
+        if let Some(base) = &mut base
+            && base.signatures.values().any(|(_, complete)| *complete)
         {
             let mut stmt = store.conn().prepare_cached(
                 "SELECT id FROM symbols WHERE file_id = ?1 AND sig_is_definition = 1",
@@ -906,19 +1050,48 @@ pub(crate) fn detect_diffs(
             for id in stmt.query_map([file.id], |row| row.get::<_, i64>(0))? {
                 complete_signatures.insert(id?);
             }
+            pair_renamed_delegates(&mut base.signatures, &in_file, &complete_signatures);
         }
+        let current = base.as_ref().filter(|b| !b.containers.is_empty()).map(|_| {
+            containers(
+                in_file
+                    .iter()
+                    .map(|s| (s.qualified.as_str(), s.kind, s.start_line, s.end_line)),
+                &fd.added_ranges,
+            )
+        });
         for sym in in_file {
             let hit = match fd.status {
                 FileStatus::Deleted => true,
                 _ => overlaps(&fd.new_ranges, sym.start_line, sym.end_line),
             };
-            if !hit {
+            let method = file.lang == "ruby" && sym.kind == crate::store::SymbolKind::Method;
+            if !hit && !method {
+                continue;
+            }
+            let key = symbol_key(&sym.qualified, sym.kind.as_str());
+            if !hit
+                && !base
+                    .as_ref()
+                    .and_then(|b| b.signatures.get(&key))
+                    .is_some_and(|(old, _)| {
+                        crate::extract::ruby_generated::visibility_changed(old, &sym.sig)
+                    })
+            {
+                continue;
+            }
+            if let Some(old) = base.as_ref().and_then(|b| b.containers.get(&key))
+                && let Some(new) = current.as_ref().and_then(|c| c.get(&key))
+                && !old.own_edit
+                && !new.own_edit
+                && old.members == new.members
+            {
                 continue;
             }
             let Some((change, change_basis, signature_changed)) = classify(
                 &fd.status,
-                base.as_ref(),
-                &symbol_key(&sym.qualified, sym.kind.as_str()),
+                base.as_ref().map(|b| &b.signatures),
+                &key,
                 &sym.sig,
                 complete_signatures.contains(&sym.id),
             ) else {
@@ -1292,8 +1465,8 @@ mod tests {
     fn uncovered_ranges_count_dropped_entries_without_constructing_them() {
         let mut ranges = UncoveredRanges::default();
         for index in 0..UNCOVERED_CAP {
-            ranges.record(|| UncoveredChange {
-                path: index.to_string(),
+            ranges.record(&index.to_string(), |path| UncoveredChange {
+                path,
                 motif: UncoveredMotif::OutsideSymbol,
                 old_lines: None,
                 new_lines: None,
@@ -1301,7 +1474,9 @@ mod tests {
             assert_eq!(ranges.truncated_total(), None);
         }
         for _ in 0..2 {
-            ranges.record(|| panic!("an entry past the cap must never be materialized"));
+            ranges.record("overflow", |_| {
+                panic!("an entry past the cap must never be materialized")
+            });
         }
         assert_eq!(ranges.truncated_total(), Some(UNCOVERED_CAP + 2));
         let paths: Vec<_> = ranges.entries.into_iter().map(|u| u.path).collect();

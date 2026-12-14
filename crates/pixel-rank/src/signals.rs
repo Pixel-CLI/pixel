@@ -178,34 +178,7 @@ pub fn test_penalty_for(task: &str) -> f64 {
     if mentions_tests(task) { 1.0 } else { 0.7 }
 }
 
-/// True when `path` looks like a test file: a `test`/`tests`/`__tests__`
-/// directory component, a `*_test.*` filename, or a `*.spec.*` / `*.test.*`
-/// filename. Case-insensitive.
-pub fn is_test_path(path: &str) -> bool {
-    let lower = path.to_ascii_lowercase();
-    let comps: Vec<&str> = lower.split('/').collect();
-    // Directory component: /tests?/ or __tests__.
-    if comps
-        .iter()
-        .any(|c| *c == "test" || *c == "tests" || *c == "__tests__")
-    {
-        return true;
-    }
-    let file = comps.last().copied().unwrap_or("");
-    let parts: Vec<&str> = file.split('.').collect();
-    // *_test.*
-    if parts.first().is_some_and(|stem| stem.ends_with("_test")) {
-        return true;
-    }
-    // *.spec.* / *.test.*
-    if parts.len() >= 2 {
-        let penultimate = parts[parts.len() - 2];
-        if penultimate == "spec" || penultimate == "test" {
-            return true;
-        }
-    }
-    false
-}
+pub use pixel_proto::query::is_test_path;
 
 /// Build a per-candidate penalty closure for [`crate::rerank::rerank`]:
 /// applies `test_penalty` to test paths only when `mentions_tests` is false,
@@ -646,6 +619,7 @@ mod tests {
         // Task does NOT mention tests → test paths get 0.7, others 1.0.
         let p = test_penalty_fn(false, 0.7);
         assert!((p("src/foo_test.rs") - 0.7).abs() < 1e-9);
+        assert!((p("lib/user_spec.rb") - 0.7).abs() < 1e-9);
         assert!((p("src/foo.rs") - 1.0).abs() < 1e-9);
     }
 

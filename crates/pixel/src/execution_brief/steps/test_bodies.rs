@@ -64,12 +64,6 @@ const MAX_BYTES: u64 = 2_000_000;
 const NAME_CHARS: usize = 80;
 const LINE_CHARS: usize = 160;
 
-static TEST_PATH: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"(?i)(^|/)(tests?|__tests__|spec|testdata)/|(^|/)test_[^/]*$|_tests?\.[a-z]+$|\.(test|spec)\.[a-z]+$|(^|/)tests?\.rs$",
-    )
-    .expect("the test-path pattern is a literal")
-});
 static WORD: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"[A-Za-z][A-Za-z0-9_.]*").expect("the word pattern is a literal"));
 static OPTION_FLAG: LazyLock<Regex> = LazyLock::new(|| {
@@ -364,8 +358,8 @@ fn run(ctx: &Ctx) -> String {
 }
 
 /// Whether the path is a test file of a language whose cases are read.
-fn is_test_path(path: &str) -> bool {
-    CODE.iter().any(|ext| path.ends_with(ext)) && TEST_PATH.is_match(path)
+fn can_read_test_cases(path: &str) -> bool {
+    CODE.iter().any(|ext| path.ends_with(ext)) && pixel_proto::query::is_test_path(path)
 }
 
 /// The files whose cases compete, best pool first: tests the brief names, then
@@ -374,7 +368,7 @@ fn pool(ctx: &Ctx, tracked: &[String], words: &[String]) -> Vec<String> {
     let tests: BTreeSet<&str> = tracked
         .iter()
         .map(String::as_str)
-        .filter(|path| is_test_path(path))
+        .filter(|path| can_read_test_cases(path))
         .collect();
     let rust: BTreeSet<&str> = tracked
         .iter()
@@ -459,7 +453,7 @@ fn quotes(ctx: &Ctx, tracked: &[String], words: &[String]) -> Vec<String> {
         if !seen.insert(path.clone()) {
             continue;
         }
-        let is_test = is_test_path(&path);
+        let is_test = can_read_test_cases(&path);
         let Some(text) = ctx.read(&path, MAX_BYTES) else {
             continue;
         };

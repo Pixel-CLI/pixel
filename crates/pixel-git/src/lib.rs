@@ -44,8 +44,8 @@ pub use error::GitError;
 pub use redact::redact;
 pub use ref_guard::{end_of_options, validate_ref};
 pub use runner::{
-    DEFAULT_MAX_OUTPUT_BYTES, DEFAULT_TIMEOUT, ENUMERATION_MAX_OUTPUT_BYTES, GitOptions, GitOutput,
-    GitRunner,
+    DEFAULT_MAX_OUTPUT_BYTES, DEFAULT_MAX_STDERR_BYTES, DEFAULT_TIMEOUT,
+    ENUMERATION_MAX_OUTPUT_BYTES, FILE_LISTING_MAX_OUTPUT_BYTES, GitOptions, GitOutput, GitRunner,
 };
 
 #[cfg(test)]

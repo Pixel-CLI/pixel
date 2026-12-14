@@ -345,7 +345,6 @@ fn sites(r: &ChangesReport) -> Vec<(String, String, bool)> {
     sites
 }
 
-const SVC: &str = "src/svc.ts#Svc#class";
 const HELPER: &str = "src/svc.ts#Svc.helper#method";
 
 fn site(of: &str, path: &str, same_file: bool) -> (String, String, bool) {
@@ -359,13 +358,12 @@ fn callers_in_the_changed_symbols_own_file_are_listed_but_do_not_raise_the_risk(
     std::fs::write(root.join("src/svc.ts"), svc(20, "n + 2")).unwrap();
     let r = report(root, Some("HEAD"));
     let changed: Vec<&str> = r.symbols.iter().map(|s| s.name.as_str()).collect();
-    assert_eq!(changed, vec!["Svc", "helper"]);
+    assert_eq!(changed, vec!["helper"]);
     // The class's 20 readers of `helper` are read with the change; only
     // `use0`, in another file, is blast radius: one caller, LOW.
     assert_eq!(r.risk, "LOW", "{}", r.envelope_note);
     let mut want = vec![site(HELPER, "src/svc.ts", true); 20];
     want.push(site(HELPER, "src/use0.ts", false));
-    want.push(site(SVC, "src/use0.ts", false));
     want.sort();
     assert_eq!(sites(&r), want);
     let _ = std::fs::remove_dir_all(root);
@@ -379,10 +377,7 @@ fn callers_in_other_files_still_raise_the_risk() {
     let r = report(root, Some("HEAD"));
     assert_eq!(r.risk, "HIGH", "{}", r.envelope_note);
     let mut want: Vec<(String, String, bool)> = (0..20)
-        .flat_map(|i| {
-            let path = format!("src/use{i}.ts");
-            [site(HELPER, &path, false), site(SVC, &path, false)]
-        })
+        .map(|i| site(HELPER, &format!("src/use{i}.ts"), false))
         .collect();
     want.sort();
     assert_eq!(sites(&r), want);
@@ -552,6 +547,193 @@ fn method_changes(r: &ChangesReport) -> Vec<(String, String, Option<bool>)> {
     got
 }
 
+fn delegate_report(before: &str, after: &str) -> ChangesReport {
+    let source = |declaration: &str| {
+        format!("class Order\n  {declaration}\n  def total\n    email\n  end\nend\n")
+    };
+    let dir = ruby_repo_with_source("delegates", &source(before));
+    std::fs::write(dir.path().join("app/order.rb"), source(after)).unwrap();
+    report(dir.path(), Some("HEAD"))
+}
+
+#[test]
+fn delegate_edits_affect_only_added_or_removed_methods() {
+    for sep in [" ", "\n    "] {
+        let before = format!("delegate :email,{sep}:phone,{sep}to: :user");
+        let extra = before.replace(":phone,", ":phone, :locale,");
+        let added = delegate_report(&before, &extra);
+        assert_eq!(
+            method_changes(&added),
+            [("locale".into(), "added".into(), None)]
+        );
+        assert!(added.consumers.is_empty(), "{:?}", added.consumers);
+        assert_eq!(added.risk, "LOW");
+
+        let removed = delegate_report(&extra, &before);
+        assert!(method_changes(&removed).is_empty());
+        assert_eq!(
+            removed
+                .unanchored
+                .iter()
+                .map(|s| s.name.as_str())
+                .collect::<Vec<_>>(),
+            ["locale"]
+        );
+        let reordered = delegate_report(
+            &before,
+            &format!("delegate :phone,{sep}:email,{sep}to: :user"),
+        );
+        assert!(method_changes(&reordered).is_empty());
+        assert!(reordered.consumers.is_empty());
+    }
+}
+
+#[test]
+fn delegate_options_apply_to_all_names_even_on_a_later_line() {
+    let before = "delegate :email, :phone,\n    to: :user";
+    for (options, prefix) in [
+        ("to: :buyer", ""),
+        ("to: :user, private: true", ""),
+        ("to: :user, allow_nil: true", ""),
+        ("to: :user, prefix: false", ""),
+        ("to: :user, prefix: true", "user_"),
+        ("to: :user, prefix: :buyer", "buyer_"),
+    ] {
+        let r = delegate_report(before, &before.replace("to: :user", options));
+        assert_eq!(
+            method_changes(&r),
+            ["email", "phone"].map(|name| (
+                format!("{prefix}{name}"),
+                "modified".into(),
+                Some(true)
+            )),
+            "{options}"
+        );
+        assert!(
+            r.consumers
+                .iter()
+                .any(|c| c.of.ends_with("#Order#email#method")),
+            "{options}: {:?}",
+            r.consumers
+        );
+        if !prefix.is_empty() {
+            assert_eq!(r.unanchored.len(), 2);
+        }
+    }
+}
+
+#[test]
+fn delegate_option_order_is_irrelevant_but_ambiguous_renames_are_additions() {
+    let same = delegate_report(
+        "delegate :email, to: :user, allow_nil: true",
+        "delegate :email, allow_nil: true,\n    to: :user",
+    );
+    assert!(method_changes(&same).is_empty());
+    let ambiguous = delegate_report(
+        "delegate :email, to: :user, prefix: :a\n  delegate :email, to: :user, prefix: :b",
+        "delegate :email, to: :user, prefix: :c",
+    );
+    assert_eq!(
+        method_changes(&ambiguous),
+        [("c_email".into(), "added".into(), None)]
+    );
+    assert_eq!(ambiguous.unanchored.len(), 2);
+}
+
+#[test]
+fn delegate_new_prefix_alongside_original_is_an_addition() {
+    let before = "delegate :email, to: :user";
+    let r = delegate_report(
+        before,
+        &format!("{before}\n  delegate :email, to: :user, prefix: true"),
+    );
+    assert_eq!(
+        method_changes(&r),
+        [("user_email".into(), "added".into(), None)]
+    );
+}
+
+#[test]
+fn body_changes_should_not_borrow_risk_from_enclosing_declarations() {
+    let source = "module Accounts\n  class User < Base\n    include Searchable\n    def name\n      :first\n    end\n  end\nend\n";
+    let project = ruby_repo_with_source("containers", source);
+    let root = project.path();
+    // A competing definition leaves the User call unresolved. It should
+    // raise the step only when the class itself is touched.
+    std::fs::write(root.join("app/another.ts"), "export class User {}\n").unwrap();
+    std::fs::write(
+        root.join("app/other.ts"),
+        "export function other(obj: any) { obj.User() }\n",
+    )
+    .unwrap();
+    git(root, &["add", "."]);
+    git(
+        root,
+        &["-c", "commit.gpgsign=false", "commit", "-qm", "external"],
+    );
+    let change = |text: String| {
+        std::fs::write(root.join("app/order.rb"), text).unwrap();
+        report(root, Some("HEAD"))
+    };
+    for edited in [
+        source.replace(":first", ":last"),
+        source.replace(":first", ":last\n      :more"),
+        source.replace("      :first\n", ""),
+    ] {
+        let r = change(edited);
+        assert_eq!(
+            r.symbols
+                .iter()
+                .map(|s| s.name.as_str())
+                .collect::<Vec<_>>(),
+            ["name"]
+        );
+        assert_eq!(r.risk, "LOW");
+        assert!(!r.envelope.lower_bound);
+        assert!(r.consumers.is_empty());
+    }
+    for edited in [
+        source.replace("< Base", "< Other"),
+        source.replace("include Searchable", "include Persisted"),
+        source.replace("    def name", "    def id; 1; end\n    def name"),
+        source.replace("    def name\n      :first\n    end\n", ""),
+    ] {
+        let r = change(edited);
+        assert!(
+            r.symbols.iter().any(|s| s.name == "User"),
+            "{:?}",
+            r.symbols
+        );
+        assert!(
+            r.symbols
+                .iter()
+                .all(|s| s.name != "Accounts" && !s.uid.ends_with("#script"))
+        );
+        assert!(r.envelope.lower_bound, "{}", r.envelope_note);
+        assert_eq!(r.risk, "MEDIUM");
+    }
+    let script = change(format!("{source}boot()\n"));
+    assert!(script.symbols.iter().any(|s| s.uid.ends_with("#script")));
+}
+
+#[test]
+fn nested_function_addition_should_not_count_as_class_membership() {
+    let dir = fan_in_repo("nested", 0, 0);
+    let src = svc(0, "inner()");
+    std::fs::write(
+        dir.path().join("src/svc.ts"),
+        src.replace(
+            "    return",
+            "    function inner() { return 1 }\n    return",
+        ),
+    )
+    .unwrap();
+    let r = report(dir.path(), Some("HEAD"));
+    assert!(r.symbols.iter().any(|s| s.name == "inner"));
+    assert!(r.symbols.iter().any(|s| s.name == "helper"));
+    assert!(!r.symbols.iter().any(|s| s.name == "Svc"));
+}
+
 /// Appending a name to an `attr_reader` line adds that reader and changes
 /// no other: `pick` keeps its definition, so `total`, which calls it, is no
 /// consumer of the change and the risk stays where the new reader puts it.
@@ -620,8 +802,53 @@ fn reordered_attr_reader_names_change_nothing() {
     let r = report(root, Some("HEAD"));
     assert_eq!(method_changes(&r), []);
     assert_eq!(r.consumers, Vec::<Consumer>::new());
-    assert_eq!(r.risk, "LOW");
+    // No changed anchor remains once the class and script are excluded.
+    assert!(r.symbols.is_empty());
+    assert_eq!(r.risk, "UNKNOWN");
     let _ = std::fs::remove_dir_all(root);
+}
+
+/// An external caller can break without a single byte changing in the
+/// declaration. Compare both directions, including removal of a section.
+#[test]
+fn ruby_visibility_changes_should_name_only_the_affected_signatures() {
+    let source = "class User\n  attr_reader :token\n  def name\n    1\n  end\n  def self.build; end\n  public\n  def untouched; end\nend\n";
+    for (from, to, affected) in [
+        ("def name", "private def name", vec!["name"]),
+        ("def name", "private\n  def name", vec!["name"]),
+        ("attr_reader", "private attr_reader", vec!["token"]),
+        (
+            "attr_reader",
+            "private\n  attr_reader",
+            vec!["name", "token"],
+        ),
+        ("public\n", "private :name\n  public\n", vec!["name"]),
+        ("public\n", "private :token\n  public\n", vec!["token"]),
+        (
+            "public\n",
+            "protected :name, :token\n  public\n",
+            vec!["name", "token"],
+        ),
+        (
+            "public\n",
+            "private :name\n  public :name\n  public\n",
+            vec![],
+        ),
+        ("def name", "protected\n  public def name", vec![]),
+    ] {
+        let changed = source.replace(from, to);
+        let expected: Vec<_> = affected
+            .iter()
+            .map(|name| (name.to_string(), "modified".to_string(), Some(true)))
+            .collect();
+        for (old, new) in [(source, changed.as_str()), (changed.as_str(), source)] {
+            let dir = ruby_repo_with_source("visibility", old);
+            std::fs::write(dir.path().join("app/order.rb"), new).unwrap();
+            let mut signatures = method_changes(&report(dir.path(), Some("HEAD")));
+            signatures.retain(|(_, _, changed)| *changed != Some(false));
+            assert_eq!(signatures, expected, "{old} -> {new}");
+        }
+    }
 }
 
 /// Making the readers private breaks their outside callers: each is
@@ -649,8 +876,7 @@ fn an_attr_reader_made_private_inline_modifies_every_name() {
 
 /// A `private` section inserted above a line the diff also edits makes the
 /// readers on it private: each is modified with its signature, beside the
-/// name the edit added. (A line the diff leaves alone is not touched, so
-/// the section alone reports nothing there: #1549.)
+/// name the edit added. The following method enters the same section.
 #[test]
 fn a_private_section_above_an_edited_attr_reader_line_modifies_every_name() {
     let root_dir = ruby_repo("attr-private-section");
@@ -671,6 +897,7 @@ fn a_private_section_above_an_edited_attr_reader_line_modifies_every_name() {
             ("params".into(), "modified".into(), Some(true)),
             ("pick".into(), "modified".into(), Some(true)),
             ("token".into(), "added".into(), None),
+            ("total".into(), "modified".into(), Some(true)),
         ]
     );
     let _ = std::fs::remove_dir_all(root);

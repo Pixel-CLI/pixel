@@ -558,6 +558,38 @@ fn documented_deps_reads_every_form_of_the_depends_cell() {
     );
 }
 
+/// The runtime inventory should account for every workspace owner, even
+/// when persistence and retries belong to another crate. Compare with
+/// the crate map, which is independently checked against the manifests.
+#[test]
+fn the_state_machine_inventory_should_cover_the_crate_map_once() {
+    let mut crates: Vec<_> = table_rows(&architecture_section("Crates"))
+        .into_iter()
+        .filter(|cells| cells.len() == 3 && cells[0].starts_with('`'))
+        .map(|cells| cells[0].split('`').nth(1).unwrap().to_string())
+        .collect();
+    let inventory = std::fs::read_to_string(repo_root().join("docs/state-machines.md")).unwrap();
+    let coverage = inventory
+        .split_once("| Workspace owners | State and authority |")
+        .expect("runtime inventory must describe the state each crate owns")
+        .1
+        .split("\n\n")
+        .next()
+        .unwrap();
+    let mut owners = Vec::new();
+    for row in table_rows(coverage) {
+        assert_eq!(row.len(), 2);
+        assert!(!row[1].is_empty(), "missing lifecycle for {}", row[0]);
+        owners.extend(row[0].split('`').skip(1).step_by(2).map(str::to_string));
+    }
+    crates.sort();
+    owners.sort();
+    assert_eq!(
+        owners, crates,
+        "update docs/state-machines.md for changed workspace ownership"
+    );
+}
+
 #[test]
 fn the_architecture_crate_table_matches_the_workspace_manifests() {
     // The crate map is what a contributor reads before touching two crates:

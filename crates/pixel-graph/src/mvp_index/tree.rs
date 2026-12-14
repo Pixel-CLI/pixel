@@ -231,7 +231,7 @@ pub(crate) fn scan_using(
 ) -> Result<Tree, TreeError> {
     let start = now_secs();
     let root = root.to_path_buf();
-    let listed = git_with(
+    let listed = git_listing_with(
         &root,
         index,
         &[
@@ -320,7 +320,7 @@ pub fn diff(root: &Path) -> Result<Diff, TreeError> {
         &["--exclude-standard", "-z", "--", EXCLUDE_STATE],
     ]
     .concat();
-    let whole = git_bytes(root, &args, &[])?;
+    let whole = git_listing_bytes(root, &args, &[])?;
     let whole = whole
         .split(|b| *b == 0)
         .filter_map(|p| std::str::from_utf8(p).ok());
@@ -1064,6 +1064,12 @@ fn git_bytes(root: &Path, args: &[&str], input: &[u8]) -> Result<Vec<u8>, TreeEr
     git_with(root, None, args, input)
 }
 
+/// Like [`git_bytes`], using [`bounded::run_file_listing`] for repo-wide
+/// `ls-files` listings that can exceed the 64 MiB general output cap.
+fn git_listing_bytes(root: &Path, args: &[&str], input: &[u8]) -> Result<Vec<u8>, TreeError> {
+    git_listing_with(root, None, args, input)
+}
+
 /// [`git_bytes`], git reading `index` in place of its own index file when
 /// it is given.
 fn git_with(
@@ -1071,6 +1077,27 @@ fn git_with(
     index: Option<&Path>,
     args: &[&str],
     input: &[u8],
+) -> Result<Vec<u8>, TreeError> {
+    git_with_runner(root, index, args, input, bounded::run)
+}
+
+/// Like [`git_with`], using [`bounded::run_file_listing`] for repo-wide
+/// `ls-files` listings.
+fn git_listing_with(
+    root: &Path,
+    index: Option<&Path>,
+    args: &[&str],
+    input: &[u8],
+) -> Result<Vec<u8>, TreeError> {
+    git_with_runner(root, index, args, input, bounded::run_file_listing)
+}
+
+fn git_with_runner(
+    root: &Path,
+    index: Option<&Path>,
+    args: &[&str],
+    input: &[u8],
+    run: fn(Command, &[u8]) -> Result<bounded::Bounded, bounded::Failure>,
 ) -> Result<Vec<u8>, TreeError> {
     let failed = |detail: String| TreeError::Git {
         command: format!("git {}", args.join(" ")),
@@ -1081,7 +1108,7 @@ fn git_with(
         command.env("GIT_INDEX_FILE", index);
     }
     command.args(args);
-    let output = bounded::run(command, input).map_err(|err| failed(err.to_string()))?;
+    let output = run(command, input).map_err(|err| failed(err.to_string()))?;
     if !output.status.success() {
         return Err(failed(
             String::from_utf8_lossy(&output.stderr).trim().to_owned(),

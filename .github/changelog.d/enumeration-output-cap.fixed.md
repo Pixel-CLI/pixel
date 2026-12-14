@@ -1,0 +1,1 @@
+**git:** add a dedicated 256 MiB stdout limit (`FILE_LISTING_MAX_OUTPUT_BYTES`, shared with `mvp_index::bounded`) for repository-wide file listings (`ls-tree`, `ls-files`) so ~500k–1M-file monorepos can index, while keeping diffs, status, history scans at 64 MiB and capping `GitRunner` stderr independently at 1 MiB.

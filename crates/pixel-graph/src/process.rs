@@ -5,7 +5,8 @@
 //! persisted to `processes`/`process_steps` and readable back as summaries.
 
 use rustc_hash::FxHashSet as HashSet;
-use std::collections::{BTreeSet, VecDeque};
+use std::cmp::Reverse;
+use std::collections::{BTreeSet, BinaryHeap, VecDeque};
 
 use rusqlite::params;
 use serde::Serialize;
@@ -51,7 +52,7 @@ fn humanize(name: &str) -> String {
 fn entry_points(store: &GraphStore, limit: usize) -> Result<Vec<i64>, StoreError> {
     let mut stmt = store.conn().prepare(
         "SELECT s.id,
-                (SELECT COUNT(*) FROM edges e WHERE e.src_id = s.id AND e.kind = 'calls') AS outd
+                (SELECT COUNT(*) FROM edges e WHERE e.src_id = s.id AND e.kind = 'calls') AS outd, f.path
          FROM symbols s
          JOIN files f ON f.id = s.file_id
          WHERE outd > 0
@@ -63,29 +64,28 @@ fn entry_points(store: &GraphStore, limit: usize) -> Result<Vec<i64>, StoreError
              OR s.name LIKE 'it_%' OR s.name LIKE 'it%' OR s.name LIKE 'spec_%'
              OR s.name LIKE 'should_%' OR s.name LIKE 'expect_%'
            )
-           AND f.path NOT LIKE 'tests/%'
-           AND f.path NOT LIKE '%/tests/%'
-           AND f.path NOT LIKE 'test/%'
-           AND f.path NOT LIKE '%/test/%'
-           AND f.path NOT LIKE '%/__tests__/%'
            AND f.path NOT LIKE 'benches/%'
-           AND f.path NOT LIKE '%/benches/%'
-           AND f.path NOT LIKE '%.test.ts'
-           AND f.path NOT LIKE '%.test.tsx'
-           AND f.path NOT LIKE '%.spec.ts'
-           AND f.path NOT LIKE '%.spec.tsx'
-           AND f.path NOT LIKE '%_test.go'
-           AND f.path NOT LIKE 'test_%.py'
-           AND f.path NOT LIKE '%/test_%.py'
-         ORDER BY outd DESC, s.id ASC
-         LIMIT ?1",
+           AND f.path NOT LIKE '%/benches/%'",
     )?;
-    let rows = stmt.query_map(params![limit as i64], |r| r.get::<_, i64>(0))?;
-    let mut out = Vec::new();
-    for r in rows {
-        out.push(r?);
+    // Filter before applying the limit so a high-fan-out test cannot
+    // displace production code. Keep only the best rows as SQL LIMIT did.
+    let mut rows = stmt.query([])?;
+    let mut best = BinaryHeap::new();
+    while let Some(row) = rows.next()? {
+        if pixel_proto::query::is_test_or_support_path(&row.get::<_, String>(2)?) {
+            continue;
+        }
+        let key = (Reverse(row.get::<_, i64>(1)?), row.get::<_, i64>(0)?);
+        best.push(key);
+        if best.len() > limit {
+            best.pop();
+        }
     }
-    Ok(out)
+    Ok(best
+        .into_sorted_vec()
+        .into_iter()
+        .map(|(_, id)| id)
+        .collect())
 }
 
 /// BFS trace from an entry point: branching capped per node, Exact-tier edges
@@ -288,7 +288,22 @@ mod tests {
                 .unwrap()
         };
         let (run, load, parse) = (sym("run", 1), sym("load", 5), sym("parse", 9));
-        for (src, dst) in [(run, load), (load, parse)] {
+        let launch = sym("launch", 14);
+        let spawn = sym("spawn", 18);
+        let spec_file = store.replace_file("app_spec.rb", "oid", "ruby").unwrap();
+        let spec = store
+            .insert_symbol(
+                spec_file,
+                "app_spec.rb#example#function",
+                "example",
+                "example",
+                SymbolKind::Function,
+                1,
+                4,
+                "",
+            )
+            .unwrap();
+        let link = |store: &GraphStore, src, dst| {
             store
                 .insert_edge(&EdgeRow {
                     src_id: src,
@@ -301,8 +316,11 @@ mod tests {
                     callee: None,
                 })
                 .unwrap();
+        };
+        for (src, dst) in [(run, load), (load, parse), (spec, load), (spec, parse)] {
+            link(&store, src, dst);
         }
-
+        assert_eq!(super::entry_points(&store, 1).unwrap(), [run]);
         let found = discover(&mut store, 6, 3, 3, 10).unwrap();
 
         assert_eq!(found.len(), 1);
@@ -315,5 +333,11 @@ mod tests {
         assert_eq!(listed[0].entry_uid, found[0].entry_uid);
         let stored: Vec<&str> = listed[0].steps.iter().map(|h| h.name.as_str()).collect();
         assert_eq!(stored, ["run", "load", "parse"], "steps read back in order");
+
+        // Cap after excluding the spec, highest degree then lowest ID.
+        link(&store, launch, load);
+        link(&store, launch, parse);
+        link(&store, spawn, parse);
+        assert_eq!(super::entry_points(&store, 2).unwrap(), [launch, run]);
     }
 }

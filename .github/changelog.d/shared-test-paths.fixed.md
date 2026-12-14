@@ -1,0 +1,1 @@
+**test discovery:** Graph suggestions, ranking, task checks and execution briefs now recognize the same test paths, including standalone Ruby specs and Python test files. The next graph refresh rebuilds stored concepts.

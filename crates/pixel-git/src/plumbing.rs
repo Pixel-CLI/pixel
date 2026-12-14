@@ -11,7 +11,9 @@
 
 use crate::error::GitError;
 use crate::ref_guard::{end_of_options, validate_ref};
-use crate::runner::{BLOB_MAX_OUTPUT_BYTES, ENUMERATION_MAX_OUTPUT_BYTES, GitRunner};
+use crate::runner::{
+    BLOB_MAX_OUTPUT_BYTES, ENUMERATION_MAX_OUTPUT_BYTES, FILE_LISTING_MAX_OUTPUT_BYTES, GitRunner,
+};
 
 impl GitRunner {
     /// HEAD commit OID, truncated to 40 hex chars. `None` when not a git
@@ -38,11 +40,10 @@ impl GitRunner {
 
     /// Tracked files (repo-relative, NUL-safe). Empty outside a git repo.
     ///
-    /// Uses `ENUMERATION_MAX_OUTPUT_BYTES` rather than the (much smaller)
-    /// construction-time default: a repo with tens of thousands of tracked
-    /// files can legitimately exceed 1 MiB of `ls-files -z` output, and
-    /// treating that overflow as "no files" previously emptied the index
-    /// outright above roughly 25k files.
+    /// Uses `FILE_LISTING_MAX_OUTPUT_BYTES` rather than the smaller default
+    /// cap: large monorepos can produce tens to hundreds of megabytes of
+    /// `ls-files -z` output, and treating overflow as "no files" previously
+    /// emptied the index outright.
     pub fn ls_files(&self) -> Vec<String> {
         self.ls_files_or_err().unwrap_or_default()
     }
@@ -53,7 +54,7 @@ impl GitRunner {
     /// either, with different messages).
     pub fn ls_files_or_err(&self) -> Result<Vec<String>, GitError> {
         let out = self
-            .with_max_output_bytes(Some(ENUMERATION_MAX_OUTPUT_BYTES))
+            .with_default_output_cap(FILE_LISTING_MAX_OUTPUT_BYTES)
             .run(&["ls-files", "-z"])?;
         Ok(out
             .split(|&b| b == 0)
@@ -87,7 +88,7 @@ impl GitRunner {
     /// git fails, so a caller can tell "clean" from "unknown".
     pub fn status_porcelain_v2_path(&self, path: &str) -> Result<String, GitError> {
         let out = self
-            .with_max_output_bytes(Some(ENUMERATION_MAX_OUTPUT_BYTES))
+            .with_default_output_cap(ENUMERATION_MAX_OUTPUT_BYTES)
             .run(&[
                 "status",
                 "--porcelain=v2",
@@ -111,7 +112,7 @@ impl GitRunner {
     pub fn show_blob(&self, oid: &str, rel: &str) -> Option<Vec<u8>> {
         validate_ref(oid).ok()?;
         let spec = format!("{oid}:{rel}");
-        self.with_max_output_bytes(Some(BLOB_MAX_OUTPUT_BYTES))
+        self.with_default_output_cap(BLOB_MAX_OUTPUT_BYTES)
             .run_opt(&["show", end_of_options(), &spec])
     }
 
@@ -126,7 +127,7 @@ impl GitRunner {
     /// so a path opening on a dash cannot be read as a flag.
     pub fn show_index_blob(&self, rel: &str) -> Option<Vec<u8>> {
         let spec = format!(":{rel}");
-        self.with_max_output_bytes(Some(BLOB_MAX_OUTPUT_BYTES))
+        self.with_default_output_cap(BLOB_MAX_OUTPUT_BYTES)
             .run_opt(&["show", end_of_options(), &spec])
     }
 
@@ -139,7 +140,7 @@ impl GitRunner {
             return Vec::new();
         }
         let Some(out) = self
-            .with_max_output_bytes(Some(ENUMERATION_MAX_OUTPUT_BYTES))
+            .with_default_output_cap(FILE_LISTING_MAX_OUTPUT_BYTES)
             .run_opt(&["ls-tree", "-r", "--name-only", "-z", oid])
         else {
             return Vec::new();
@@ -155,10 +156,14 @@ impl GitRunner {
     /// repository and cannot be read here. Unlike [`Self::ls_tree`] a git
     /// failure is an error, never an empty list: a base shard built from a
     /// failed listing is empty and looks complete.
+    ///
+    /// Uses `FILE_LISTING_MAX_OUTPUT_BYTES` (256 MiB) because each entry
+    /// carries mode, type, 40-byte OID and path, pushing ~500k-file monorepos
+    /// past `ENUMERATION_MAX_OUTPUT_BYTES` (64 MiB).
     pub fn ls_tree_blobs(&self, oid: &str) -> Result<Vec<String>, GitError> {
         validate_ref(oid)?;
         let out = self
-            .with_max_output_bytes(Some(ENUMERATION_MAX_OUTPUT_BYTES))
+            .with_default_output_cap(FILE_LISTING_MAX_OUTPUT_BYTES)
             .run(&["ls-tree", "-r", "-z", oid])?;
         Ok(parse_ls_tree_blobs(&out))
     }
@@ -211,7 +216,7 @@ impl GitRunner {
         validate_ref(from)?;
         validate_ref(to)?;
         let out = self
-            .with_max_output_bytes(Some(ENUMERATION_MAX_OUTPUT_BYTES))
+            .with_default_output_cap(ENUMERATION_MAX_OUTPUT_BYTES)
             .run(&["diff", "--name-status", "--no-renames", "-z", from, to])?;
         let mut fields = out.split(|&b| b == 0).filter(|s| !s.is_empty());
         let mut result = Vec::new();
@@ -247,7 +252,7 @@ impl GitRunner {
     /// untracked tree does not trip this either.
     pub fn status_porcelain_or_err(&self) -> Result<Vec<(String, String)>, GitError> {
         let out = self
-            .with_max_output_bytes(Some(ENUMERATION_MAX_OUTPUT_BYTES))
+            .with_default_output_cap(ENUMERATION_MAX_OUTPUT_BYTES)
             .run(&[
                 "status",
                 "--porcelain",
@@ -288,7 +293,7 @@ impl GitRunner {
         }
         args.push("--");
         args.push(".");
-        self.with_max_output_bytes(Some(ENUMERATION_MAX_OUTPUT_BYTES))
+        self.with_default_output_cap(ENUMERATION_MAX_OUTPUT_BYTES)
             .run(&args)
     }
 }
@@ -320,6 +325,7 @@ fn parse_status_z(out: &[u8]) -> Vec<(String, String)> {
 
 #[cfg(test)]
 mod tests {
+    use std::fmt::Write as _;
     use std::path::Path;
     use std::process::Command;
 
@@ -799,5 +805,131 @@ mod tests {
             .expect("show_blob must not drop a ~2 MiB file (previously capped at 1 MiB)");
         assert_eq!(blob.len(), content.len());
         assert!(String::from_utf8_lossy(&blob).contains(needle));
+    }
+
+    #[test]
+    fn ls_tree_blobs_survives_monorepo_listing_past_64mib_enumeration_cap() {
+        const FILES_PER_SUBTREE: usize = 1_000;
+        const SUBTREES: usize = 503;
+        const EXPECTED_PATHS: usize = FILES_PER_SUBTREE * SUBTREES;
+
+        let root_guard = tmpdir("plumbing-lstree-over-64mib");
+        let root = root_guard.path().to_path_buf();
+        init_repo(&root);
+
+        let runner = GitRunner::new(&root);
+        let blob_out = runner
+            .run_with_stdin(&["hash-object", "-w", "--stdin"], b"")
+            .unwrap();
+        assert!(blob_out.success(), "hash-object failed: {blob_out:?}");
+        let blob_oid = String::from_utf8(blob_out.stdout)
+            .unwrap()
+            .trim()
+            .to_owned();
+
+        // Compact synthetic tree without a working-tree checkout: one empty
+        // blob, one 1,000-entry subtree, and 503 references (d000..d502) ->
+        // 503,000 paths and 70,420,000 bytes (> 64 MiB) of `git ls-tree -r -z`.
+        let stem = "a".repeat(74);
+        let mut subtree_spec = String::with_capacity(FILES_PER_SUBTREE * 140);
+        for i in 0..FILES_PER_SUBTREE {
+            writeln!(&mut subtree_spec, "100644 blob {blob_oid}\t{stem}{i:04}.rs").unwrap();
+        }
+        let subtree_out = runner
+            .run_with_stdin(&["mktree"], subtree_spec.as_bytes())
+            .unwrap();
+        assert!(
+            subtree_out.success(),
+            "mktree subtree failed: {subtree_out:?}"
+        );
+        let subtree_oid = String::from_utf8(subtree_out.stdout)
+            .unwrap()
+            .trim()
+            .to_owned();
+
+        let mut root_spec = String::with_capacity(SUBTREES * 64);
+        for j in 0..SUBTREES {
+            writeln!(&mut root_spec, "040000 tree {subtree_oid}\td{j:03}").unwrap();
+        }
+        let root_tree_out = runner
+            .run_with_stdin(&["mktree"], root_spec.as_bytes())
+            .unwrap();
+        assert!(
+            root_tree_out.success(),
+            "mktree root failed: {root_tree_out:?}"
+        );
+        let root_tree_oid = String::from_utf8(root_tree_out.stdout)
+            .unwrap()
+            .trim()
+            .to_owned();
+
+        let commit_out = runner
+            .run_output(
+                &["commit-tree", &root_tree_oid, "-m", "synthetic 503k tree"],
+                &[
+                    ("GIT_AUTHOR_NAME", "t"),
+                    ("GIT_AUTHOR_EMAIL", "t@t"),
+                    ("GIT_COMMITTER_NAME", "t"),
+                    ("GIT_COMMITTER_EMAIL", "t@t"),
+                ],
+            )
+            .unwrap();
+        assert!(commit_out.success(), "commit-tree failed: {commit_out:?}");
+        let commit_oid = String::from_utf8(commit_out.stdout)
+            .unwrap()
+            .trim()
+            .to_owned();
+
+        // Under the unchanged 64 MiB enumeration cap, this fixture overflows.
+        let capped = runner
+            .with_max_output_bytes(Some(ENUMERATION_MAX_OUTPUT_BYTES))
+            .ls_tree_blobs(&commit_oid);
+        assert!(
+            matches!(
+                capped,
+                Err(GitError::OutputTooLarge {
+                    cap: ENUMERATION_MAX_OUTPUT_BYTES,
+                    ..
+                })
+            ),
+            "expected OutputTooLarge at 64 MiB enumeration cap, got {capped:?}"
+        );
+
+        // With the dedicated 256 MiB file-listing cap, all 503,000 complete
+        // paths come back intact.
+        let paths = runner
+            .ls_tree_blobs(&commit_oid)
+            .expect("ls_tree_blobs must succeed past 64 MiB under FILE_LISTING_MAX_OUTPUT_BYTES");
+        assert_eq!(paths.len(), EXPECTED_PATHS);
+        assert_eq!(paths[0], format!("d000/{stem}0000.rs"));
+        assert_eq!(paths[EXPECTED_PATHS / 2], format!("d251/{stem}0500.rs"));
+        assert_eq!(paths[EXPECTED_PATHS - 1], format!("d502/{stem}0999.rs"));
+    }
+
+    #[test]
+    fn non_listing_diff_preserves_stricter_injected_output_cap() {
+        let root_guard = tmpdir("plumbing-diff-strict-cap");
+        let root = root_guard.path().to_path_buf();
+        init_repo(&root);
+        std::fs::write(root.join("big.txt"), "old\n").unwrap();
+        git(&root, &["add", "big.txt"]);
+        git(&root, &["commit", "-q", "-m", "seed"]);
+        let head = GitRunner::new(&root).rev_parse_head().unwrap();
+
+        let payload = "x".repeat(400) + "\n";
+        std::fs::write(root.join("big.txt"), &payload).unwrap();
+
+        let strict = GitRunner::new(&root).with_max_output_bytes(Some(64));
+        let err = strict.diff_unified0(Some(&head));
+        assert!(
+            matches!(err, Err(GitError::OutputTooLarge { cap: 64, .. })),
+            "stricter caller budget must still cap diff_unified0: {err:?}"
+        );
+
+        let enough = GitRunner::new(&root).with_max_output_bytes(Some(2048));
+        let diff = enough
+            .diff_unified0(Some(&head))
+            .expect("diff within budget must succeed");
+        assert!(String::from_utf8_lossy(&diff).contains(&payload));
     }
 }

@@ -18,6 +18,7 @@ fastembed = ["dep:fastembed", "dep:openssl"]
 model2vec = ["dep:model2vec-rs", "dep:hf-hub"]
 
 [dependencies]
+pixel-proto = { path = "../pixel-proto" }
 rustc-hash = "1"
 # Default features minus `image-models`: pixel never embeds images, and
 # that feature alone pulls the `image` crate with every codec (rav1e, exr,
