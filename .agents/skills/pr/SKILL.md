@@ -14,9 +14,11 @@ names as the code spells them).
 ## First line
 
 `Closes #<n>` for the issue the PR resolves, `Refs #<n>` when it does only
-part of it (`.agents/rules/project-task.md`). After opening, check that the
-issue lists the PR under Development: a keyword inside a code span or with
-a typo does not link, and `board-sync.yml` reads only what GitHub linked.
+part of it (`.agents/rules/project-task.md`). For a stacked PR targeting
+another open PR in this repository, put only local closing declarations
+on the first line (e.g. `Closes #1, fixes #2`). This lets Board sync track
+the work before GitHub links it. Check Development once the PR targets
+the default branch.
 
 ## Summary
 
