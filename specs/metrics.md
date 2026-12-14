@@ -161,3 +161,24 @@ line, paths only, caps), `metrics_cli`, the rotation and estimator tests in
 `pixel-actionlog`, `logged_args` tests (credential masking read back from the
 log), `hook_metrics` tests (Codex silent without a unique header, Antigravity
 pending file consumed once).
+
+## Local performance report
+
+`pixel report` prints aggregate JSON for the last seven days. Use
+`pixel report --since 24h --share > report.json` for compact JSON to review
+before sharing. No upload, transcript access, daemon or index refresh occurs.
+`--json` also selects compact output. Windows use the same syntax as metrics.
+
+Schema 1 groups retained actions by numeric Pixel version and built-in command
+(unknown versions and other commands are separate buckets). Durations are
+milliseconds, with nearest-rank p50 and p95. Routes and reasons count request
+steps, possibly several per call. Phase totals cover only measured samples.
+A daemon start timeout can precede a successful local answer. An error alone
+does not establish a timeout. Brief decisions have separate rows with stage
+timings and cuts, which can reflect either a deadline or an operation cap.
+
+Each log contributes at most its newest 16 MiB, excluding a possibly partial
+first line. Lines over 256 KiB count as invalid. Records with the same invocation ID count once per journal within
+the window. The report flags missing or truncated inputs, invalid records and
+duplicates. Rotation, disabled logging and killed processes can leave gaps.
+The reporter platform describes the machine reading the logs.

@@ -69,6 +69,7 @@ mod prompt_key;
 mod prompts_cmd;
 mod reference_cmd;
 mod removed_commands;
+mod report_cmd;
 mod search_compat;
 mod search_filter;
 mod serve_trace;
@@ -718,6 +719,17 @@ enum Command {
         since: String,
         #[arg(long)]
         json: bool,
+    },
+    /// Summarize local latency and daemon fallbacks. Reads retained logs only, never uploads.
+    Report {
+        #[arg(default_value = ".")]
+        path: PathBuf,
+        /// Retained records within 30m, 24h, 7d or all.
+        #[arg(long, default_value = "7d")]
+        since: String,
+        /// Print compact aggregate JSON for manual sharing.
+        #[arg(long, visible_alias = "json")]
+        share: bool,
     },
     /// Make a repository ready for agent work: index, graph, and warm daemon.
     PrepareRepo {
@@ -4287,6 +4299,20 @@ fn run() -> Result<(), String> {
     let command_label = matches.subcommand_name().unwrap_or("unknown").to_string();
     let path = operation_path(&matches).unwrap_or_else(|| PathBuf::from("."));
     let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|error| error.exit());
+    // A report must work offline and leave its inputs untouched, including on failure.
+    if matches!(cli.command, Command::Report { .. }) {
+        return run_command(
+            cli.command,
+            &pixel_actionlog::ActionLog::noop(),
+            &std::cell::Cell::new(None),
+        )
+        .inspect_err(|message| {
+            if argv.iter().any(|arg| arg == "--json") {
+                write_failure_envelope("report", message);
+            }
+            eprintln!("{message}");
+        });
+    }
     let protected = matches!(
         &cli.command,
         Command::SearchLikeRg { .. }
@@ -5368,6 +5394,7 @@ fn run_command(
         Command::Audit { path, top, json } => {
             audit_cmd::run(audit_cmd::AuditOptions { path, top, json })
         }
+        Command::Report { path, since, share } => report_cmd::run(&path, &since, share),
         Command::Metrics { path, since, json } => {
             metrics_cmd::run(metrics_cmd::MetricsOptions { path, since, json })
         }

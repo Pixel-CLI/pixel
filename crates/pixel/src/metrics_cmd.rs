@@ -36,7 +36,7 @@ pub struct MetricsOptions {
 
 /// The milliseconds a window such as `30m`, `24h` or `7d` spans; `None` for
 /// `all`.
-fn window_ms(since: &str) -> Result<Option<u64>, String> {
+pub(crate) fn window_ms(since: &str) -> Result<Option<u64>, String> {
     let text = since.trim();
     if text == "all" {
         return Ok(None);
