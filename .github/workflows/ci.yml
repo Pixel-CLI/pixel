@@ -596,6 +596,7 @@ jobs:
           python3 scripts/bench/excavation-count.py --self-test
           python3 scripts/bench/ab-brief-live.py --self-test
           python3 scripts/bench/brief-check.py --self-test
+          python3 -I scripts/bench/test-probe-deadlines.py
           python3 scripts/bench/probe-test.py --self-test
           python3 scripts/bench/probe-test.py --check-all
           # The probes search with ripgrep, which the runner image lacks; their own tests need it.

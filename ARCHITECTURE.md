@@ -2044,6 +2044,14 @@ form. The step no longer matches the `probes/cand-j-stop-cause/probe` script, wh
 
 ## Testing and gates
 
+`scripts/bench/probe-deadlines.py ROOT BEFORE AFTER` runs the same built-in steps
+on a trusted checkout through two optimized unit-test binaries. It calls
+`run_step` with synthetic prompts, an empty brief and a configurable remaining
+window. Only the aggregate JSON from the driver is shareable. Output digests
+stay inside the comparison. CI runs the synthetic driver tests only. A passing
+comparison guards previously successful evidence and new timeouts. Review the
+counts separately to establish a gain and check newly recovered results locally.
+
 `impact-bench.yml` compares changed impact code or its benchmark on a dedicated
 GitHub-hosted runner. It checks the same-revision control and PR head against
 the PR base with shared storage/dependencies, retaining raw wall/CPU timings,
