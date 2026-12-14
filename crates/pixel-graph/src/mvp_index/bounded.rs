@@ -22,10 +22,10 @@ use std::time::{Duration, Instant};
 /// a wedged command stops holding the graph.
 pub const GIT_TIMEOUT: Duration = Duration::from_secs(120);
 
-/// The most stdout one git command may produce: 64 MiB, `pixel-git`'s
+/// The most stdout one git command may produce: 256 MiB, matching `pixel-git`'s
 /// `ENUMERATION_MAX_OUTPUT_BYTES`, since `ls-files` and `status` list every
-/// path of the tree and a real repository passes 1 MiB easily.
-pub const GIT_MAX_OUTPUT: usize = 67_108_864;
+/// path of the tree and large monorepos can exceed 64 MiB.
+pub const GIT_MAX_OUTPUT: usize = 256 * 1024 * 1024;
 
 /// The stderr kept for an error message; the rest is read and dropped so a
 /// chatty child never blocks on a full pipe.
@@ -255,6 +255,11 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(failed, Failure::Io(_)), "{failed:?}");
+    }
+
+    #[test]
+    fn default_output_cap_matches_enumeration_ceiling() {
+        assert_eq!(GIT_MAX_OUTPUT, 256 * 1024 * 1024);
     }
 
     #[test]

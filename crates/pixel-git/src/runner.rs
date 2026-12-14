@@ -25,19 +25,22 @@ pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(120);
 /// larger than 1 MiB.
 pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 1_048_576;
 
-/// Cap for calls that enumerate repo-wide path lists (`ls-files`, `status
-/// --porcelain`, `diff --name-status`, `diff --unified=0`). A real repo can
-/// legitimately produce enumeration output well past 1 MiB — tens of
+/// Cap for calls that enumerate repo-wide path lists (`ls-files`, `ls-tree`,
+/// `status --porcelain`, `diff --name-status`, `diff --unified=0`). A real
+/// repo can legitimately produce enumeration output well past 1 MiB — tens of
 /// thousands of tracked files, or a large untracked tree — and treating
 /// that overflow as "empty" is a correctness/safety bug, not graceful
 /// degradation: it has previously caused the index to appear empty above
 /// ~25k files and, far worse, caused `pixel rescue --apply`'s dirty-file
 /// guard to see a large untracked tree, overflow `status --porcelain`, and
 /// silently conclude "nothing is dirty" — overwriting uncommitted work with
-/// no strategy flag given. 64 MiB is generous enough that legitimate
-/// enumeration output essentially never hits it, while still bounding
-/// worst-case memory use.
-pub const ENUMERATION_MAX_OUTPUT_BYTES: usize = 64 * 1024 * 1024;
+/// no strategy flag given. Large monorepos (~500k–1M tracked files, matching
+/// `pixel_index::shard::MAX_FILE_COUNT`) exceed 64 MiB on `git ls-tree -r -z`
+/// because each entry carries mode, type, 40-byte OID and path. `read_capped`
+/// grows its buffer dynamically from empty, so raising this ceiling to 256 MiB
+/// costs zero memory on smaller repositories while still bounding worst-case
+/// memory use.
+pub const ENUMERATION_MAX_OUTPUT_BYTES: usize = 256 * 1024 * 1024;
 
 /// Cap for blob-content reads (`show_blob`). Must stay
 /// equal to `pixel_index::index::MAX_FILE_BYTES` (currently 4 MiB) — that
@@ -1011,6 +1014,14 @@ mod tests {
         let merged = std::fs::read_to_string(dir.join("current.txt")).unwrap();
         assert!(merged.contains("line1-mine"));
         assert!(merged.contains("line3-theirs"));
+    }
+
+    #[test]
+    fn enumeration_cap_covers_large_monorepo_ls_tree_output() {
+        // 1M files × ~150 B/entry on `git ls-tree -r -z` is ~150 MiB; 256 MiB
+        // covers the shard format's 1M-file ceiling with headroom while still
+        // bounding runaway subprocess output.
+        assert_eq!(ENUMERATION_MAX_OUTPUT_BYTES, 256 * 1024 * 1024);
     }
 
     #[test]

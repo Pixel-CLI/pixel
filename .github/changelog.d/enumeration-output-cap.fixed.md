@@ -1,0 +1,1 @@
+**git:** raise `ENUMERATION_MAX_OUTPUT_BYTES` (and `mvp_index::bounded::GIT_MAX_OUTPUT`) from 64 MiB to 256 MiB so `git ls-tree -r -z` and other repo-wide enumerations succeed on large monorepos (~500k–1M tracked files). Output buffers still grow dynamically from empty, so smaller repositories use no extra memory.
