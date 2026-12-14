@@ -96,7 +96,7 @@ struct Action {
 }
 
 // Accept numeric release triples only, excluding free-form build metadata.
-fn version(line: &Value) -> &str {
+pub(crate) fn version(line: &Value) -> &str {
     line.pointer("/provenance/pixel_version")
         .and_then(Value::as_str)
         .filter(|s| {
@@ -202,6 +202,7 @@ pub(crate) fn run(path: &Path, since: &str, share: bool) -> Result<(), String> {
         }
         Some(())
     })?;
+    let diagnostics = crate::diagnostics::report(&dir, &window, &cli);
     let briefs = read_log(&dir.join(decision_log::LOG_FILE), "ts", window, |line| {
         let elapsed = line["elapsed_ms"].as_u64()?;
         let group = groups
@@ -224,7 +225,7 @@ pub(crate) fn run(path: &Path, since: &str, share: bool) -> Result<(), String> {
         .collect();
     let report = json!({"schema":1,"window_ms":span,"coverage":"retained records only",
         "reporter":{"version":env!("CARGO_PKG_VERSION"),"os":std::env::consts::OS,"arch":std::env::consts::ARCH},
-        "actions":actions,"briefs":briefs,"groups":rows});
+        "actions":actions,"briefs":briefs,"groups":rows,"diagnostics":diagnostics});
     let text = if share {
         report.to_string()
     } else {

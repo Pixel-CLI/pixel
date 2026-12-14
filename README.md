@@ -58,6 +58,7 @@ The agent starts with the evidence already in context. It keeps all its tools â€
 ```bash
 pixel brief "Where is request validation implemented?" .   # see what your agent gets
 pixel doctor .                                              # check install and index health
+PIXEL_DIAGNOSTICS=1 pixel status .                         # opt in on the call you want to diagnose
 pixel report --since 7d --share                             # review aggregate timings locally, no upload
 export PIXEL_BRIEF=0                                        # turn briefs off
 ```

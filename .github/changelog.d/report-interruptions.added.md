@@ -1,0 +1,1 @@
+**report:** Set `PIXEL_DIAGNOSTICS=1` on a slow repository command to preserve its last observed phase if the process is killed. `pixel report` distinguishes active calls and unfinished records from recorded daemon start timeouts.
