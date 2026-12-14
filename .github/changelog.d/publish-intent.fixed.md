@@ -1,1 +1,0 @@
-**ops:** Commit retries now reject a changed amend mode or a different list of paths, including names with commas. Retrying an ID recorded by an older version returns an idempotency conflict. Inspect HEAD and any staged changes before deciding whether to start a new operation.

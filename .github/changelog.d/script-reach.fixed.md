@@ -1,1 +1,0 @@
-**graph:** TypeScript and JavaScript risk in impact and what-changed now distinguishes bare names from member calls and checks import and receiver evidence. Unresolved names remain visible even when they cannot raise the risk.

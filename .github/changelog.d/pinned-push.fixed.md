@@ -1,1 +1,0 @@
-**ops:** Push sends the recorded object to an explicit destination. Retries check the same remote ref. Missing or ambiguous sources and multiple push URLs are refused. A pending push from an older client requires manual confirmation.

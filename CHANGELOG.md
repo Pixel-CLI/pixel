@@ -7,6 +7,55 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.4] - 2026-12-14
+
+Pixel 0.12.4 helps agents find code in large repositories and reports how much context its hooks produce. After upgrading, allow time for the first graph refresh to rebuild existing graphs.
+
+### Highlights
+
+- Prompt hooks reserve time for a local text search when the daemon stalls. When a symbol has several definitions, the hook prefers matches in your working directory.
+- Try `PIXEL_BRIEF_COMPACT=1` for file and line pointers within 2 KiB. In Pi, `PIXEL_PI_BRIEF_HISTORY=current` keeps earlier briefs out of subsequent model requests while preserving the saved session. Both settings are opt-in.
+- Run `pixel report --since 7d --share` to inspect aggregate timings, timeouts and brief sizes locally. Review the JSON before sharing it. Pixel uploads nothing.
+
+### Added
+- **brief:** Try `PIXEL_BRIEF_COMPACT=1` to replace large briefs with file and line pointers up to 2 KiB. Short briefs and the default mode are unchanged. ([#1622](https://github.com/Pixel-CLI/pixel/pull/1622))
+- **report:** Run `pixel report --since 7d --share` to review local latency, daemon fallbacks and brief timings as aggregate JSON. Pixel sends nothing and excludes prompts, arguments, identifiers and raw errors. ([#1603](https://github.com/Pixel-CLI/pixel/pull/1603))
+- **pi:** Start Pi with `PIXEL_PI_BRIEF_HISTORY=current` to omit earlier Pixel briefs from model requests. The session file, tool results and current brief stay intact. The default keeps all briefs. ([#1616](https://github.com/Pixel-CLI/pixel/pull/1616))
+- **report:** Compare brief sizes, wall time, probe timeouts, hook output, tool counts and current index sizes from local records. The report keeps session identifiers and custom probe names private. ([#1606](https://github.com/Pixel-CLI/pixel/pull/1606))
+- **report:** Set `PIXEL_DIAGNOSTICS=1` on a slow repository command to preserve its last observed phase if the process is killed. `pixel report` distinguishes active calls and unfinished records from recorded daemon start timeouts. ([#1604](https://github.com/Pixel-CLI/pixel/pull/1604))
+
+### Changed
+- **graph:** On weak `find-code` matches, read candidate filenames in index order and stop at the existing cap. Large graphs avoid loading and sorting every file before the first match. ([#1621](https://github.com/Pixel-CLI/pixel/pull/1621))
+- **index:** `pixel index-pack` and `pixel index-unpack` stream bundles up to 16 GiB with bounded memory. Local and HTTP(S) installs verify the entire bundle before replacing index files. ([#1620](https://github.com/Pixel-CLI/pixel/pull/1620))
+- **docs:** The runtime state machine inventory now covers recovery for Git mutations, task verification, error cursors, and the behavior of overlapping workspace registry writes. ([#1594](https://github.com/Pixel-CLI/pixel/pull/1594))
+- **graph:** Resolve paths only for the symbols returned by `who-calls`, `find-symbol`, `list-signatures` and `pack-context`, avoiding a full scan of indexed files on large repositories. ([#1619](https://github.com/Pixel-CLI/pixel/pull/1619))
+- **daemon:** Repeated `status` calls reuse the number of history hunks containing text until the database changes. This avoids rereading all diff text on a warm daemon. ([#1624](https://github.com/Pixel-CLI/pixel/pull/1624))
+
+### Fixed
+- **brief:** Prefer matching code in the hook’s working directory when a symbol has several definitions. Explicit paths still win and cross-package matches remain available. ([#1625](https://github.com/Pixel-CLI/pixel/pull/1625))
+- **what-changed:** Incomplete uncovered ranges and test suggestions now set the response lower bound and name the affected list in warnings, even on the last page. ([#1591](https://github.com/Pixel-CLI/pixel/pull/1591))
+- **graph:** Editing a method body no longer marks the enclosing class, module and script as changed in what-changed. Their own declaration edits and direct member additions or removals still count. ([#1588](https://github.com/Pixel-CLI/pixel/pull/1588))
+- **graph:** Adding or reordering names in a Ruby delegate declaration no longer marks unrelated methods as changed. Shared option edits affect all delegated names, including on multiline declarations. ([#1597](https://github.com/Pixel-CLI/pixel/pull/1597))
+- **graph:** When a TypeScript function is deleted, what-changed now lists surviving bare calls in its own file alongside imported callers, even if the graph stored only the unresolved name. ([#1586](https://github.com/Pixel-CLI/pixel/pull/1586))
+- **git:** Allow up to 256 MiB of file listings from `git ls-tree` and `git ls-files` when indexing large repositories. Diffs, status and history scans retain the 64 MiB limit. Git stderr is capped separately at 1 MiB. ([#1572](https://github.com/Pixel-CLI/pixel/pull/1572))
+- **session:** Polling for errors no longer skips rows past the 200-item page limit or errors written while a page is being read. Filtered lists return a cursor from the same snapshot as their results. ([#1585](https://github.com/Pixel-CLI/pixel/pull/1585))
+- **daemon:** Background Git status checks no longer take the optional index lock that could make a concurrent `git checkout` fail. ([#1579](https://github.com/Pixel-CLI/pixel/pull/1579))
+- **graph:** Go calls and callbacks now follow explicit package aliases and dot imports. Blank imports no longer make the package name available. Existing graphs rebuild on first use. ([#1607](https://github.com/Pixel-CLI/pixel/pull/1607))
+- **brief:** Keep probes inside the configured prompt hook window. When a daemon stalls, reserve time to recover exact matches and multi-keyword leads from the local text index. ([#1623](https://github.com/Pixel-CLI/pixel/pull/1623))
+- **graph:** Ruby Interactor entry points now respect the order of inherited class methods and the gem’s extension, including on subclasses. ([#1598](https://github.com/Pixel-CLI/pixel/pull/1598))
+- **graph:** A call removed by the diff no longer raises what-changed risk through an outdated graph. Re-indexed calls on rewritten lines remain visible and count toward risk. ([#1587](https://github.com/Pixel-CLI/pixel/pull/1587))
+- **ops:** Push sends the recorded object to an explicit destination. Retries check the same remote ref. Missing or ambiguous sources and multiple push URLs are refused. A pending push from an older client requires manual confirmation. ([#1583](https://github.com/Pixel-CLI/pixel/pull/1583))
+- **ops:** Commit retries now reject a changed amend mode or a different list of paths, including names with commas. Retrying an ID recorded by an older version returns an idempotency conflict. Inspect HEAD and any staged changes before deciding whether to start a new operation. ([#1580](https://github.com/Pixel-CLI/pixel/pull/1580))
+- **graph:** Ruby calls and risk estimates now follow mixins installed by literal ActiveSupport load hooks on Rails framework classes. ([#1600](https://github.com/Pixel-CLI/pixel/pull/1600))
+- **review:** An unresolved caller finding now sets the lower bound in review-gate responses and reports the site count in caps and warnings. ([#1590](https://github.com/Pixel-CLI/pixel/pull/1590))
+- **graph:** Ruby method and accessor visibility changes now appear in what-changed even when a section or named modifier is edited outside the declaration. ([#1599](https://github.com/Pixel-CLI/pixel/pull/1599))
+- **graph:** TypeScript and JavaScript risk in impact and what-changed now distinguishes bare names from member calls and checks import and receiver evidence. Unresolved names remain visible even when they cannot raise the risk. ([#1589](https://github.com/Pixel-CLI/pixel/pull/1589))
+- **test discovery:** Graph suggestions, ranking, task checks and execution briefs now recognize the same test paths, including standalone Ruby specs and Python test files. The next graph refresh rebuilds stored concepts. ([#1593](https://github.com/Pixel-CLI/pixel/pull/1593))
+- **ops:** Squash checks for branch changes before resetting and committing. A failed rollback reports a conflict and preserves later commits. Leased pushes send the observed squash even if the local branch subsequently advances. ([#1581](https://github.com/Pixel-CLI/pixel/pull/1581))
+- **task:** Verification now reserves its request ID while checks run. A separate request can still cancel an active task. A late cancellation can no longer overwrite a completed result. ([#1584](https://github.com/Pixel-CLI/pixel/pull/1584))
+- **what-changed:** A large file can no longer crowd later paths out of the first 200 uncovered ranges. The report keeps the first range of each path that fits and still counts all ranges. ([#1592](https://github.com/Pixel-CLI/pixel/pull/1592))
+- **workspace:** Concurrent adds and removals now preserve one another’s changes. Clear uses the same lock, while list and cross-repository queries remain read-only. ([#1596](https://github.com/Pixel-CLI/pixel/pull/1596))
+
 ## [0.12.3] - 2026-12-11
 
 Pixel 0.12.3 makes the code graph follow Ruby test suites and TypeScript imports much further, and narrows `what-changed` risk to the callers that can actually be reached. Graphs rebuild once on first use.
