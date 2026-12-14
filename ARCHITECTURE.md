@@ -272,6 +272,9 @@ Machine-wide:
   retries return the recorded OID; an unattempted requested push remains an explicit
   incomplete error. Rewrite recovery compares the recorded branch/head and uses
   a named-ref compare-and-swap, never a reset of whichever branch is current.
+  Push records the source OID, full destination ref, push endpoint hash
+  and optional lease at `push_started`. Incomplete older records without
+  destination evidence return `NETWORK_AMBIGUITY` on retry.
   Branch creation and fast-forward journal `ref_update_started` intent with
   worktree/branch identity before Git runs; retries acknowledge the exact target.
   Branch creation uses one atomic Git create-and-checkout operation.

@@ -118,16 +118,23 @@ Owners: [push.rs](../crates/pixel-ops/src/push.rs),
 
 | From | Event / guard | To / result |
 | --- | --- | --- |
-| Started | Validate remote/refspec, resolve source OID | PushStarted with source OID before network |
+| Started | Validate source and destination, read explicit lease if requested | PushStarted with source OID, destination ref, endpoint hash and lease before dispatch |
 | PushStarted | Push succeeds | Terminal |
 | PushStarted | Error/crash | Ambiguous; keep evidence |
-| Ambiguous | Retry observes exact recorded OID remotely | Terminal, confirmed success |
+| Ambiguous | Retry observes recorded OID on the exact ref at the same endpoint | Terminal, confirmed success |
 | Ambiguous | Remote differs or cannot be read | NETWORK_AMBIGUITY |
 | Ship uncommitted | Publish using `<id>-pub` | Committed |
 | Ship committed | Push using `<id>-push` | Shipped |
 
-The push source is the refspec source, not necessarily HEAD. Leased pushes compare
-against an observed remote OID. Ship is two independently journaled operations,
+[#1576](https://github.com/Pixel-CLI/pixel/issues/1576) covers the gap between
+resolving a name and sending it. On `c6bd63e1`, moving the branch after
+`push_started` changed the object sent. Fresh and resumed Started requests
+now dispatch the recorded OID to the full ref. An empty lease requires an
+absent destination. A legacy PushStarted record cannot prove the destination.
+The `pinned_push` tests in [crash_matrix.rs](../crates/pixel-ops/tests/all/crash_matrix.rs)
+exercise branch drift, tag names, missing sources, endpoint changes and lease races.
+
+Ship is two independently journaled operations,
 not one atomic commit-and-network transaction; local success can precede push
 failure. External ref movement is possible between them. M5 covers retry locking.
 
