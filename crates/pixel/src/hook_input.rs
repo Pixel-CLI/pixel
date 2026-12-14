@@ -33,23 +33,23 @@ pub(crate) const MAX_HOOK_INPUT: u64 = 1_048_576;
 /// decision window it stays inside the host deadlines `task_hook` names.
 pub(crate) const STDIN_WAIT: Duration = Duration::from_secs(1);
 
-/// The one instant this hook process must have its answer ready by: fixed once
-/// the payload is read, from the host's decision window less what printing
-/// needs. Every stage that works for the answer (the brief's window, its
-/// probes) ends at or before it, instead of starting a timeout of its own
-/// that the others do not know about.
-static ANSWER_BY: OnceLock<Instant> = OnceLock::new();
-
-/// Fix this process's answer deadline. The first call wins; the hook runs one
-/// decision, so there is no second.
-pub(crate) fn fix_answer_by(at: Instant) {
-    let _ = ANSWER_BY.set(at);
+/// The hook's wall-clock budget starts before reading stdin. The host
+/// decision limit is separate so task enforcement retains its own budget.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Timing {
+    pub(crate) started: Instant,
+    pub(crate) answer_by: Instant,
 }
 
-/// The answer deadline [`fix_answer_by`] fixed; `None` outside a hook (the
-/// `brief` command, a test), where each stage keeps its own bound.
-pub(crate) fn answer_by() -> Option<Instant> {
-    ANSWER_BY.get().copied()
+static TIMING: OnceLock<Timing> = OnceLock::new();
+
+/// One hook invocation per process. The first call wins.
+pub(crate) fn fix_timing(started: Instant, answer_by: Instant) {
+    let _ = TIMING.set(Timing { started, answer_by });
+}
+
+pub(crate) fn timing() -> Option<Timing> {
+    TIMING.get().copied()
 }
 
 /// Read one hook payload from stdin through [`MAX_HOOK_INPUT`], waiting at
@@ -371,8 +371,12 @@ mod tests {
     #[test]
     fn the_answer_deadline_is_the_first_one_fixed() {
         let first = Instant::now() + Duration::from_secs(3_600);
-        fix_answer_by(first);
-        fix_answer_by(first + Duration::from_secs(1));
-        assert_eq!(answer_by(), Some(first));
+        fix_timing(first, first);
+        fix_timing(
+            first + Duration::from_secs(1),
+            first + Duration::from_secs(1),
+        );
+        assert_eq!(timing().unwrap().started, first);
+        assert_eq!(timing().unwrap().answer_by, first);
     }
 }
