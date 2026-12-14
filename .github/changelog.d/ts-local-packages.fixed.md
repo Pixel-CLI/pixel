@@ -1,1 +1,0 @@
-**graph:** a TS/JS import of a workspace package the repository holds (`@acme/shared/server`) now resolves through its `exports`, else its `types`, `module` or `main` entry, so calls through it link exactly; an unexported subpath, a same-named fixture outside the workspace, or two existing targets that differ stay unresolved.
