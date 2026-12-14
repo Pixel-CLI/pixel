@@ -226,7 +226,7 @@ pub(crate) fn run(path: &Path, since: &str, share: bool) -> Result<(), String> {
         dir.join(name)
             .symlink_metadata()
             .ok()
-            .filter(|m| m.is_file())
+            .filter(std::fs::Metadata::is_file)
             .map(|m| m.len())
     };
     let index_bytes = json!({"graph":size(pixel_daemon::api::GRAPH_DB_FILE),"base":size(pixel_index::index::SHARD_FILE)});
