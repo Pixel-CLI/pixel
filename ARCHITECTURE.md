@@ -840,7 +840,8 @@ envelope talks to the daemon socket directly.
   against class/module scopes, preserving the difference between nested
   declarations and `class A::B`. Unique class and constructor targets are
   exact; job, mailer and `interactor` gem conventions are probable (`Klass.call`
-  and `.call!` run `Klass#call` when `include Interactor` is on its chain).
+  and `.call!` run `Klass#call` when the Interactor extension wins singleton
+  lookup, after its own class's methods and before the superclass's).
   Incremental updates replay
   Ruby receiver edges because a new constant or factory override can change
   the target without redefining the called method. Stored receiver text

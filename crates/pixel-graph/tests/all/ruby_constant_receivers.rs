@@ -489,17 +489,68 @@ fn ruby_interactor_call_should_reach_the_instance_call_only_when_the_gem_is_incl
     assert_eq!(unresolved(root.path()), left, "the include restored");
 }
 
-/// A project `.call` the class inherits beside the gem's: their order on
-/// the singleton chain depends on where the include and the definition sit,
-/// which the convention does not model, so the call names neither rather
-/// than guess.
+/// Ruby's method(:call).owner is Interactor::ClassMethods on Child and
+/// Inherit, and Other's singleton class on Other and InheritOther. The
+/// override of .call does not override the gem's independent .call!.
 #[test]
-fn ruby_interactor_call_should_abstain_beside_an_inherited_class_method() {
+fn ruby_interactor_call_should_follow_singleton_ancestors_in_order() {
+    let targets = "class Parent\n def self.call; end\nend\nclass Child < Parent\n include Interactor\n def call; end\nend\nclass Inherit < Child; end\nclass Base\n include Interactor\n def call; end\nend\nclass Other < Base\n def self.call; end\n def call; end\nend\nclass InheritOther < Other; end\n";
     let root = fixture(
-        "def invoke\n ChargeBooking.call(1)\nend\n",
-        "class Service\n def self.call(context); end\nend\nclass ChargeBooking < Service\n include Interactor\n def call; end\nend\n",
+        "def invoke\n Child.call\n Inherit.call\n Other.call\n InheritOther.call\n Other.call!\n InheritOther.call!\nend\n",
+        targets,
     );
-    assert_eq!(calls(root.path()), Vec::new());
+    let want = expected(&[
+        (2, "call", "Child#call", "probable"),
+        (3, "call", "Child#call", "probable"),
+        (4, "call", "Other.call", "exact"),
+        (5, "call", "Other.call", "probable"),
+        (6, "call!", "Other#call", "probable"),
+        (7, "call!", "Other#call", "probable"),
+    ]);
+    assert_eq!(calls(root.path()), want);
+    assert!(unresolved(root.path()).is_empty());
+    let db = root.path().join(".pixel/graph.db");
+    for (text, target) in [
+        (
+            targets.replacen(" include Interactor\n", "", 1),
+            "Parent.call",
+        ),
+        (targets.to_string(), "Child#call"),
+    ] {
+        fs::write(root.path().join("targets.rb"), text).unwrap();
+        update_file(root.path(), &db, "targets.rb").unwrap();
+        let mut updated = want.clone();
+        for row in &mut updated[..2] {
+            row.2 = target.to_string();
+        }
+        assert_eq!(calls(root.path()), updated);
+        assert!(unresolved(root.path()).is_empty());
+    }
+}
+
+#[test]
+fn ruby_interactor_call_should_precede_an_external_superclass() {
+    let root = fixture(
+        "def invoke\n Service.call\n Unknown.call\nend\n",
+        "class Service < External\n include Interactor\n def call; end\nend\nclass Unknown < Service\n extend External\nend\n",
+    );
+    assert_eq!(
+        calls(root.path()),
+        expected(&[(2, "call", "Service#call", "probable")])
+    );
+    assert_eq!(unresolved(root.path()), vec![(3, "call".to_string())]);
+}
+
+#[test]
+fn ruby_interactor_call_should_abstain_for_competing_extensions_on_the_same_class() {
+    let root = fixture(
+        "def invoke\n Service.call\n Service.call!\nend\n",
+        "module Rival\n def call; end\nend\nclass Service\n include Interactor\n extend Rival\n def call; end\nend\n",
+    );
+    assert_eq!(
+        calls(root.path()),
+        expected(&[(3, "call!", "Service#call", "probable")])
+    );
     assert_eq!(unresolved(root.path()), vec![(2, "call".to_string())]);
 }
 
