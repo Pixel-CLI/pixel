@@ -245,3 +245,69 @@ fn test_status_picks_the_newest_failure_across_test_surfaces() {
         assert_eq!(failure.surface, second);
     }
 }
+
+#[test]
+fn error_pages_should_never_skip_an_undelivered_id() {
+    let state = TempRoot::new();
+    let store = Store::open_at(Path::new("/tmp/query-fixture"), &state.0).unwrap();
+    let now = now_ms();
+    for index in 1..=201 {
+        let row = store
+            .record_error(&error(
+                Surface::Vitest,
+                &format!("failure {index}"),
+                Some(now),
+            ))
+            .unwrap();
+        assert_eq!(row.id, index);
+    }
+    for page in [
+        query::since(&store, 0).unwrap(),
+        query::since_ts(&store, now).unwrap(),
+    ] {
+        assert_eq!(
+            page.errors.iter().map(|row| row.id).collect::<Vec<_>>(),
+            (1..=200).collect::<Vec<_>>()
+        );
+        assert_eq!(page.cursor, 200);
+        let tail = query::since(&store, page.cursor).unwrap();
+        assert_eq!(tail.errors.len(), 1);
+        assert_eq!(tail.errors[0].id, 201);
+        assert_eq!(tail.cursor, 201);
+        let empty = query::since(&store, tail.cursor).unwrap();
+        assert!(empty.errors.is_empty());
+        assert_eq!(empty.cursor, 201);
+    }
+    let empty = query::since_ts(&store, now + 1).unwrap();
+    assert!(empty.errors.is_empty());
+    assert_eq!(empty.cursor, 201);
+    let next = store
+        .record_error(&error(Surface::Vitest, "next", Some(now + 1)))
+        .unwrap();
+    assert_eq!(
+        query::since(&store, empty.cursor).unwrap().errors[0].id,
+        next.id
+    );
+}
+
+#[test]
+fn filtered_snapshots_keep_the_global_cursor_and_empty_continuations_do_not_rewind() {
+    let state = TempRoot::new();
+    let (store, now) = seeded_store(&state);
+    for list in [
+        query::last(&store, 1, Some(Surface::BrowserRejection)).unwrap(),
+        query::search(&store, "undefined", 1).unwrap(),
+    ] {
+        assert_eq!(list.errors.len(), 1);
+        assert_eq!(list.errors[0].id, 1);
+        assert_eq!(list.cursor, 2);
+    }
+    store
+        .record_error(&error(Surface::Vitest, "late arrival", Some(now - 6000)))
+        .unwrap();
+    let recent = query::since_ts(&store, now - 1000).unwrap();
+    assert_eq!(recent.errors.len(), 1);
+    assert_eq!(recent.errors[0].id, 2);
+    assert_eq!(recent.cursor, 3);
+    assert_eq!(query::since(&store, 42).unwrap().cursor, 42);
+}

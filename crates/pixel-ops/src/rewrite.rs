@@ -15,9 +15,8 @@
 //!   * journal phases: `started → ref_update_started (reset+commit window)
 //!     → commit_observed → [push_started] → terminal`,
 //!   * crash inside the reset+commit window → resume restores the branch to
-//!     the recorded pre-rewrite head with `git reset --soft` (worktree and
-//!     index untouched — `reset --soft` only moves HEAD, and the index
-//!     content at both crash points equals the pre-rewrite tree content).
+//!     the recorded pre-rewrite head by compare-and-swap on the named ref,
+//!     leaving the index and worktree untouched.
 //!
 //! Safety invariants:
 //!   * refuse detached HEAD;
@@ -28,7 +27,7 @@
 //!     remote default branch — rewriting published mainline is forbidden
 //!     unless `--allow-default-branch` was passed;
 //!   * `expected_head` STALE_STATE gate like `publish`;
-//!   * dirty worktree is tolerated (`reset --soft` never touches it) but
+//!   * dirty worktree is tolerated (the ref update leaves it alone) but
 //!     recorded as a warning — pre-staged changes get absorbed into the
 //!     squash commit;
 //!   * the push step uses `--force-with-lease=<branch>:<old_remote_oid>`
@@ -147,7 +146,7 @@ fn run_body(
     }
 
     // Refuse detached HEAD.
-    let Some(branch) = runner.current_branch() else {
+    let Some(branch) = checked_out_branch(runner) else {
         bail!(
             "UNSUPPORTED_STATE: detached HEAD — rewrite requires a checked-out branch".to_string()
         );
@@ -268,14 +267,14 @@ fn run_body(
         .run_opt(&["rev-parse", "--verify", "--quiet", &remote_branch_ref])
         .map_or_default(|o| String::from_utf8_lossy(&o).trim().to_string());
 
-    // Dirty worktree: tolerated (reset --soft never touches worktree or
+    // Dirty worktree: tolerated (the ref update never touches worktree or
     // index), but warn — pre-staged changes will be absorbed into the
     // squash commit.
     let mut warnings: Vec<String> = Vec::new();
     let dirty = runner.status_porcelain();
     if !dirty.is_empty() {
         warnings.push(format!(
-            "worktree has {} dirty path(s); reset --soft preserves them, but any \
+            "worktree has {} dirty path(s); the soft reset preserves them, but any \
              pre-staged changes are absorbed into the squash commit",
             dirty.len()
         ));
@@ -318,10 +317,32 @@ fn run_body(
         bail!(e);
     }
 
-    // The squash: soft-reset to base (HEAD moves, index + worktree stay),
-    // then one plain commit of the accumulated diff.
-    if let Err(e) = runner.run(&["reset", "--soft", &base_oid]) {
-        bail!(format!("git reset --soft: {e}"));
+    // Move only the observed branch from its expected tip. Keep the
+    // ORIG_HEAD breadcrumb and the refusal to reset during an integration.
+    require_branch_tip(runner, &branch, &old_head)?;
+    if let Some(operation) = crate::reconcile::integration_in_progress(root) {
+        return Err(format!(
+            "UNSUPPORTED_STATE: cannot squash during {operation}"
+        ));
+    }
+    if !runner
+        .run(&["ls-files", "-u"])
+        .map_err(|e| e.to_string())?
+        .is_empty()
+    {
+        return Err("UNSUPPORTED_STATE: cannot squash an unmerged index".into());
+    }
+    let destination = format!("refs/heads/{branch}");
+    let reset =
+        format!("update {destination} {base_oid} {old_head}\nupdate ORIG_HEAD {old_head}\n");
+    let output = runner
+        .run_with_stdin(&["update-ref", "--no-deref", "--stdin"], reset.as_bytes())
+        .map_err(|e| format!("RECOVERY_CONFLICT: cannot reset {destination}: {e}"))?;
+    if !output.success() {
+        return Err(format!(
+            "RECOVERY_CONFLICT: cannot reset {destination}: {}",
+            output.stderr
+        ));
     }
 
     // Probe: reset:done
@@ -331,19 +352,28 @@ fn run_body(
         bail!(e);
     }
 
+    // Keep normal commit hooks and signing. A different branch at the
+    // same base is just as much a conflict as a different commit.
+    require_branch_tip(runner, &branch, &base_oid)?;
     if let Err(e) = runner.run(&["commit", "-m", &message]) {
-        // Restore the branch before reporting — never leave HEAD parked at
-        // the base with the whole range staged.
-        let _ = runner.run(&["reset", "--soft", &old_head]);
+        restore_branch(runner, &branch, &old_head, &base_oid)
+            .map_err(|restore| format!("{restore} (commit failed: {e})"))?;
         bail!(format!(
             "git commit failed during squash; branch restored to {old_head} \
              (backup ref {backup_ref} also points there): {e}"
         ));
     }
 
-    let Some(new_head) = runner.rev_parse_head() else {
-        bail!("git rev-parse HEAD failed after squash commit".to_string());
-    };
+    let new_head = runner
+        .rev_parse_head()
+        .ok_or("RECOVERY_CONFLICT: missing squash HEAD")?;
+    let parents = runner
+        .run(&["show", "-s", "--format=%P", &new_head])
+        .map_err(|e| format!("RECOVERY_CONFLICT: cannot verify squash: {e}"))?;
+    if String::from_utf8_lossy(&parents).trim() != base_oid {
+        return Err("RECOVERY_CONFLICT: squash parent changed; backup and journal retained".into());
+    }
+    require_branch_tip(runner, &branch, &new_head)?;
 
     journal.transition(
         request_id,
@@ -379,8 +409,15 @@ fn run_body(
         {
             bail!(e);
         }
-        let lease_arg = format!("--force-with-lease={branch}:{old_remote_oid}");
-        match runner.run(&["push", &opts.remote, &branch, &lease_arg]) {
+        let lease_arg = format!("--force-with-lease={destination}:{old_remote_oid}");
+        let refspec = format!("{new_head}:{destination}");
+        match runner.run(&[
+            "push",
+            &lease_arg,
+            "--end-of-options",
+            &opts.remote,
+            &refspec,
+        ]) {
             Ok(_) => pushed = true,
             Err(e) => {
                 push_error = Some(format!(
@@ -426,6 +463,44 @@ fn run_body(
     Ok(result)
 }
 
+/// A short symbolic ref may acquire a "heads/" prefix when a tag has
+/// the same name. Always strip the exact namespace from the full ref.
+fn checked_out_branch(runner: &GitRunner) -> Option<String> {
+    let output = runner.run_opt(&["symbolic-ref", "--quiet", "HEAD"])?;
+    let name = std::str::from_utf8(&output).ok()?.trim_end_matches('\n');
+    Some(name.strip_prefix("refs/heads/")?.to_owned())
+}
+
+fn require_branch_tip(runner: &GitRunner, branch: &str, expected: &str) -> Result<(), String> {
+    if checked_out_branch(runner).as_deref() != Some(branch)
+        || runner.rev_parse_head().as_deref() != Some(expected)
+    {
+        return Err(format!(
+            "RECOVERY_CONFLICT: expected {branch} at {expected}; backup and journal retained"
+        ));
+    }
+    Ok(())
+}
+
+fn restore_branch(
+    runner: &GitRunner,
+    branch: &str,
+    old: &str,
+    expected: &str,
+) -> Result<(), String> {
+    require_branch_tip(runner, branch, expected)?;
+    runner
+        .run(&[
+            "update-ref",
+            "--no-deref",
+            &format!("refs/heads/{branch}"),
+            old,
+            expected,
+        ])
+        .map_err(|e| format!("RECOVERY_CONFLICT: could not restore {branch}: {e}"))?;
+    Ok(())
+}
+
 /// Resume after a crash, keyed off the journaled phase.
 fn resume_rewrite(
     root: &Path,
@@ -454,14 +529,10 @@ fn resume_rewrite(
             let base = meta.get("base_oid").and_then(Value::as_str)
                 .ok_or("GIT_FAILED: rewrite recovery base missing")?;
             let current = runner.rev_parse_head().ok_or("GIT_FAILED: rewrite recovery HEAD missing")?;
-            if runner.current_branch().as_deref() != Some(branch)
-                || (current != old_head && current != base) {
-                return Err("RECOVERY_CONFLICT: branch or HEAD moved after the interrupted rewrite; backup and journal retained".into());
+            if current != old_head && current != base {
+                return Err("RECOVERY_CONFLICT: HEAD moved after the interrupted rewrite; backup and journal retained".into());
             }
-            // Compare-and-swap the named branch, never whichever HEAD a
-            // concurrent checkout happens to select. Index/worktree stay intact.
-            runner.run(&["update-ref", &format!("refs/heads/{branch}"), old_head, &current])
-                .map_err(|e| format!("RECOVERY_CONFLICT: restore branch changed: {e}"))?;
+            restore_branch(runner, branch, old_head, &current)?;
             Err(format!(
                 "GIT_FAILED: crash detected mid-rewrite; branch restored to the \
                  pre-rewrite head {old_head} (backup ref preserved)"

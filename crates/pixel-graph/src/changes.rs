@@ -14,12 +14,14 @@ use std::path::Path;
 
 use serde::Serialize;
 
-use crate::build::{Indexability, graph_file_cap, indexability, symbol_uids};
+use crate::build::{
+    Indexability, content_oid, graph_file_cap, indexability, read_source_file, symbol_uids,
+};
 use crate::concept::is_test_path;
 use crate::extract::{extract_file, lang_of};
 use crate::impact::{file_path_by_id, processes_for_symbol, symbol_by_id};
 use crate::resolve::UnresolvedReach;
-use crate::store::{EdgeKind, Envelope, GraphStore, SymbolRow};
+use crate::store::{EdgeKind, Envelope, GraphStore, SymbolRow, UnresolvedRow};
 use pixel_git::GitRunner;
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
@@ -464,6 +466,51 @@ impl UncoveredRanges {
     }
 }
 
+/// A bare call can lose its coordinates when the last definition goes
+/// away. Re-extract only the deletion's destination, once per file, from
+/// the exact indexed bytes. Keep compact storage and resolution unchanged.
+fn compacted_sites(
+    store: &GraphStore,
+    root: &Path,
+    gone: &[(UnanchoredSymbol, &str)],
+) -> Result<HashMap<String, Vec<UnresolvedRow>>, BoxError> {
+    let mut sites = HashMap::<String, Vec<UnresolvedRow>>::default();
+    for group in gone.chunk_by(|a, b| a.1 == b.1) {
+        let path = group[0].1;
+        let Some(file) = store.file_by_path(path)? else {
+            continue;
+        };
+        let mut names = HashSet::default();
+        for (symbol, _) in group {
+            if store.has_unnamed_call(file.id, &symbol.name)? {
+                names.insert(symbol.name.as_str());
+            }
+        }
+        if names.is_empty() {
+            continue;
+        }
+        let Some(extraction) = read_source_file(&root.join(path))
+            .filter(|bytes| content_oid(bytes) == file.blob_oid)
+            .and_then(|bytes| extract_file(path, &bytes))
+        else {
+            continue;
+        };
+        for call in extraction.calls {
+            if call.receiver.is_none() && names.contains(call.callee_name.as_str()) {
+                sites
+                    .entry(call.callee_name)
+                    .or_default()
+                    .push(UnresolvedRow {
+                        file_id: file.id,
+                        site_line: call.site_line,
+                        kind: "calls".into(),
+                    });
+            }
+        }
+    }
+    Ok(sites)
+}
+
 /// What the change touches that no symbol covers.
 struct Uncovered<'diff> {
     changes: Vec<UncoveredChange>,
@@ -644,29 +691,102 @@ fn symbol_key(qualified: &str, kind: &str) -> String {
     format!("{qualified}#{kind}")
 }
 
-/// The base side's symbols of `old_path`, keyed by [`symbol_key`] to their
-/// signature and whether that signature is their whole definition
-/// (`RawSymbol::sig_is_definition`); `None` when the blob cannot be read or
-/// parsed.
+struct BaseSymbols {
+    signatures: HashMap<String, (String, bool)>,
+    containers: HashMap<String, Container>,
+}
+
+#[derive(Default)]
+struct Container {
+    members: Vec<String>,
+    own_edit: bool,
+}
+
+/// Attribute each side of the diff in its own coordinates. A class owns
+/// its header and mixins, but a hunk wholly within an existing method
+/// belongs to the method. Only direct children determine membership.
+fn containers<'a>(
+    symbols: impl Iterator<Item = (&'a str, crate::store::SymbolKind, u32, u32)>,
+    ranges: &[(u32, u32)],
+) -> HashMap<String, Container> {
+    use crate::store::SymbolKind::{Class, Function, Method, Module, Script};
+    use std::cmp::Reverse;
+
+    let mut spans: Vec<_> = symbols.collect();
+    spans.sort_by_key(|&(_, kind, start, end)| (start, Reverse(end), kind != Script));
+    let mut owners: Vec<(usize, u32)> = Vec::new();
+    let mut members = HashMap::<usize, Vec<usize>>::default();
+    for (i, &(_, kind, start, end)) in spans.iter().enumerate() {
+        while owners.last().is_some_and(|&(owner, limit)| {
+            limit < end || (limit == end && spans[owner].2 == start && spans[owner].1 != Script)
+        }) {
+            owners.pop();
+        }
+        if let Some(&(parent, _)) = owners.last()
+            && let Some(children) = members.get_mut(&parent)
+        {
+            children.push(i);
+        }
+        if matches!(kind, Class | Module | Script) {
+            members.entry(i).or_default();
+        }
+        // A function added inside a method is not a class member.
+        if matches!(kind, Class | Module | Script | Method | Function) {
+            owners.push((i, end));
+        }
+    }
+
+    let mut result = HashMap::<String, Container>::default();
+    for (i, children) in members {
+        let (name, kind, start, end) = spans[i];
+        let container = result.entry(symbol_key(name, kind.as_str())).or_default();
+        let mut covered = Vec::new();
+        for index in children {
+            let (child, child_kind, first, last) = spans[index];
+            container
+                .members
+                .push(symbol_key(child, child_kind.as_str()));
+            covered.push((first, last));
+        }
+        container.own_edit |= residues(start, end, &covered)
+            .into_iter()
+            .any(|(a, b)| overlaps(ranges, a, b));
+    }
+    for container in result.values_mut() {
+        container.members.sort_unstable();
+    }
+    result
+}
+
+/// Base signatures and direct membership, captured in one extraction.
 fn base_signatures(
     runner: &GitRunner,
     base_ref: Option<&str>,
-    old_path: &str,
-) -> Option<HashMap<String, (String, bool)>> {
-    let content = base_blob(runner, base_ref, old_path)?;
-    let extraction = extract_file(old_path, &content)?;
-    Some(
+    fd: &FileDiff,
+) -> Option<BaseSymbols> {
+    let content = base_blob(runner, base_ref, &fd.old_path)?;
+    let extraction = extract_file(&fd.old_path, &content)?;
+    let containers = containers(
         extraction
             .symbols
-            .into_iter()
-            .map(|s| {
-                (
-                    symbol_key(&s.qualified, s.kind.as_str()),
-                    (s.sig, s.sig_is_definition),
-                )
-            })
-            .collect(),
-    )
+            .iter()
+            .map(|s| (s.qualified.as_str(), s.kind, s.start_line, s.end_line)),
+        &fd.old_ranges,
+    );
+    let signatures = extraction
+        .symbols
+        .into_iter()
+        .map(|s| {
+            (
+                symbol_key(&s.qualified, s.kind.as_str()),
+                (s.sig, s.sig_is_definition),
+            )
+        })
+        .collect();
+    Some(BaseSymbols {
+        signatures,
+        containers,
+    })
 }
 
 /// How a symbol the diff touched changed: `(change, change_basis,
@@ -781,6 +901,25 @@ fn call_site_removed(file_diffs: &[FileDiff], path: &str, line: u32) -> bool {
         .any(|fd| fd.old_path == path && fd.old_ranges.iter().any(|&(s, e)| line >= s && line <= e))
 }
 
+/// A fresh edge can have the same coordinates as the removed call on
+/// the old side. Check the indexed bytes once per overlapping caller file.
+fn indexed_caller_is_current(
+    store: &GraphStore,
+    root: &Path,
+    file_id: i64,
+    cache: &mut HashMap<i64, bool>,
+) -> Result<bool, BoxError> {
+    if let Some(&current) = cache.get(&file_id) {
+        return Ok(current);
+    }
+    let current = store.file_by_id(file_id)?.is_some_and(|row| {
+        crate::build::read_source_file(&root.join(row.path))
+            .is_some_and(|bytes| crate::build::content_oid(&bytes) == row.blob_oid)
+    });
+    cache.insert(file_id, current);
+    Ok(current)
+}
+
 /// Risk from external direct callers, affected processes, and plausible unresolved callers.
 fn change_risk(d1: usize, nproc: usize, lower_bound: bool) -> String {
     let d1 = u64::try_from(d1).unwrap_or(u64::MAX);
@@ -805,6 +944,7 @@ pub(crate) fn detect_diffs(
     let mut symbols: Vec<ChangedSymbol> = Vec::new();
     let mut proc_set: BTreeSet<String> = BTreeSet::new();
     let mut caller_ids: BTreeSet<i64> = BTreeSet::new();
+    let mut current_files = HashMap::default();
     let mut reach = UnresolvedReach::default();
     let mut risk_names = BTreeSet::new();
     let mut envelopes = BTreeMap::new();
@@ -824,14 +964,14 @@ pub(crate) fn detect_diffs(
         // file status, which `change_basis: "file"` says.
         let base = if fd.status == FileStatus::Modified && base_reads < BASE_EXTRACTION_CAP {
             base_reads += 1;
-            base_signatures(&runner, base_ref, &fd.old_path)
+            base_signatures(&runner, base_ref, fd)
         } else {
             None
         };
         let mut complete_signatures = HashSet::default();
         if base
             .as_ref()
-            .is_some_and(|base| base.values().any(|(_, complete)| *complete))
+            .is_some_and(|base| base.signatures.values().any(|(_, complete)| *complete))
         {
             let mut stmt = store.conn().prepare_cached(
                 "SELECT id FROM symbols WHERE file_id = ?1 AND sig_is_definition = 1",
@@ -840,6 +980,14 @@ pub(crate) fn detect_diffs(
                 complete_signatures.insert(id?);
             }
         }
+        let current = base.as_ref().filter(|b| !b.containers.is_empty()).map(|_| {
+            containers(
+                in_file
+                    .iter()
+                    .map(|s| (s.qualified.as_str(), s.kind, s.start_line, s.end_line)),
+                &fd.added_ranges,
+            )
+        });
         for sym in in_file {
             let hit = match fd.status {
                 FileStatus::Deleted => true,
@@ -848,10 +996,19 @@ pub(crate) fn detect_diffs(
             if !hit {
                 continue;
             }
+            let key = symbol_key(&sym.qualified, sym.kind.as_str());
+            if let Some(old) = base.as_ref().and_then(|b| b.containers.get(&key))
+                && let Some(new) = current.as_ref().and_then(|c| c.get(&key))
+                && !old.own_edit
+                && !new.own_edit
+                && old.members == new.members
+            {
+                continue;
+            }
             let Some((change, change_basis, signature_changed)) = classify(
                 &fd.status,
-                base.as_ref(),
-                &symbol_key(&sym.qualified, sym.kind.as_str()),
+                base.as_ref().map(|b| &b.signatures),
+                &key,
                 &sym.sig,
                 complete_signatures.contains(&sym.id),
             ) else {
@@ -864,33 +1021,36 @@ pub(crate) fn detect_diffs(
             // depth-1 upstream callers; only those outside the changed
             // symbol's own file count toward risk (#1529)
             for e in store.edges_to(sym.id, Some(EdgeKind::Calls))? {
-                for p in processes_for_symbol(store, e.src_id)? {
-                    proc_set.insert(p);
-                }
                 let caller = symbol_by_id(store, e.src_id)?;
+                if let Some(caller) = &caller {
+                    let same_file = caller.file_id == file.id;
+                    let caller_path = file_path_by_id(store, caller.file_id)?;
+                    // Discard the stale site before counting its caller or
+                    // processes. Another live edge can still count that caller.
+                    if call_site_removed(file_diffs, &caller_path, e.site_line)
+                        && !indexed_caller_is_current(
+                            store,
+                            root,
+                            caller.file_id,
+                            &mut current_files,
+                        )?
+                    {
+                        continue;
+                    }
+                    consumers.insert(Consumer {
+                        of: sym.uid.clone(),
+                        path: caller_path,
+                        line: e.site_line,
+                        caller: Some(caller.uid.clone()),
+                        basis: "calls".to_string(),
+                        tier: Some(e.tier.as_str().to_string()),
+                        same_file,
+                    });
+                }
                 if caller.as_ref().is_none_or(|c| c.file_id != file.id) {
                     caller_ids.insert(e.src_id);
                 }
-                if let Some(caller) = caller {
-                    let same_file = caller.file_id == file.id;
-                    let caller_path = file_path_by_id(store, caller.file_id)?;
-                    // A `calls` edge whose site the diff removed is stale:
-                    // the reference no longer exists in the working tree,
-                    // so it must not count as a live consumer (the deleted
-                    // symbol's HIGH would then be passable only with
-                    // `--no-verify`).
-                    if !call_site_removed(file_diffs, &caller_path, e.site_line) {
-                        consumers.insert(Consumer {
-                            of: sym.uid.clone(),
-                            path: caller_path,
-                            line: e.site_line,
-                            caller: Some(caller.uid),
-                            basis: "calls".to_string(),
-                            tier: Some(e.tier.as_str().to_string()),
-                            same_file,
-                        });
-                    }
-                }
+                proc_set.extend(processes_for_symbol(store, e.src_id)?);
             }
             let env = match envelopes.entry(sym.name.clone()) {
                 BTreeEntry::Occupied(entry) => entry.into_mut(),
@@ -918,11 +1078,14 @@ pub(crate) fn detect_diffs(
     // A deleted symbol has no edges left; its former callers are the
     // unresolved sites that still write its name.
     let mut file_symbols: HashMap<i64, Vec<SymbolRow>> = HashMap::default();
+    let compacted = compacted_sites(store, root, &uncovered.unanchored)?;
     for (gone, destination_path) in &uncovered.unanchored {
+        let extra = compacted.get(&gone.name).map_or(&[][..], Vec::as_slice);
         if let BTreeEntry::Vacant(entry) = envelopes.entry(gone.name.clone()) {
             entry.insert(store.envelope_for_name(&gone.name)?);
         }
-        for site in store.unresolved_named(&gone.name)? {
+        let stored = store.unresolved_named(&gone.name)?;
+        for site in stored.iter().chain(extra) {
             // A removed definition has no graph owner to evaluate.
             risk_names.insert(gone.name.clone());
             let symbols = match file_symbols.entry(site.file_id) {
@@ -943,6 +1106,13 @@ pub(crate) fn detect_diffs(
         }
     }
 
+    // Count recovered sites once per name, even for multiple deleted owners.
+    for (name, sites) in compacted {
+        if let Some(env) = envelopes.get_mut(&name) {
+            env.lower_bound = true;
+            env.unresolved_same_name += sites.len() as u64;
+        }
+    }
     let lower_bound_names: Vec<_> = envelopes
         .iter()
         .filter_map(|(name, env)| env.lower_bound.then_some(name.as_str()))

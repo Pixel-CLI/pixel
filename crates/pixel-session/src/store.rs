@@ -513,6 +513,19 @@ impl Store {
         Ok(rows.pop())
     }
 
+    /// Keep a concurrent insert between the result and MAX(id) visible to
+    /// the next poll. Both reads use the same SQLite snapshot.
+    pub(crate) fn error_snapshot(
+        &self,
+        read: impl FnOnce(&Self) -> Result<Vec<ErrorRecord>>,
+    ) -> Result<(Vec<ErrorRecord>, i64)> {
+        let tx = self.conn.unchecked_transaction()?;
+        let errors = read(self)?;
+        let cursor = self.max_cursor()?;
+        tx.commit()?;
+        Ok((errors, cursor))
+    }
+
     pub fn max_cursor(&self) -> Result<i64> {
         let max: Option<i64> = self
             .conn

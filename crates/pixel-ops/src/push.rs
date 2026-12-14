@@ -4,8 +4,8 @@
 //! `push` — leased push with crash-safe journaling.
 //!
 //! Phases: started → push_started → terminal
-//! Crash at push_started → NETWORK_AMBIGUITY (push may have succeeded).
-//! Crash at remote:returned → success (push already happened).
+//! From push_started until completion, confirm only the recorded object
+//! at its exact remote ref. Otherwise report NETWORK_AMBIGUITY.
 
 use std::path::Path;
 
@@ -58,73 +58,148 @@ fn validate_refspec(refspec: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// The OID the *pushed ref* points at — not HEAD.
-///
-/// Reporting HEAD was wrong in two ways: the `source_oid` in the result
-/// described a different commit than the one that moved whenever the refspec
-/// named anything but the checked-out branch, and the crash-resume check
-/// compared the remote ref against HEAD, so it could never confirm a completed
-/// push of a non-HEAD branch. Falls back to HEAD only when the source side
-/// cannot be resolved locally (e.g. a delete refspec).
-fn resolve_source_oid(runner: &GitRunner, refspec: &str) -> Option<String> {
-    let (src, _) = split_refspec(refspec);
-    if src.is_empty() {
-        return runner.rev_parse_head();
-    }
-    runner
-        .run_opt(&["rev-parse", "--verify", "--quiet", &src])
-        .map(|o| String::from_utf8_lossy(&o).trim().to_string())
-        .filter(|s| !s.is_empty())
-        .or_else(|| runner.rev_parse_head())
+/// The exact object, remote endpoint identity and full destination recorded
+/// before dispatch. A missing lease means ordinary fast-forward rules.
+/// An empty lease requires the destination to be absent.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+struct PushPlan {
+    source_oid: String,
+    destination: String,
+    endpoint_hash: String,
+    lease: Option<String>,
 }
 
-/// The OID the remote currently has for `dst`, via `ls-remote`.
-///
-/// Returns `None` when the remote has no such ref (the push will create it).
-fn resolve_remote_oid(runner: &GitRunner, remote: &str, dst: &str) -> Option<String> {
-    let out = runner.run_opt(&["ls-remote", remote, dst])?;
-    let text = String::from_utf8_lossy(&out);
-    text.lines().find_map(|line| {
-        let mut fields = line.split_whitespace();
-        let oid = fields.next()?;
-        let name = fields.next()?;
-        // Skip the `^{}` peeled entries annotated tags emit; we want the tag
-        // object's own OID, which is what the remote ref actually holds.
-        if name.ends_with("^{}") {
-            return None;
-        }
-        let matches = name == dst
-            || name == format!("refs/heads/{dst}")
-            || name == format!("refs/tags/{dst}")
-            || name == format!("refs/{dst}");
-        if matches { Some(oid.to_string()) } else { None }
-    })
+/// Query the push endpoint even when the fetch URL differs. Never persist
+/// the URL, which may contain credentials, or guess between multiple URLs.
+fn push_endpoint(runner: &GitRunner, remote: &str) -> Result<String, String> {
+    let output = runner
+        .run_opt(&["remote", "get-url", "--push", "--all", remote])
+        .or_else(|| runner.run_opt(&["ls-remote", "--get-url", remote]))
+        .ok_or("cannot resolve push endpoint")?;
+    let url = std::str::from_utf8(&output)
+        .map_err(|_| "invalid push endpoint")?
+        .trim_end_matches('\n');
+    if url.is_empty() || url.contains('\n') {
+        return Err("push requires a single endpoint".into());
+    }
+    Ok(url.into())
 }
 
-/// Build the `git push` argument list.
-///
-/// When a lease is requested, resolve the remote's current OID and pass the
-/// EXPLICIT `--force-with-lease=<dst>:<oid>` form. Bare `--force-with-lease`
-/// leases against the remote-tracking ref, which does not exist for tags and is
-/// destroyed by history-rewriting tools — git then refuses with "stale info",
-/// so a legitimately rewritten history could never be pushed. Pinning the OID
-/// we just observed keeps the actual safety property (refuse if someone else
-/// moved the ref) while allowing a non-fast-forward we intend.
-fn build_push_args(runner: &GitRunner, opts: &PushOptions) -> Vec<String> {
-    let mut args: Vec<String> = vec!["push".into()];
-    if opts.force_with_lease {
-        let (_, dst) = split_refspec(&opts.refspec);
-        // Remote has the ref: lease against exactly what we saw.
-        // Remote has no such ref: the push creates it, so it cannot
-        // clobber anything and needs no lease.
-        if let Some(remote_oid) = resolve_remote_oid(runner, &opts.remote, &dst) {
-            args.push(format!("--force-with-lease={dst}:{remote_oid}"));
-        }
+fn resolve_remote_oid(
+    runner: &GitRunner,
+    endpoint: &str,
+    dst: &str,
+) -> Result<Option<String>, String> {
+    // The push URL can contain credentials. Supply it to Git through
+    // the child environment, outside argv and any captured error text.
+    let alias = format!("pixel-{}", uuid::Uuid::new_v4());
+    let config = format!("--config-env=remote.{alias}.url=PIXEL_PUSH_LOOKUP_URL");
+    let output = runner
+        .run_output(
+            &[
+                &config,
+                "ls-remote",
+                "--refs",
+                "--end-of-options",
+                &alias,
+                dst,
+            ],
+            &[("PIXEL_PUSH_LOOKUP_URL", endpoint)],
+        )
+        .map_err(|_| "cannot read remote ref for push")?;
+    if !output.success() {
+        return Err("cannot read remote ref for push".into());
     }
-    args.push("--end-of-options".into());
-    args.push(opts.remote.clone());
-    args.push(opts.refspec.clone());
-    args
+    // ls-remote patterns also match suffixes. Only an exact full ref counts.
+    Ok(String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .find_map(|line| {
+            let (oid, name) = line.split_once('\t')?;
+            (name == dst).then(|| oid.to_owned())
+        }))
+}
+
+impl PushPlan {
+    fn resolve(runner: &GitRunner, opts: &PushOptions) -> Result<Self, String> {
+        validate_refspec(&opts.refspec)?;
+        let (src, dst) = split_refspec(&opts.refspec);
+        let reference = runner
+            .run_output(
+                &[
+                    "-c",
+                    "core.warnAmbiguousRefs=true",
+                    "rev-parse",
+                    "--verify",
+                    "--symbolic-full-name",
+                    "--end-of-options",
+                    &src,
+                ],
+                &[],
+            )
+            .map_err(|e| format!("cannot resolve push source: {e}"))?;
+        // Git may exit successfully with empty stdout on an ambiguous
+        // short name. A literal OID also has no symbolic name, but no warning.
+        if !reference.success() || (reference.stdout.is_empty() && !reference.stderr.is_empty()) {
+            return Err(format!("missing or ambiguous push source: {src}"));
+        }
+        let name = std::str::from_utf8(&reference.stdout)
+            .map_err(|_| "invalid push source")?
+            .trim_end();
+        let oid = if name.starts_with("refs/") {
+            runner.run(&["show-ref", "--hash", "--verify", name])
+        } else {
+            runner.run(&[
+                "rev-parse",
+                "--verify",
+                "--end-of-options",
+                &format!("{src}^{{object}}"),
+            ])
+        }
+        .map_err(|_| format!("missing push source: {src}"))?;
+        let source_oid = String::from_utf8_lossy(&oid).trim().to_owned();
+        let destination = if !opts.refspec.contains(':') && name.starts_with("refs/") {
+            name.to_owned()
+        } else if dst.starts_with("refs/") {
+            dst
+        } else if name.starts_with("refs/tags/") {
+            format!("refs/tags/{dst}")
+        } else if name.starts_with("refs/heads/") || opts.refspec.contains(':') {
+            format!("refs/heads/{dst}")
+        } else {
+            return Err("push requires an explicit destination for this source".into());
+        };
+        runner
+            .run(&["check-ref-format", &destination])
+            .map_err(|_| "invalid push destination")?;
+        let endpoint = push_endpoint(runner, &opts.remote)?;
+        let lease = if opts.force_with_lease {
+            Some(resolve_remote_oid(runner, &endpoint, &destination)?.unwrap_or_default())
+        } else {
+            None
+        };
+        Ok(Self {
+            source_oid,
+            destination,
+            endpoint_hash: sha256_hex(&endpoint),
+            lease,
+        })
+    }
+
+    fn dispatch(&self, runner: &GitRunner, remote: &str) -> Result<(), String> {
+        if sha256_hex(&push_endpoint(runner, remote)?) != self.endpoint_hash {
+            return Err("push endpoint changed before dispatch".into());
+        }
+        let mut args = vec!["push"];
+        let lease;
+        if let Some(expected) = &self.lease {
+            lease = format!("--force-with-lease={}:{expected}", self.destination);
+            args.push(&lease);
+        }
+        let refspec = format!("{}:{}", self.source_oid, self.destination);
+        args.extend(["--end-of-options", remote, &refspec]);
+        runner.run(&args).map_err(|e| format!("git push: {e}"))?;
+        Ok(())
+    }
 }
 
 pub fn push(root: &Path, opts: &PushOptions, probe: Option<PushProbe>) -> Result<Value, String> {
@@ -153,55 +228,57 @@ pub fn push_with_state(
         &input_hash,
     )?;
 
-    match outcome {
-        BeginOutcome::Replay(result) => return Ok(result),
-        BeginOutcome::Resume { phase, .. } => {
-            return resume_push(root, opts, &journal, phase, &runner);
-        }
-        BeginOutcome::Start => {}
-    }
-
-    // Probe: journal:started
-    if let Some(p) = probe.as_mut() {
-        p("journal:started")?;
-    }
-
-    // Validate remote ref.
     pixel_git::validate_ref(&opts.remote).map_err(|e| e.to_string())?;
-    validate_refspec(&opts.refspec)?;
-
-    // OID of the ref being pushed (not HEAD).
-    let source_oid = resolve_source_oid(&runner, &opts.refspec).ok_or("no HEAD")?;
-
-    // Journal: push_started
-    journal.transition(
-        &opts.request_id,
-        &repo_key,
-        JournalPhase::PushStarted,
-        Some(json!({"source_oid": source_oid})),
-    )?;
-
-    // Probe: journal:push_started
-    if let Some(p) = probe.as_mut() {
-        p("journal:push_started")?;
-    }
-
-    // Build push args.
-    let args = build_push_args(&runner, opts);
-    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-
-    runner
-        .run(&arg_refs)
-        .map_err(|e| format!("git push: {e}"))?;
-
-    // Probe: remote:returned
-    if let Some(p) = probe.as_mut() {
-        p("remote:returned")?;
-    }
+    let plan = match outcome {
+        BeginOutcome::Replay(result) => return Ok(result),
+        BeginOutcome::Resume {
+            phase: JournalPhase::PushStarted,
+            result,
+        } => {
+            let ambiguous = "NETWORK_AMBIGUITY: cannot confirm the recorded push";
+            let plan: PushPlan =
+                serde_json::from_value(result.ok_or(ambiguous)?).map_err(|_| ambiguous)?;
+            let endpoint = push_endpoint(&runner, &opts.remote).map_err(|_| ambiguous)?;
+            if sha256_hex(&endpoint) != plan.endpoint_hash
+                || resolve_remote_oid(&runner, &endpoint, &plan.destination)
+                    .map_err(|_| ambiguous)?
+                    .as_deref()
+                    != Some(&plan.source_oid)
+            {
+                return Err(ambiguous.into());
+            }
+            plan
+        }
+        BeginOutcome::Start
+        | BeginOutcome::Resume {
+            phase: JournalPhase::Started,
+            ..
+        } => {
+            if let Some(p) = probe.as_mut() {
+                p("journal:started")?;
+            }
+            let plan = PushPlan::resolve(&runner, opts)?;
+            journal.transition(
+                &opts.request_id,
+                &repo_key,
+                JournalPhase::PushStarted,
+                Some(json!(&plan)),
+            )?;
+            if let Some(p) = probe.as_mut() {
+                p("journal:push_started")?;
+            }
+            plan.dispatch(&runner, &opts.remote)?;
+            if let Some(p) = probe.as_mut() {
+                p("remote:returned")?;
+            }
+            plan
+        }
+        BeginOutcome::Resume { .. } => return Err("unexpected phase for push".into()),
+    };
 
     let result = json!({
         "pushed": true,
-        "source_oid": source_oid,
+        "source_oid": plan.source_oid,
         "remote": opts.remote,
         "refspec": opts.refspec,
     });
@@ -211,102 +288,6 @@ pub fn push_with_state(
     if let Some(p) = probe.as_mut() {
         p("journal:terminal")?;
     }
-
-    Ok(result)
-}
-
-fn resume_push(
-    root: &Path,
-    opts: &PushOptions,
-    journal: &OperationJournal,
-    phase: JournalPhase,
-    runner: &GitRunner,
-) -> Result<Value, String> {
-    let repo_key = repo_identity(root);
-    match phase {
-        JournalPhase::Started => {
-            // Journal at "started" — no git mutation happened. Continue
-            // the operation without re-entering begin().
-            continue_push_after_begin(root, opts, journal, runner)
-        }
-        JournalPhase::PushStarted => {
-            // Push may have started — check if remote already has the commit.
-            // If remote matches source_oid, push succeeded.
-            let record = journal.read(&repo_key, &opts.request_id);
-            if let Some(r) = record
-                && let Some(source_oid) = r
-                    .result
-                    .as_ref()
-                    .and_then(|v| v.get("source_oid"))
-                    .and_then(|v| v.as_str())
-            {
-                // Ask the REMOTE what it holds, rather than trusting a
-                // local remote-tracking ref. The tracking ref may be stale,
-                // absent (tags never have one), or removed by a
-                // history-rewriting tool — in all of which cases the old
-                // check silently failed to confirm a push that had in fact
-                // completed, and reported NETWORK_AMBIGUITY instead.
-                let (_, dst) = split_refspec(&opts.refspec);
-                if let Some(remote_ref) = resolve_remote_oid(runner, &opts.remote, &dst)
-                    && remote_ref == source_oid
-                {
-                    // Push already succeeded.
-                    let result = json!({
-                        "pushed": true,
-                        "source_oid": source_oid,
-                        "remote": opts.remote,
-                        "refspec": opts.refspec,
-                    });
-                    journal.complete(&opts.request_id, &repo_key, result.clone())?;
-                    return Ok(result);
-                }
-            }
-            Err("NETWORK_AMBIGUITY: push may have started, cannot safely retry".to_string())
-        }
-        JournalPhase::Terminal => {
-            let record = journal.read(&repo_key, &opts.request_id);
-            Ok(record.and_then(|r| r.result).unwrap_or(json!({})))
-        }
-        _ => Err("unexpected phase for push".to_string()),
-    }
-}
-
-/// Continue a push operation after the journal has been begun (phase =
-/// Started). Re-runs the push without re-entering begin().
-fn continue_push_after_begin(
-    root: &Path,
-    opts: &PushOptions,
-    journal: &OperationJournal,
-    runner: &GitRunner,
-) -> Result<Value, String> {
-    let repo_key = repo_identity(root);
-
-    pixel_git::validate_ref(&opts.remote).map_err(|e| e.to_string())?;
-    validate_refspec(&opts.refspec)?;
-
-    let source_oid = resolve_source_oid(runner, &opts.refspec).ok_or("no HEAD")?;
-
-    journal.transition(
-        &opts.request_id,
-        &repo_key,
-        JournalPhase::PushStarted,
-        Some(json!({"source_oid": source_oid})),
-    )?;
-
-    let args = build_push_args(runner, opts);
-    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-
-    runner
-        .run(&arg_refs)
-        .map_err(|e| format!("git push: {e}"))?;
-
-    let result = json!({
-        "pushed": true,
-        "source_oid": source_oid,
-        "remote": opts.remote,
-        "refspec": opts.refspec,
-    });
-    journal.complete(&opts.request_id, &repo_key, result.clone())?;
 
     Ok(result)
 }
@@ -580,14 +561,18 @@ mod tests {
         let journal = OperationJournal::with_state_root(state.path().to_path_buf());
         let repo_key = repo_identity(dir.path());
         journal
-            .begin(&opts.request_id, JournalOperation::Push, &repo_key, "h")
+            .begin(
+                &opts.request_id,
+                JournalOperation::Push,
+                &repo_key,
+                &push_input_hash(&opts),
+            )
             .unwrap();
         let stored = json!({"pushed": true, "source_oid": "abc"});
         journal
             .complete(&opts.request_id, &repo_key, stored.clone())
             .unwrap();
-        let runner = GitRunner::new(dir.path());
-        let replay = resume_push(dir.path(), &opts, &journal, JournalPhase::Terminal, &runner);
+        let replay = push_with_state(dir.path(), &opts, None, state.path());
         assert_eq!(replay, Ok(stored));
     }
 }

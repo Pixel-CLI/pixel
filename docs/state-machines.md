@@ -93,6 +93,7 @@ write it. Inputs include expected HEAD, file fingerprints, amend and push.
 
 | Journal / recovery | Event | Resulting state / required behavior |
 | --- | --- | --- |
+| Any retained publish record | Different intent or legacy digest | Idempotency conflict before recovery or replay. Leave HEAD, index and journal intact. |
 | Started / absent | HEAD/fingerprint guards pass | Capture exact index and HEAD before staging |
 | Started / Snapshotted | Stage requested paths | IndexStaged / Snapshotted |
 | IndexStaged / Snapshotted | Persist commit intent | IndexStaged / CommitStarted |
@@ -104,6 +105,15 @@ write it. Inputs include expected HEAD, file fingerprints, amend and push.
 | Started or IndexStaged / snapshot | Retry | Restore only owned state; otherwise retain evidence and refuse |
 | CommitObserved | Retry | Return recorded OID; if push was requested, explicitly refuse as incomplete and name that OID for a new push request |
 | PushStarted | Retry cannot prove remote outcome | NETWORK_AMBIGUITY; never blindly push |
+
+[#1575](https://github.com/Pixel-CLI/pixel/issues/1575) covers both admission
+paths. On `c6bd63e1`, a retry could amend after a crash at `journal:started`
+or replay a receipt for `["a,b"]` when asked for `["a","b"]`. The
+`publish-v2:` digest covers the structured inputs. An old digest cannot
+prove intent. Inspect Git state and recovery evidence before deciding
+whether any work remains. The `publish_identity` tests in
+[fail_closed.rs](../crates/pixel-ops/tests/all/fail_closed.rs) check
+conflicts, unchanged state and matching retries.
 
 Invariants: unrelated staged/unstaged/untracked data survives; restore uses the
 actual worktree Git index; HEAD/branch/worktree drift never authorizes rollback;
@@ -118,16 +128,23 @@ Owners: [push.rs](../crates/pixel-ops/src/push.rs),
 
 | From | Event / guard | To / result |
 | --- | --- | --- |
-| Started | Validate remote/refspec, resolve source OID | PushStarted with source OID before network |
+| Started | Validate source and destination, read explicit lease if requested | PushStarted with source OID, destination ref, endpoint hash and lease before dispatch |
 | PushStarted | Push succeeds | Terminal |
 | PushStarted | Error/crash | Ambiguous; keep evidence |
-| Ambiguous | Retry observes exact recorded OID remotely | Terminal, confirmed success |
+| Ambiguous | Retry observes recorded OID on the exact ref at the same endpoint | Terminal, confirmed success |
 | Ambiguous | Remote differs or cannot be read | NETWORK_AMBIGUITY |
 | Ship uncommitted | Publish using `<id>-pub` | Committed |
 | Ship committed | Push using `<id>-push` | Shipped |
 
-The push source is the refspec source, not necessarily HEAD. Leased pushes compare
-against an observed remote OID. Ship is two independently journaled operations,
+[#1576](https://github.com/Pixel-CLI/pixel/issues/1576) covers the gap between
+resolving a name and sending it. On `c6bd63e1`, moving the branch after
+`push_started` changed the object sent. Fresh and resumed Started requests
+now dispatch the recorded OID to the full ref. An empty lease requires an
+absent destination. A legacy PushStarted record cannot prove the destination.
+The `pinned_push` tests in [crash_matrix.rs](../crates/pixel-ops/tests/all/crash_matrix.rs)
+exercise branch drift, tag names, missing sources, endpoint changes and lease races.
+
+Ship is two independently journaled operations,
 not one atomic commit-and-network transaction; local success can precede push
 failure. External ref movement is possible between them. M5 covers retry locking.
 
@@ -167,12 +184,23 @@ Owners: [reconcile.rs](../crates/pixel-ops/src/reconcile.rs),
 | Integrated/ahead | Push requested, lease still valid | Pushed |
 | Lease rejected | Re-read remote once | Reclassified result; no blind second push |
 | Rewrite Started | Guards pass; backup ref saved | RefUpdateStarted before reset/commit |
-| RefUpdateStarted | Commit recorded | CommitObserved |
+| RefUpdateStarted | Recorded branch still at old tip | Compare-and-swap that branch to the base and save ORIG_HEAD |
+| RefUpdateStarted | Same branch at base | Run normal Git commit, verify branch, tip and sole parent before CommitObserved |
+| RefUpdateStarted | Commit failed | Restore the named branch only from the expected base. Report RECOVERY_CONFLICT if restoration fails |
+| RefUpdateStarted | Branch or tip drift | Refuse further live changes and retain the journal and backup |
 | RefUpdateStarted | Retry | Require recorded branch and pre/reset HEAD; compare-and-swap that named ref, otherwise retain evidence and refuse |
-| CommitObserved | Optional leased push | PushStarted then Terminal |
+| CommitObserved | Optional leased push | PushStarted then Terminal using recorded squash OID and full destination ref |
 | PushStarted | Retry | Ambiguity rather than force-push |
 
-Default-branch/published-history protection, expected HEAD, clean index and
+[#1574](https://github.com/Pixel-CLI/pixel/issues/1574) covers the live
+window. At `c6bd63e1`, commit failure could unconditionally rewind a later
+commit and report success even if rollback failed. The `live_squash` cases
+in [rewrite_matrix.rs](../crates/pixel-ops/tests/all/rewrite_matrix.rs)
+exercise drift, retries, failed rollback and leased dispatch. Git commit
+still runs with normal hooks. Checks around it cannot serialize an
+independent Git client for the whole operation.
+
+Default-branch/published-history protection, expected HEAD and
 backup refs constrain rewrite. Reconcile's conflict marker is diagnostic, not the
 source of truth for Git's merge/rebase state. Empty request IDs get fresh UUIDs,
 so only explicit stable IDs support replay. M1 applies to rewrite recovery.
@@ -196,12 +224,18 @@ rather than persisting that phase. Running lease is an independent dimension.
 | Active run | Child finishes/fails/times out/source changes | Receipts; Reviewing unless Cancelled |
 | Nonterminal | Review of current prepared source | Reviewing + source/contract-bound receipt |
 | Eligible | Finish gate passes | Complete |
-| Any | Cancel | Cancelled; active lease remains until completion/recovery |
+| Nonterminal | Cancel with a distinct ID | Cancelled; active lease remains until completion/recovery |
 | Interrupted run | Owner dead; child recovery safe | Incomplete (or retain Cancelled), clear lease |
 | Nonterminal | Bounded correction | Same phase; increment continuation/repeat budget |
 
 Updates serialize under task lock, compare revision and deduplicate request/input.
-Verification runs outside the transaction; finalization rechecks run identity.
+Verification runs outside the transaction. The start event uses `run:<uuid>`.
+Its durable running marker reserves the client ID for finalization, even after
+cancellation. Finalization rechecks run identity. Recovery releases the
+reservation if the run was interrupted. Matching retries replay the original
+result before revision and terminal checks. See [#1577](https://github.com/Pixel-CLI/pixel/issues/1577)
+and the `pending_verification` and `completion_requires_actual` regressions
+in [core.rs](../crates/pixel-task/tests/all/core.rs).
 Finish requires fresh source, required passing receipts, acceptance criteria and
 review according to contract. Claims are not evidence. Editing/Prepare during a
 run can change phase, but the independent running marker still denies admission;
@@ -293,6 +327,23 @@ A cursor must not certify rows that were never committed. Missing model, partial
 history, policy skips and embedding backlog differ from an empty complete corpus.
 Read-only status does not initiate ingestion. Index data is rebuildable; user
 transcripts are not owned or deleted by these caches.
+
+### Session errors and continuation ([#1578](https://github.com/Pixel-CLI/pixel/issues/1578))
+
+[query.rs](../crates/pixel-session/src/query.rs) and
+[store.rs](../crates/pixel-session/src/store.rs) expose an error ID cursor.
+
+| Read | Cursor returned | Next poll |
+| --- | --- | --- |
+| `since(id)` ascending | Last delivered ID, or input ID on an empty page | Resume strictly after it |
+| `since_ts` ascending | Last delivered ID if a further match exists, otherwise the snapshot maximum | Continue by ID without the time filter |
+| `last` or `search` | Global maximum in the same read transaction, including for no matches | Fetch newer IDs |
+
+On `c6bd63e1` the independent maximum could skip row 201 or an insert between
+reads. [Page tests](../crates/pixel-session/tests/all/query.rs) cover the
+boundary and empty polls. The snapshot test in `query.rs` interleaves a second
+writer. Failed reads return no cursor. IDs track new rows, so a deduplicated
+occurrence on an existing row does not advance this stream.
 
 ## 12. Setup/uninstall and plugins (ownership machines)
 

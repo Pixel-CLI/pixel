@@ -51,7 +51,7 @@ MCP server. `pixel setup` registers no MCP server with any agent.
 | `pixel-rank` | Fusion core for `targets` and ranked `search`: task text and signal inputs in, closed prioritized P0/P1/P2 file list out. The scoring is pure; `compute_signals` gathers the activity channel itself (git log churn when facts have none, and a failed or capped scan is reported as unavailable rather than as an empty map) and takes the session and error-sink channels from its caller — the daemon feeds neither of those. Also hosts `regions`: the pure symbol-level regions analysis for `scope-task --regions` (P0 symbols + call/import edges in, regions manifest out — line ranges, conservative conflict pairs, merge-order layers, shared files). | graph, git, session |
 | `pixel-context` | Semantic compression of code-context items: layered renderings that fit a token budget instead of raw source dumps. | none |
 | `pixel-ops` | Safe git mutation infrastructure ported from usable-git: snapshot store, repository lock, operation journal, recovery keys. Implements `inspect`, `review`, `history`, `diff`, `publish`, `push`, `ship`, `branch`, `update`, `sync`, `reconcile`, `rewrite`, `branches`. | git |
-| `pixel-git` | The single git subprocess wrapper for the workspace. Replaced three earlier ad-hoc wrappers. Any crate that shells out to git goes through `GitRunner` (timeout, output cap, redacted stderr). The runner waits on completion notifications from its pipe workers and an exit observer (`waitid` with `WNOWAIT` on Linux/macOS), keeping one deadline across child exit and every pipe; `crates/pixel-git/tests/boundary.rs` fails the build on a `Command::new("git")` in any other crate's non-test code. Also owns the trust boundary of `.pixel/`: `sidecar` refuses a `.pixel` that is a link or that git tracks and creates owner-only directories without following a link, `nofollow` opens files without following a link at their name, and `repo_path` confines a stored path to the repository root. | none |
+| `pixel-git` | The single git subprocess wrapper for the workspace. Replaced three earlier ad-hoc wrappers. Any crate that shells out to git goes through `GitRunner` (timeout, output cap, redacted stderr). `GitRunner` passes `--no-optional-locks` so background reads leave the index available for concurrent checkouts. Git still locks required writes. The runner waits on completion notifications from its pipe workers and an exit observer (`waitid` with `WNOWAIT` on Linux/macOS), keeping one deadline across child exit and every pipe; `crates/pixel-git/tests/boundary.rs` fails the build on a `Command::new("git")` in any other crate's non-test code. Also owns the trust boundary of `.pixel/`: `sidecar` refuses a `.pixel` that is a link or that git tracks and creates owner-only directories without following a link, `nofollow` opens files without following a link at their name, and `repo_path` confines a stored path to the repository root. | none |
 | `pixel-recall` | Machine-wide LLM transcript retrieval: ingests Claude Code, Codex, opencode, pi, Devin, Cursor, zcode, and Gemini transcript stores into one SQLite corpus, then serves lexical and semantic search. Demand-driven: nothing scans transcripts until a recall query runs — the in-process path then catches up per agent (last week cold, since-last-ingest warm, capped at 30 days; `recall index` for the full history). Owns the embedding backends (`fastembed` ONNX and pure-Rust `model2vec`, both behind features) and the `search-meaning` code chunker, which reuses the graph's tree-sitter extraction. | git, graph, index, rank |
 | `pixel-session` | One-look error capture: every error from every layer lands at throw time in one structured local SQLite sink, queryable in one call. | git |
 | `pixel-actionlog` | Append-only local JSONL invocation records: measured command/outcome/duration/output volume plus versioned workflow estimates; backwards-compatible `pixel action-log` reporting, and `summarize_metrics`, which the `token-savings` plugin prints. | git |
@@ -265,13 +265,20 @@ Machine-wide:
   serializes directory recovery; live legacy directory owners still block entry.
   Journal admission, retries and recovery run inside that ownership interval. Guarded git
   mutations write nothing under `.pixel/` except `reconcile-conflict.json`.
+  Publish journal input hashes use `publish-v2:` plus a SHA-256 digest of the
+  JSON tuple (message, ordered paths, optional expected HEAD, sorted fingerprint
+  map, push, amend). Earlier bare digests conflict on retry in either direction.
   Publish recovery schema 2 records the real worktree index path and branch,
   pre-HEAD/index and owned post-staging checksum. Restoration takes Git’s index
   lock and refuses drift; refused snapshots stay durable, while successful
   commits remove them. Legacy snapshots require manual recovery. Observed-commit
   retries return the recorded OID; an unattempted requested push remains an explicit
-  incomplete error. Rewrite recovery compares the recorded branch/head and uses
-  a named-ref compare-and-swap, never a reset of whichever branch is current.
+  incomplete error. Rewrite checks branch and tip at the reset and commit
+  boundaries. Reset and rollback compare and swap the named branch. The
+  leased push sends the observed squash OID to the full destination ref.
+  Push records the source OID, full destination ref, push endpoint hash
+  and optional lease at `push_started`. Incomplete older records without
+  destination evidence return `NETWORK_AMBIGUITY` on retry.
   Branch creation and fast-forward journal `ref_update_started` intent with
   worktree/branch identity before Git runs; retries acknowledge the exact target.
   Branch creation uses one atomic Git create-and-checkout operation.
@@ -536,16 +543,28 @@ remain separate from this traversal bound. Risk uses direct-call counts and
 the unresolved-call envelope, independently of the optional cached process
 context populated by `list-flows`. The shared risk helper still uses process
 counts for `what-changed`; that command's assessment is a separate contract.
+A removed call site on the old side contributes neither a consumer nor
+caller or process risk. A current indexed call on a replacement line remains
+live even when the line number matches the old site.
 Its caller count leaves out callers in a changed symbol's own file, which the
 review of the diff reads anyway; they stay listed in `consumers` with
 `same_file: true`. For a symbol removed during a rename, that flag uses the
 destination path, while the removed symbol keeps its base path and UID.
+When the final definition disappears, a surviving bare call in that file may
+retain only its name in `unresolved_names`. The report re-extracts those
+sites from the destination only if its bytes match the indexed content ID.
+They contribute unresolved evidence once per site and never become edges.
 `review-gate`'s `risk-climb` reads that same risk.
 Its result carries the same `envelope` (`lower_bound`, `unresolved_same_name`):
 it counts unresolved call sites once per distinct affected name, including
 deleted symbols. A positive count opens `envelope_note` with `lower bound:`
 and sets `epistemics.lower_bound`. Both commands raise assessed risk one
-step for plausible unresolved callers. For Ruby methods, the check uses
+step for plausible unresolved callers. On a modified file with base symbols,
+`what-changed` compares the direct members of classes, modules and scripts.
+If membership is unchanged and the diff touches only member spans on each
+side, the enclosing declaration supplies no change, caller, process or risk
+evidence. Changes to its own lines (including mixins) or direct membership
+still count. Without a base extraction the file-level fallback still applies. For Ruby methods, the check uses
 Ruby sites, receiver and owner evidence, and keeps unknown value receivers.
 Other symbols, including deleted definitions without a graph owner, use
 the same-name count for the risk step.

@@ -1048,6 +1048,16 @@ impl GraphStore {
         Ok(())
     }
 
+    /// Is this call compacted to a name without site coordinates?
+    pub(crate) fn has_unnamed_call(&self, file_id: i64, name: &str) -> Result<bool> {
+        Ok(self
+            .conn
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM unresolved_names WHERE file_id = ?1 AND name = ?2)",
+            )?
+            .query_row(params![file_id, name], |r| r.get(0))?)
+    }
+
     /// The paths of the files that call `name` while no symbol carries it
     /// (`unresolved_names`), sorted.
     pub fn files_calling_unnamed(&self, name: &str) -> Result<Vec<String>> {
