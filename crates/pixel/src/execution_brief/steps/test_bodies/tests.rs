@@ -517,3 +517,37 @@ fn a_python_case_ends_where_the_indent_returns() {
         [("test_a".to_owned(), 1, 2), ("test_b".to_owned(), 3, 4)]
     );
 }
+
+#[test]
+fn carrying_prefers_warm_daemon_search_over_reading_every_test_file() {
+    use super::super::graph::testing::FakeGraph;
+    use serde_json::json;
+
+    let dir = repo(&[
+        (
+            "tests/test_batch.py",
+            "def test_batch_flush():\n    assert flush_batch(8) == 8\n",
+        ),
+        (
+            "tests/test_other.py",
+            "def test_unrelated():\n    assert 1 == 1\n",
+        ),
+    ]);
+    let daemon = FakeGraph::serve(dir.path(), |request| {
+        assert_eq!(request["op"], "search");
+        assert_eq!(request["stale_ok"], json!(true));
+        json!({
+            "matches": [
+                {"path": "tests/test_batch.py", "line": 2, "text": "    assert flush_batch(8) == 8"}
+            ]
+        })
+    });
+    let out = run(
+        &STEP,
+        dir.path(),
+        "which tests cover batch flush?",
+        "[PIXEL:BRIEF]\n",
+    );
+    assert!(out.contains("test_batch_flush"), "{out}");
+    assert_eq!(daemon.requests().len(), 1);
+}

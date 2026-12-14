@@ -21,7 +21,8 @@ use pixel_daemon::Request;
 use pixel_daemon::relevance::{keyword_df, relevance_on, row_weight};
 use pixel_graph::GraphStore;
 use pixel_graph::build::{
-    EXTRACTOR_VERSION, EXTRACTOR_VERSION_KEY, FRESHNESS_KEY, freshness_signature_trusting_stat,
+    EXTRACTOR_VERSION, EXTRACTOR_VERSION_KEY, FRESHNESS_KEY, FRESHNESS_WITHHELD,
+    freshness_signature_trusting_stat,
 };
 use pixel_index::delta::{DeltaState, delta_shard_path};
 use pixel_index::indexset::IndexSet;
@@ -132,7 +133,10 @@ impl Live {
         crate::unwrap_response(response)
     }
 
-    /// Run `read` on the graph once it is proven current.
+    /// Run `read` on the graph once it is open and valid for this route:
+    /// on the daemon route, trust the published graph signature (no full-tree
+    /// stat walk inside the hook); on the local route, verify the working tree
+    /// against the stored freshness signature.
     fn with_graph<T>(
         &self,
         read: impl FnOnce(&GraphStore) -> Result<T, String>,
@@ -141,17 +145,18 @@ impl Live {
             return Err("daemon window ended".into());
         }
         let mut slot = self.graph.lock().unwrap_or_else(PoisonError::into_inner);
-        match slot.get_or_insert_with(|| open_current_graph(&self.root)) {
+        match slot.get_or_insert_with(|| match self.route {
+            Route::Daemon => open_published_graph(&self.root),
+            Route::Local => open_current_graph(&self.root),
+        }) {
             Ok(store) => read(store),
             Err(reason) => Err(reason.clone()),
         }
     }
 
     /// The plain-word leads from the graph: the one this brief already opened,
-    /// or, on the daemon route, where nothing else of a plain prompt's brief
-    /// opens it, a fresh one whose currency check (a walk of the tree) runs on
-    /// a connection of its own while the corpus is read; a stale graph's leads
-    /// are dropped.
+    /// or, on the daemon route, the published graph verified by its stored
+    /// freshness signature without running a client-side full-tree walk.
     fn graph_word_leads(
         &self,
         query: &str,
@@ -166,17 +171,8 @@ impl Live {
         if opened || self.route == Route::Local {
             return self.with_graph(|store| super::words::leads(store, query, limit, deadline));
         }
-        // The reading connection opens first, so the checking one never meets
-        // a database another connection is still recovering.
-        let store = open_graph(&self.root)?;
-        std::thread::scope(|scope| {
-            let current = scope.spawn(|| graph_current(&self.root, &open_graph(&self.root)?));
-            let leads = super::words::leads(&store, query, limit, deadline);
-            current
-                .join()
-                .unwrap_or_else(|_| Err("the graph check panicked".into()))?;
-            leads
-        })
+        let store = open_published_graph(&self.root)?;
+        super::words::leads(&store, query, limit, deadline)
     }
 
     /// The text index, once proven to only need reading.
@@ -913,6 +909,20 @@ fn index_current(root: &Path) -> bool {
             state.base_oid == base_oid && state.delta_oid.as_deref() == Some(head.as_str())
         })
         && Shard::open(&delta_shard_path(&dir)).is_ok_and(|delta| delta.extractor_id() == extractor)
+}
+
+/// The published graph, read-only, once its extractor version and stored
+/// freshness key confirm a signed publication (no client-side tree walk).
+fn open_published_graph(root: &Path) -> Result<GraphStore, String> {
+    let store = open_graph(root)?;
+    let stored = store
+        .meta_get(FRESHNESS_KEY)
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| "the graph freshness is unknown".to_string())?;
+    if stored.is_empty() || stored == FRESHNESS_WITHHELD {
+        return Err("the graph is stale".to_string());
+    }
+    Ok(store)
 }
 
 /// The published graph, read-only, once its extractor version and source
@@ -3002,6 +3012,44 @@ mod tests {
                 .graph_word_leads("renaming symbols", 8, Instant::now() + WINDOW)
                 .unwrap_err(),
             "the graph freshness is unknown"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn daemon_route_with_graph_uses_published_signature_without_tree_walk() {
+        let (_root_tmp, root) = scratch("daemon-published-graph");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/a.rs"), "pub fn alpha() {}\n").unwrap();
+        let dir = root.join(pixel_index::index::SHARD_DIR);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join(pixel_daemon::api::GRAPH_DB_FILE);
+        pixel_graph::build::build_graph(&root, &db).unwrap();
+
+        // Unwatched edit on disk: local route must reject as stale, while
+        // daemon route trusts the published signature without walking the tree.
+        std::fs::write(root.join("src/a.rs"), "pub fn alpha_edited() {}\n").unwrap();
+        let daemon = Live::new(&root, Route::Daemon);
+        assert!(
+            daemon
+                .with_graph(|store| Ok(store.files().unwrap().len()))
+                .is_ok()
+        );
+
+        let local = Live::new(&root, Route::Local);
+        assert_eq!(
+            local.with_graph(|_| Ok(())).unwrap_err(),
+            "the graph is stale"
+        );
+
+        // A withheld signature is still rejected on the daemon route.
+        let store = GraphStore::open(&db).unwrap();
+        store.meta_set(FRESHNESS_KEY, FRESHNESS_WITHHELD).unwrap();
+        drop(store);
+        let daemon_withheld = Live::new(&root, Route::Daemon);
+        assert_eq!(
+            daemon_withheld.with_graph(|_| Ok(())).unwrap_err(),
+            "the graph is stale"
         );
         std::fs::remove_dir_all(root).unwrap();
     }

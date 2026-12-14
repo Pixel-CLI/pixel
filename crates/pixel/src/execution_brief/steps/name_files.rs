@@ -112,19 +112,50 @@ struct Pair {
     kebab: String,
 }
 
+/// Tracked-file count above which `name-files` filters `git ls-files` instead
+/// of running a single-threaded filesystem `WalkBuilder` over the whole tree.
+const LARGE_TREE_FILES: usize = 10_000;
+/// Maximum daemon search hits fetched for compound definitions.
+const DAEMON_DEF_HITS: usize = 200;
+
 fn run(ctx: &Ctx) -> String {
     let prompt = ctx.prompt;
     let pairs = compounds(prompt);
     // Without git the script still searched the tree; it only lacked the index.
     let files = ctx.files().unwrap_or(&[]);
-    let Some(listing) = source_files(ctx) else {
-        return String::new();
-    };
     let rows = stage_rows(files);
     let safe = Safe::new(ctx.root());
     let candidates = module_paths(&safe, &rows, prompt);
-    let mut misses = HashSet::new();
-    let defs = definitions(ctx, &listing, &pairs, &candidates, &mut misses);
+    let mut misses: HashSet<&str> = HashSet::new();
+    let daemon_defs = definitions_via_daemon(ctx, &pairs);
+    let (listing, defs) = match daemon_defs {
+        Some(defs) => (tracked_sources(files), defs),
+        None if pairs.is_empty() && files.len() > LARGE_TREE_FILES => {
+            (tracked_sources(files), BTreeMap::new())
+        }
+        None => {
+            let Some(listing) = source_files(ctx) else {
+                return String::new();
+            };
+            let defs = definitions(ctx, &listing, &pairs, &candidates, &mut misses);
+            let misses_owned: HashSet<String> = misses.into_iter().map(str::to_owned).collect();
+            let mut found: Vec<String> = Vec::new();
+            for (index, pair) in pairs.iter().enumerate() {
+                for (path, line) in defs.get(&index).into_iter().flatten().take(2) {
+                    found.push(format!(
+                        "### {}:{line} — {} definition (named by the prompt: '{}')",
+                        path.trim_start_matches(['.', '/']),
+                        pair.camel,
+                        pair.kebab.replace('-', " ")
+                    ));
+                    found.extend(body(ctx, path, line.saturating_sub(3).max(1), DEFINITION_LINES));
+                }
+            }
+            let miss_refs: HashSet<&str> = misses_owned.iter().map(String::as_str).collect();
+            found.extend(module_evidence(ctx, &safe, &rows, &candidates, &miss_refs));
+            return finish_run(ctx, prompt, &listing, found);
+        }
+    };
     let mut found: Vec<String> = Vec::new();
     for (index, pair) in pairs.iter().enumerate() {
         for (path, line) in defs.get(&index).into_iter().flatten().take(2) {
@@ -138,6 +169,10 @@ fn run(ctx: &Ctx) -> String {
         }
     }
     found.extend(module_evidence(ctx, &safe, &rows, &candidates, &misses));
+    finish_run(ctx, prompt, &listing, found)
+}
+
+fn finish_run(ctx: &Ctx, prompt: &str, listing: &[String], mut found: Vec<String>) -> String {
     if ctx.timed_out() {
         return String::new();
     }
@@ -359,6 +394,63 @@ fn source_files(ctx: &Ctx) -> Option<Vec<String>> {
 /// `text` up to its first NUL byte: `rg` stops searching a binary file there.
 fn text_part(text: &str) -> &str {
     text.split('\0').next().unwrap_or("")
+}
+
+/// Source files filtered from the already-listed tracked paths (no filesystem walk).
+fn tracked_sources(files: &[String]) -> Vec<String> {
+    files
+        .iter()
+        .filter(|path| is_source(path))
+        .cloned()
+        .collect()
+}
+
+/// Search compound definitions through the warm daemon's trigram index.
+/// Returns `None` when no daemon listens or it did not answer within the
+/// step's deadline, so the caller falls back to the local filesystem walk.
+fn definitions_via_daemon(
+    ctx: &Ctx,
+    pairs: &[Pair],
+) -> Option<BTreeMap<usize, Vec<(String, usize)>>> {
+    let spellings: Vec<(usize, &str)> = pairs
+        .iter()
+        .enumerate()
+        .flat_map(|(index, pair)| [(index, pair.camel.as_str()), (index, pair.snake.as_str())])
+        .collect();
+    if spellings.is_empty() {
+        return None;
+    }
+    let mut ordered: Vec<&str> = spellings
+        .iter()
+        .map(|(_, word)| *word)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    ordered.sort_by_key(|word| Reverse(word.len()));
+    let alternatives: Vec<String> = ordered.iter().map(|word| regex::escape(word)).collect();
+    let pattern = format!(
+        r"(struct|class|fn|def|const|enum|interface|type)\s+({})\b",
+        alternatives.join("|")
+    );
+    let globs: Vec<String> = SRC.iter().map(|glob| (*glob).to_owned()).collect();
+    let rows = ctx.search_matches(&pattern, &globs, DAEMON_DEF_HITS)?;
+    let word_rxs: Vec<Option<Regex>> = alternatives
+        .iter()
+        .map(|word| Regex::new(&format!(r"\b{word}\b")).ok())
+        .collect();
+    let mut found: BTreeMap<usize, Vec<(String, usize)>> = BTreeMap::new();
+    for (path, line_number, line) in rows {
+        let carried = ordered
+            .iter()
+            .zip(&word_rxs)
+            .find(|(_, rx)| rx.as_ref().is_some_and(|rx| rx.is_match(&line)));
+        if let Some((word, _)) = carried {
+            for (index, _) in spellings.iter().filter(|(_, spelling)| spelling == word) {
+                found.entry(*index).or_default().push((path.clone(), line_number));
+            }
+        }
+    }
+    Some(found)
 }
 
 /// One search for the definition of every compound, grouped by pair index.

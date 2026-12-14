@@ -104,6 +104,50 @@ impl Ctx<'_> {
         crate::unwrap_response(response).ok()
     }
 
+    /// Search content through the warm daemon's trigram index (`Request::Search`
+    /// with `stale_ok: true`). Returns `None` when no daemon listens or it did
+    /// not answer within the step's deadline, signalling the caller to fall
+    /// back to a local filesystem scan.
+    pub(super) fn search_matches(
+        &self,
+        pattern: &str,
+        globs: &[String],
+        limit: usize,
+    ) -> Option<Vec<(String, usize, String)>> {
+        let data = self.graph(&Request::Search {
+            pattern: pattern.to_owned(),
+            json: true,
+            limit: Some(limit),
+            offset: None,
+            paths: None,
+            scope: None,
+            globs: globs.to_vec(),
+            types: Vec::new(),
+            stale_ok: true,
+        })?;
+        let matches = data.get("matches")?.as_array()?;
+        let mut out = Vec::with_capacity(matches.len());
+        for row in matches {
+            let Some(path) = row.get("path").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(line) = row
+                .get("line")
+                .and_then(Value::as_u64)
+                .and_then(|n| usize::try_from(n).ok())
+            else {
+                continue;
+            };
+            let text = row
+                .get("text")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            out.push((path.to_owned(), line, text));
+        }
+        Some(out)
+    }
+
     /// The symbols of the graph named `name` (`pixel find-symbol`).
     pub(super) fn symbols_named(&self, name: &str) -> Vec<Sym> {
         self.graph(&Request::Symbol {
@@ -416,5 +460,34 @@ mod tests {
         assert_eq!(hops[1].name, "stop");
         assert_eq!(hops[1].line, 9);
         assert_eq!(ctx.call_path("a", "none"), None, "found: false is no chain");
+    }
+
+    #[test]
+    fn search_matches_queries_daemon_with_stale_ok_and_globs() {
+        let dir = repo(&[("src/a.rs", "pub fn batch_reader() {}\n")]);
+        let daemon = FakeGraph::serve(dir.path(), |request| {
+            assert_eq!(request["op"], "search");
+            assert_eq!(request["stale_ok"], json!(true));
+            assert_eq!(request["globs"], json!(["*.rs"]));
+            assert_eq!(request["limit"], json!(10));
+            json!({
+                "matches": [
+                    {"path": "src/a.rs", "line": 1, "text": "pub fn batch_reader() {}"}
+                ]
+            })
+        });
+        let ctx = ctx(dir.path());
+        let rows = ctx
+            .search_matches("batch_reader", &["*.rs".to_owned()], 10)
+            .expect("daemon search answered");
+        assert_eq!(
+            rows,
+            vec![(
+                "src/a.rs".to_owned(),
+                1,
+                "pub fn batch_reader() {}".to_owned()
+            )]
+        );
+        assert_eq!(daemon.requests().len(), 1);
     }
 }

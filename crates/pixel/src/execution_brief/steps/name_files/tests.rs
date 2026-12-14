@@ -427,18 +427,67 @@ fn definition_scan_should_only_rule_out_files_without_any_module_spelling() {
         ("also.rs", "use other_module::parse;"),
         ("hidden.rs", "mod exit_codes;"),
     ]);
-    let ctx = Ctx::new(dir.path(), EXIT_PROMPT, "", Instant::now() + Duration::from_secs(5));
+    let ctx = Ctx::new(
+        dir.path(),
+        EXIT_PROMPT,
+        "",
+        Instant::now() + Duration::from_secs(5),
+    );
     let listing = ["miss.rs", "hit.rs", "also.rs", "gone.rs"].map(str::to_owned);
     let mut misses = HashSet::new();
-    let modules = [("a".into(), "exit_codes".into()), ("b".into(), "other_module".into())];
-    definitions(&ctx, &listing, &compounds(EXIT_PROMPT), &modules, &mut misses);
+    let modules = [
+        ("a".into(), "exit_codes".into()),
+        ("b".into(), "other_module".into()),
+    ];
+    definitions(
+        &ctx,
+        &listing,
+        &compounds(EXIT_PROMPT),
+        &modules,
+        &mut misses,
+    );
     assert_eq!(misses, HashSet::from(["miss.rs"]));
     let rows = ["miss.rs", "hidden.rs", "hit.rs", "also.rs"];
     let safe = Safe::new(dir.path());
-    let found = module_references(&ctx, &safe, &rows, &["exit_codes", "other_module"], &misses);
-    assert_eq!(found, [
-        ("also.rs".into(), 1, "other_module".into()),
-        ("hidden.rs".into(), 1, "exit_codes".into()),
-        ("hit.rs".into(), 1, "exit_codes".into()),
-    ]);
+    let found = module_references(
+        &ctx,
+        &safe,
+        &rows,
+        &["exit_codes", "other_module"],
+        &misses,
+    );
+    assert_eq!(
+        found,
+        [
+            ("also.rs".into(), 1, "other_module".into()),
+            ("hidden.rs".into(), 1, "exit_codes".into()),
+            ("hit.rs".into(), 1, "exit_codes".into()),
+        ]
+    );
+}
+
+#[test]
+fn compound_definitions_use_warm_daemon_search_when_available() {
+    use super::super::graph::testing::FakeGraph;
+    use serde_json::json;
+
+    let dir = repo(&[(
+        "src/batch.rs",
+        "pub struct BatchReader {\n    pub size: usize,\n}\n",
+    )]);
+    let daemon = FakeGraph::serve(dir.path(), |request| {
+        assert_eq!(request["op"], "search");
+        assert_eq!(request["stale_ok"], json!(true));
+        json!({
+            "matches": [
+                {"path": "src/batch.rs", "line": 1, "text": "pub struct BatchReader {"}
+            ]
+        })
+    });
+    let out = run(&STEP, dir.path(), "how does batch reader work?", "[PIXEL:BRIEF]\n");
+    assert!(
+        out.contains("### src/batch.rs:1 — BatchReader definition"),
+        "{out}"
+    );
+    assert_eq!(daemon.requests().len(), 1);
 }

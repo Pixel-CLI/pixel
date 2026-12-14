@@ -26,11 +26,11 @@
 //! end the hook) and must stop at [`Ctx::timed_out`]: it shares the process,
 //! so the brief cannot kill it the way it kills a script at its budget.
 
-use std::cell::OnceCell;
 use std::fs::OpenOptions;
 use std::io::Read;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use pixel_git::{FILE_LISTING_MAX_OUTPUT_BYTES, GitOptions, GitRunner};
@@ -128,6 +128,10 @@ impl Step {
     }
 }
 
+/// Shared lazy tracked-file listing (`git ls-files -z`), computed at most once
+/// across every step of one brief.
+pub(crate) type SharedTracked = Arc<OnceLock<Option<Vec<String>>>>;
+
 /// What a step is given: the request a probe gets on stdin, and the files of
 /// the repository, read through the brief's deadline.
 pub(crate) struct Ctx<'a> {
@@ -139,7 +143,7 @@ pub(crate) struct Ctx<'a> {
     pub(crate) kind: Option<&'a str>,
     root: &'a Path,
     deadline: Instant,
-    tracked: OnceCell<Option<Vec<String>>>,
+    tracked: SharedTracked,
 }
 
 impl<'a> Ctx<'a> {
@@ -150,8 +154,13 @@ impl<'a> Ctx<'a> {
             kind: None,
             root,
             deadline,
-            tracked: OnceCell::new(),
+            tracked: Arc::new(OnceLock::new()),
         }
+    }
+
+    /// Share one `git ls-files -z` cell across every step of the same brief.
+    pub(crate) fn with_tracked(self, tracked: SharedTracked) -> Self {
+        Self { tracked, ..self }
     }
 
     /// The same request, for a brief of question kind `kind`.
@@ -578,5 +587,20 @@ mod tests {
         )
         .with_kind(kind.as_deref());
         print!("<<<STEP\n{}STEP>>>\n", (step.run)(&ctx));
+    }
+
+    #[test]
+    fn shared_tracked_reuses_one_git_ls_files_across_contexts() {
+        let dir = testing::repo(&[("a.rs", "fn a() {}\n"), ("b.rs", "fn b() {}\n")]);
+        let shared: SharedTracked = Arc::new(OnceLock::new());
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let first = Ctx::new(dir.path(), "p", "b", deadline).with_tracked(Arc::clone(&shared));
+        let listed = first.files().expect("tracked files").to_vec();
+        assert_eq!(listed, vec!["a.rs".to_owned(), "b.rs".to_owned()]);
+        // Remove .git so a second git ls-files call would fail; the second Ctx
+        // must read the shared cached listing instead of spawning git again.
+        std::fs::remove_dir_all(dir.path().join(".git")).unwrap();
+        let second = Ctx::new(dir.path(), "p", "b", deadline).with_tracked(shared);
+        assert_eq!(second.files().expect("cached listing"), listed.as_slice());
     }
 }

@@ -53,6 +53,20 @@ pub(super) struct Walk<'a, 'b> {
     lines: HashMap<String, Rc<Vec<String>>>,
 }
 
+/// Map extension suffixes (`.rs`, `.py`) to `Request::Search` globs (`*.rs`).
+fn ext_globs(exts: &[&str]) -> Vec<String> {
+    exts.iter().map(|ext| format!("*{ext}")).collect()
+}
+
+/// Cap used when `count_ci` queries the warm daemon's trigram index: enough
+/// to rank rare prompt words accurately without scanning every match in a
+/// large repository.
+const DAEMON_COUNT_CAP: usize = 500;
+
+/// Cap used when a filtered regex search fetches candidate lines from the
+/// warm daemon before applying a caller predicate.
+const DAEMON_FILTERED_CAP: usize = 400;
+
 impl<'a, 'b> Walk<'a, 'b> {
     pub(super) fn new(ctx: &'a Ctx<'b>) -> Self {
         Self {
@@ -179,6 +193,69 @@ impl<'a, 'b> Walk<'a, 'b> {
         Some(hits)
     }
 
+    /// Search files ending in `exts` for regex `pattern`, filtered by
+    /// `matches`, using the warm daemon's trigram index when available and
+    /// falling back to the local tree walk otherwise.
+    pub(super) fn grep_regex(
+        &mut self,
+        exts: &[&str],
+        limit: usize,
+        pattern: &str,
+        matches: &dyn Fn(&str, &str) -> bool,
+    ) -> Option<Vec<Hit>> {
+        if limit == 0 {
+            return Some(Vec::new());
+        }
+        let globs = ext_globs(exts);
+        let fetch = if limit < DAEMON_FILTERED_CAP {
+            (limit.saturating_mul(16)).min(DAEMON_FILTERED_CAP)
+        } else {
+            DAEMON_FILTERED_CAP
+        };
+        if let Some(rows) = self.ctx.search_matches(pattern, &globs, fetch) {
+            let mut hits = Vec::new();
+            for (path, line, text) in rows {
+                if matches(&path, &text) {
+                    hits.push(Hit { path, line, text });
+                    if hits.len() >= limit {
+                        break;
+                    }
+                }
+            }
+            return Some(hits);
+        }
+        self.grep(exts, limit, matches)
+    }
+
+    /// `rg -l` backed by the warm daemon's trigram index for `pattern` when
+    /// available, falling back to [`Self::files_matching`] otherwise.
+    pub(super) fn files_matching_regex(
+        &mut self,
+        exts: &[&str],
+        limit: usize,
+        pattern: &str,
+        matches: &dyn Fn(&str) -> bool,
+    ) -> Option<Vec<String>> {
+        if limit == 0 {
+            return Some(Vec::new());
+        }
+        let globs = ext_globs(exts);
+        let fetch = limit.saturating_mul(4).min(DAEMON_FILTERED_CAP);
+        if let Some(rows) = self.ctx.search_matches(pattern, &globs, fetch) {
+            let mut found = Vec::new();
+            for (path, _, text) in rows {
+                if matches(&text) && !found.contains(&path) {
+                    found.push(path);
+                    if found.len() >= limit {
+                        break;
+                    }
+                }
+            }
+            return Some(found);
+        }
+        self.files_matching(exts, limit, matches)
+    }
+
     /// `rg -i -F needle`: the lines that hold `needle` (lowercase) in any case.
     pub(super) fn grep_ci(
         &mut self,
@@ -186,6 +263,18 @@ impl<'a, 'b> Walk<'a, 'b> {
         limit: usize,
         needle: &str,
     ) -> Option<Vec<Hit>> {
+        if limit == 0 {
+            return Some(Vec::new());
+        }
+        let pattern = format!("(?i){}", regex::escape(needle));
+        let globs = ext_globs(exts);
+        if let Some(rows) = self.ctx.search_matches(&pattern, &globs, limit) {
+            return Some(
+                rows.into_iter()
+                    .map(|(path, line, text)| Hit { path, line, text })
+                    .collect(),
+            );
+        }
         let mut hits = Vec::new();
         for path in self.files(exts)? {
             if self.ctx.timed_out() {
@@ -210,13 +299,29 @@ impl<'a, 'b> Walk<'a, 'b> {
         Some(hits)
     }
 
-    /// Count matching lines for every lowercase literal in a single walk.
+    /// Count matching lines for every lowercase literal in one daemon query
+    /// when a warm daemon is serving, falling back to a single local walk.
     pub(super) fn count_ci(&mut self, exts: &[&str], needles: &[String]) -> Option<Vec<usize>> {
+        if needles.is_empty() {
+            return Some(Vec::new());
+        }
         let mut totals = vec![0; needles.len()];
+        let alternatives: Vec<_> = needles.iter().map(|s| regex::escape(s)).collect();
+        let globs = ext_globs(exts);
+        let pattern = format!("(?i)({})", alternatives.join("|"));
+        let cap = DAEMON_COUNT_CAP.saturating_mul(needles.len()).min(2_000);
+        if let Some(rows) = self.ctx.search_matches(&pattern, &globs, cap) {
+            for (_, _, text) in rows {
+                let lower = text.to_lowercase();
+                for (count, needle) in totals.iter_mut().zip(needles) {
+                    *count += usize::from(lower.contains(needle.as_str()));
+                }
+            }
+            return Some(totals);
+        }
         // Negative filter only. A single regex match cannot credit overlapping
         // terms, and each term counts at most once per line. If compilation
         // exceeds the regex size limit, keep the same literal comparisons.
-        let alternatives: Vec<_> = needles.iter().map(|s| regex::escape(s)).collect();
         let any = regex::Regex::new(&alternatives.join("|")).ok();
         for path in self.files(exts)? {
             if self.ctx.timed_out() {
@@ -320,5 +425,47 @@ mod tests {
         assert!(!kept(&mut walk, "b"), "6 + 6 is over the cap");
         assert!(kept(&mut walk, "c"), "6 + 4 is exactly the cap");
         assert!(!kept(&mut walk, "d"), "10 + 1 is over the cap");
+    }
+
+    #[test]
+    fn walk_prefers_warm_daemon_search_for_grep_and_counts() {
+        use super::super::graph::testing::FakeGraph;
+        use serde_json::json;
+
+        let dir = tempfile::tempdir().unwrap();
+        let daemon = FakeGraph::serve(dir.path(), |request| {
+            assert_eq!(request["op"], "search");
+            assert_eq!(request["stale_ok"], json!(true));
+            json!({
+                "matches": [
+                    {"path": "src/err.rs", "line": 7, "text": "bail!(\"timeout exceeded\")"},
+                    {"path": "src/other.rs", "line": 3, "text": "let timeout = 5;"}
+                ]
+            })
+        });
+        let ctx = Ctx::new(
+            dir.path(),
+            "p",
+            "b",
+            Instant::now() + Duration::from_secs(15),
+        );
+        let mut walk = Walk::new(&ctx);
+        let ci = walk.grep_ci(&[".rs"], 10, "timeout").unwrap();
+        assert_eq!(ci.len(), 2);
+        assert_eq!(ci[0].path, "src/err.rs");
+        assert_eq!(
+            walk.count_ci(&[".rs"], &["timeout".to_owned()]).unwrap(),
+            vec![2]
+        );
+        let filtered = walk
+            .grep_regex(&[".rs"], 5, "timeout", &|_, line| line.contains("bail!"))
+            .unwrap();
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].line, 7);
+        let files = walk
+            .files_matching_regex(&[".rs"], 5, "timeout", &|line| line.contains("bail!"))
+            .unwrap();
+        assert_eq!(files, vec!["src/err.rs".to_owned()]);
+        assert_eq!(daemon.requests().len(), 4);
     }
 }
