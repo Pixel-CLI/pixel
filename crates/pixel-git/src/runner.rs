@@ -25,22 +25,34 @@ pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(120);
 /// larger than 1 MiB.
 pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 1_048_576;
 
-/// Cap for calls that enumerate repo-wide path lists (`ls-files`, `ls-tree`,
-/// `status --porcelain`, `diff --name-status`, `diff --unified=0`). A real
-/// repo can legitimately produce enumeration output well past 1 MiB — tens of
-/// thousands of tracked files, or a large untracked tree — and treating
-/// that overflow as "empty" is a correctness/safety bug, not graceful
-/// degradation: it has previously caused the index to appear empty above
-/// ~25k files and, far worse, caused `pixel rescue --apply`'s dirty-file
-/// guard to see a large untracked tree, overflow `status --porcelain`, and
-/// silently conclude "nothing is dirty" — overwriting uncommitted work with
-/// no strategy flag given. Large monorepos (~500k–1M tracked files, matching
-/// `pixel_index::shard::MAX_FILE_COUNT`) exceed 64 MiB on `git ls-tree -r -z`
-/// because each entry carries mode, type, 40-byte OID and path. `read_capped`
-/// grows its buffer dynamically from empty, so raising this ceiling to 256 MiB
-/// costs zero memory on smaller repositories while still bounding worst-case
-/// memory use.
-pub const ENUMERATION_MAX_OUTPUT_BYTES: usize = 256 * 1024 * 1024;
+/// Cap for calls that enumerate repo-wide path lists, diffs, status, or
+/// history (`status --porcelain`, `diff --name-status`, `diff --unified=0`,
+/// `merge-tree`, history scans). A real repo can legitimately produce output
+/// well past 1 MiB — tens of thousands of tracked files, or a large untracked
+/// tree — and treating that overflow as "empty" is a correctness/safety bug,
+/// not graceful degradation: it has previously caused the index to appear
+/// empty above ~25k files and, far worse, caused `pixel rescue --apply`'s
+/// dirty-file guard to see a large untracked tree, overflow `status
+/// --porcelain`, and silently conclude "nothing is dirty" — overwriting
+/// uncommitted work with no strategy flag given. 64 MiB bounds diffs, status
+/// and history scans while leaving room for legitimate repo-wide outputs.
+pub const ENUMERATION_MAX_OUTPUT_BYTES: usize = 64 * 1024 * 1024;
+
+/// Dedicated stdout cap for repository-wide file listings (`git ls-tree -r -z`,
+/// `git ls-tree -r --name-only -z`, `git ls-files -z`). Large monorepos
+/// (~500k–1M tracked files, matching `pixel_index::shard::MAX_FILE_COUNT`)
+/// exceed 64 MiB on `ls-tree -r -z` and `ls-files -s -z` because each entry
+/// carries mode, type, 40-byte OID and path. `read_capped` grows its buffer
+/// dynamically from empty, so 256 MiB costs zero extra memory on smaller
+/// repositories while keeping diffs, status, history scans and stderr under
+/// their stricter limits.
+pub const FILE_LISTING_MAX_OUTPUT_BYTES: usize = 256 * 1024 * 1024;
+
+/// Ceiling for captured subprocess stderr even when stdout uses a widened cap
+/// (`BLOB_MAX_OUTPUT_BYTES`, `ENUMERATION_MAX_OUTPUT_BYTES`, or
+/// `FILE_LISTING_MAX_OUTPUT_BYTES`). A stricter `max_output_bytes` still wins,
+/// so callers setting tighter budgets keep them on stderr too.
+pub const DEFAULT_MAX_STDERR_BYTES: usize = DEFAULT_MAX_OUTPUT_BYTES;
 
 /// Cap for blob-content reads (`show_blob`). Must stay
 /// equal to `pixel_index::index::MAX_FILE_BYTES` (currently 4 MiB) — that
@@ -95,6 +107,9 @@ impl GitOutput {
 pub struct GitRunner {
     root: PathBuf,
     options: GitOptions,
+    /// True when the caller configured `max_output_bytes` via `with_options`
+    /// or `with_max_output_bytes`; false for `GitRunner::new`'s default.
+    explicit_output_cap: bool,
 }
 
 impl GitRunner {
@@ -103,6 +118,7 @@ impl GitRunner {
         Self {
             root: root.into(),
             options: GitOptions::default(),
+            explicit_output_cap: false,
         }
     }
 
@@ -110,6 +126,7 @@ impl GitRunner {
         Self {
             root: root.into(),
             options,
+            explicit_output_cap: true,
         }
     }
 
@@ -118,11 +135,11 @@ impl GitRunner {
     }
 
     /// A runner over the same root and timeout, with `max_output_bytes`
-    /// overridden. Lets individual plumbing calls (enumeration vs. blob
-    /// reads vs. small fixed-shape output) pick the cap appropriate to their
-    /// own worst-case legitimate output size, instead of every call sharing
-    /// one construction-time default that is too small for some call sites
-    /// and unnecessarily large for others.
+    /// overridden. Lets individual plumbing calls (file listing vs.
+    /// enumeration vs. blob reads vs. small fixed-shape output) pick the cap
+    /// appropriate to their own worst-case legitimate output size, instead of
+    /// every call sharing one construction-time default that is too small for
+    /// some call sites and unnecessarily large for others.
     pub fn with_max_output_bytes(&self, max_output_bytes: Option<usize>) -> Self {
         Self {
             root: self.root.clone(),
@@ -130,7 +147,21 @@ impl GitRunner {
                 timeout: self.options.timeout,
                 max_output_bytes,
             },
+            explicit_output_cap: true,
         }
+    }
+
+    /// Apply a plumbing method's default stdout cap without loosening a
+    /// stricter budget the caller explicitly set on this runner.
+    pub(crate) fn with_default_output_cap(&self, default_cap: usize) -> Self {
+        let cap = if self.explicit_output_cap {
+            self.options
+                .max_output_bytes
+                .map_or(default_cap, |existing| existing.min(default_cap))
+        } else {
+            default_cap
+        };
+        self.with_max_output_bytes(Some(cap))
     }
 
     /// Runs `git -C <root> <args>`, enforcing the configured timeout and
@@ -242,7 +273,7 @@ impl GitRunner {
         }
         let check_args = ["cat-file", "--batch-check"];
         let check = self
-            .with_max_output_bytes(Some(ENUMERATION_MAX_OUTPUT_BYTES))
+            .with_default_output_cap(ENUMERATION_MAX_OUTPUT_BYTES)
             .run_with_stdin(&check_args, &input)?;
         if !check.success() {
             return Err(GitError::NonZeroExit {
@@ -400,15 +431,41 @@ fn execute_output(
     execute_output_with_stdin(cmd, args_for_err, options, None)
 }
 
+/// Effective stderr cap for a command: never exceeds `stderr_ceiling` even
+/// when stdout uses a wider cap, while preserving any stricter stdout budget.
+fn effective_stderr_cap(max_stdout: Option<usize>, stderr_ceiling: usize) -> Option<usize> {
+    Some(max_stdout.map_or(stderr_ceiling, |cap| cap.min(stderr_ceiling)))
+}
+
 /// `execute_output` with an optional stdin payload. `None` closes the
 /// child's stdin (`Stdio::null`); `Some` pipes it and writes the bytes from
 /// a writer thread so the timeout loop below keeps running while the child
 /// consumes them. A child that exits before reading everything (a broken
 /// pipe) is not an error here: its exit code and stderr say what happened.
 fn execute_output_with_stdin(
-    mut cmd: Command,
+    cmd: Command,
     args_for_err: Vec<String>,
     options: &GitOptions,
+    input: Option<Vec<u8>>,
+) -> Result<GitOutput, GitError> {
+    execute_output_with_caps(
+        cmd,
+        args_for_err,
+        options.timeout,
+        options.max_output_bytes,
+        DEFAULT_MAX_STDERR_BYTES,
+        input,
+    )
+}
+
+/// [`execute_output_with_stdin`] with explicit stdout and stderr ceilings so
+/// tests can inject small budgets for both streams independently.
+fn execute_output_with_caps(
+    mut cmd: Command,
+    args_for_err: Vec<String>,
+    timeout: Option<Duration>,
+    max_out: Option<usize>,
+    stderr_ceiling: usize,
     input: Option<Vec<u8>>,
 ) -> Result<GitOutput, GitError> {
     cmd.stdout(Stdio::piped());
@@ -436,7 +493,7 @@ fn execute_output_with_stdin(
     }
     let stdout = child.stdout.take().expect("piped stdout");
     let stderr = child.stderr.take().expect("piped stderr");
-    let max_out = options.max_output_bytes;
+    let max_err = effective_stderr_cap(max_out, stderr_ceiling);
     let sender = tx.clone();
     std::thread::spawn(move || {
         let _ = sender.send(ProcessEvent::Stdout(read_capped(stdout, max_out)));
@@ -444,7 +501,7 @@ fn execute_output_with_stdin(
     let sender = tx.clone();
     std::thread::spawn(move || {
         let _ = sender.send(ProcessEvent::Stderr(
-            read_capped(stderr, max_out).unwrap_or_default(),
+            read_capped(stderr, max_err).unwrap_or_default(),
         ));
     });
     let pid = child.id();
@@ -460,7 +517,7 @@ fn execute_output_with_stdin(
         let mut stderr = None;
         let mut exited = false;
         while stdout.is_none() || stderr.is_none() || !input_done || !exited {
-            let event = match options.timeout {
+            let event = match timeout {
                 Some(timeout) => rx.recv_timeout(timeout.saturating_sub(start.elapsed())),
                 None => rx
                     .recv()
@@ -1017,11 +1074,117 @@ mod tests {
     }
 
     #[test]
-    fn enumeration_cap_covers_large_monorepo_ls_tree_output() {
-        // 1M files × ~150 B/entry on `git ls-tree -r -z` is ~150 MiB; 256 MiB
-        // covers the shard format's 1M-file ceiling with headroom while still
-        // bounding runaway subprocess output.
-        assert_eq!(ENUMERATION_MAX_OUTPUT_BYTES, 256 * 1024 * 1024);
+    fn widened_stdout_cap_keeps_stderr_bounded() {
+        // Widening stdout past the stderr ceiling (as file listings do) must
+        // not widen stderr capture: stdout up to its budget still succeeds,
+        // stderr within its ceiling is kept, and stderr past its ceiling is
+        // capped rather than buffered up to the stdout limit.
+        let mut within = Command::new("sh");
+        within.args(["-c", "printf '%0200d' 0; printf '%020d' 0 >&2"]);
+        let out = execute_output_with_caps(
+            within,
+            vec!["sh".into()],
+            Some(Duration::from_secs(5)),
+            Some(256),
+            32,
+            None,
+        )
+        .unwrap();
+        assert_eq!(out.stdout.len(), 200);
+        assert_eq!(out.stderr.len(), 20);
+
+        let mut over = Command::new("sh");
+        over.args(["-c", "printf '%0200d' 0; printf '%064d' 0 >&2"]);
+        let out = execute_output_with_caps(
+            over,
+            vec!["sh".into()],
+            Some(Duration::from_secs(5)),
+            Some(256),
+            32,
+            None,
+        )
+        .unwrap();
+        assert_eq!(out.stdout.len(), 200);
+        assert!(
+            out.stderr.len() <= 32,
+            "stderr must not buffer past its own ceiling when stdout is widened: len={}",
+            out.stderr.len()
+        );
+        assert!(
+            out.stderr.is_empty(),
+            "overflowed stderr must be dropped by read_capped: {:?}",
+            out.stderr
+        );
+    }
+
+    #[test]
+    fn stricter_stdout_cap_remains_enforced_on_stderr() {
+        // When a caller configures a budget tighter than the stderr ceiling,
+        // stderr keeps that stricter limit rather than widening to the ceiling.
+        let mut within = Command::new("sh");
+        within.args(["-c", "printf '%010d' 0; printf '%012d' 0 >&2"]);
+        let out = execute_output_with_caps(
+            within,
+            vec!["sh".into()],
+            Some(Duration::from_secs(5)),
+            Some(16),
+            32,
+            None,
+        )
+        .unwrap();
+        assert_eq!(out.stdout.len(), 10);
+        assert_eq!(out.stderr.len(), 12);
+
+        let mut over = Command::new("sh");
+        over.args(["-c", "printf '%010d' 0; printf '%024d' 0 >&2"]);
+        let out = execute_output_with_caps(
+            over,
+            vec!["sh".into()],
+            Some(Duration::from_secs(5)),
+            Some(16),
+            32,
+            None,
+        )
+        .unwrap();
+        assert_eq!(out.stdout.len(), 10);
+        assert!(
+            out.stderr.is_empty(),
+            "stderr exceeding the stricter stdout cap must not be buffered: {:?}",
+            out.stderr
+        );
+    }
+
+    #[test]
+    fn default_output_cap_preserves_stricter_caller_budget() {
+        let base = GitRunner::new(".");
+        assert_eq!(
+            base.with_default_output_cap(FILE_LISTING_MAX_OUTPUT_BYTES)
+                .options
+                .max_output_bytes,
+            Some(FILE_LISTING_MAX_OUTPUT_BYTES)
+        );
+        assert_eq!(
+            base.with_default_output_cap(ENUMERATION_MAX_OUTPUT_BYTES)
+                .options
+                .max_output_bytes,
+            Some(ENUMERATION_MAX_OUTPUT_BYTES)
+        );
+        let strict = base.with_max_output_bytes(Some(128));
+        assert_eq!(
+            strict
+                .with_default_output_cap(FILE_LISTING_MAX_OUTPUT_BYTES)
+                .options
+                .max_output_bytes,
+            Some(128)
+        );
+        let enum_capped = base.with_max_output_bytes(Some(ENUMERATION_MAX_OUTPUT_BYTES));
+        assert_eq!(
+            enum_capped
+                .with_default_output_cap(FILE_LISTING_MAX_OUTPUT_BYTES)
+                .options
+                .max_output_bytes,
+            Some(ENUMERATION_MAX_OUTPUT_BYTES)
+        );
     }
 
     #[test]

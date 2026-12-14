@@ -5,11 +5,11 @@
 //!
 //! A hung `git` (a credential helper, a network filesystem, a long wait on
 //! `index.lock`) froze every graph refresh with no deadline, and a huge
-//! `ls-files` or `status` was read whole into memory. `mvp-*` may not depend
-//! on `pixel-git`, whose `GitRunner` bounds both, so this module does the
-//! same job for the few commands `tree` and `git_index` run: the child is
-//! killed at the deadline or once its stdout passes the cap, and the caller
-//! gets a [`Failure`] naming which bound it hit.
+//! `ls-files` or `status` was read whole into memory. This module keeps the
+//! indexer's standalone process runner while sharing its stdout caps directly
+//! with `pixel-git` so the two cannot drift: the child is killed at the
+//! deadline or once its stdout passes the cap, and the caller gets a
+//! [`Failure`] naming which bound it hit.
 
 use std::fmt;
 use std::io::{self, Read, Write};
@@ -22,10 +22,15 @@ use std::time::{Duration, Instant};
 /// a wedged command stops holding the graph.
 pub const GIT_TIMEOUT: Duration = Duration::from_secs(120);
 
-/// The most stdout one git command may produce: 256 MiB, matching `pixel-git`'s
-/// `ENUMERATION_MAX_OUTPUT_BYTES`, since `ls-files` and `status` list every
-/// path of the tree and large monorepos can exceed 64 MiB.
-pub const GIT_MAX_OUTPUT: usize = 256 * 1024 * 1024;
+/// The most stdout a general git command (`status`, `diff`, `rev-parse`, etc.)
+/// may produce: 64 MiB, shared with `pixel-git`'s
+/// [`pixel_git::ENUMERATION_MAX_OUTPUT_BYTES`].
+pub const GIT_MAX_OUTPUT: usize = pixel_git::ENUMERATION_MAX_OUTPUT_BYTES;
+
+/// The most stdout a repository-wide file listing (`ls-files`) may produce:
+/// 256 MiB, shared with `pixel-git`'s
+/// [`pixel_git::FILE_LISTING_MAX_OUTPUT_BYTES`] so the two cannot drift.
+pub const GIT_FILE_LISTING_MAX_OUTPUT: usize = pixel_git::FILE_LISTING_MAX_OUTPUT_BYTES;
 
 /// The stderr kept for an error message; the rest is read and dropped so a
 /// chatty child never blocks on a full pipe.
@@ -68,9 +73,16 @@ impl fmt::Display for Failure {
 }
 
 /// Runs `command` with `input` on its stdin, within [`GIT_TIMEOUT`] and
-/// [`GIT_MAX_OUTPUT`].
+/// [`GIT_MAX_OUTPUT`] (64 MiB).
 pub fn run(command: Command, input: &[u8]) -> Result<Bounded, Failure> {
     run_within(command, input, GIT_TIMEOUT, GIT_MAX_OUTPUT)
+}
+
+/// Runs a repository-wide file-listing `command` (`ls-files`) within
+/// [`GIT_TIMEOUT`] and [`GIT_FILE_LISTING_MAX_OUTPUT`] (256 MiB). Stderr
+/// remains capped at `STDERR_KEPT` (64 KiB).
+pub fn run_file_listing(command: Command, input: &[u8]) -> Result<Bounded, Failure> {
+    run_within(command, input, GIT_TIMEOUT, GIT_FILE_LISTING_MAX_OUTPUT)
 }
 
 enum Event {
@@ -257,9 +269,30 @@ mod tests {
         assert!(matches!(failed, Failure::Io(_)), "{failed:?}");
     }
 
+    /// A stream over 64 MiB overflows `run` (keeping non-listing commands
+    /// bounded at 64 MiB) while succeeding under `run_file_listing` (using
+    /// the shared 256 MiB listing ceiling), with stderr still capped at
+    /// `STDERR_KEPT`.
     #[test]
-    fn default_output_cap_matches_enumeration_ceiling() {
-        assert_eq!(GIT_MAX_OUTPUT, 256 * 1024 * 1024);
+    fn file_listing_cap_accepts_output_past_64mib_while_general_run_and_stderr_stay_capped() {
+        const OVER_64_MIB: usize = GIT_MAX_OUTPUT + 1024;
+        let cmd_str = format!("head -c {OVER_64_MIB} /dev/zero");
+
+        let failed = run(sh(&cmd_str), &[]).unwrap_err();
+        assert!(
+            matches!(failed, Failure::OutputOverCap(cap) if cap == pixel_git::ENUMERATION_MAX_OUTPUT_BYTES),
+            "general run must still overflow at 64 MiB: {failed:?}"
+        );
+
+        let listing_cmd = format!("head -c {OVER_64_MIB} /dev/zero; head -c 200000 /dev/zero >&2");
+        let done = run_file_listing(sh(&listing_cmd), &[])
+            .expect("file listing must accept output past 64 MiB");
+        assert_eq!(done.stdout.len(), OVER_64_MIB);
+        assert_eq!(
+            done.stderr.len(),
+            STDERR_KEPT,
+            "widened listing stdout cap must leave stderr capped at STDERR_KEPT"
+        );
     }
 
     #[test]
