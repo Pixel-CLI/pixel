@@ -305,7 +305,7 @@ fn visibility_of(
     facts: &FactsStore,
     refs: Option<&str>,
     rev_list_total: u64,
-    text_hunks: u64,
+    text_hunks: i64,
 ) -> Value {
     let state = facts.index_state_at(refs);
     let phase_a_done: bool = facts
@@ -376,10 +376,10 @@ struct OpenFacts {
 struct TextHunkCount {
     data_version: i64,
     local_changes: u64,
-    count: u64,
+    count: i64,
 }
 
-fn count_text_hunks(store: &FactsStore) -> Option<u64> {
+fn count_text_hunks(store: &FactsStore) -> Option<i64> {
     store
         .conn()
         .query_row(
@@ -394,7 +394,7 @@ impl OpenFacts {
     /// Reuse the text scan only on this connection. The data version catches
     /// other writers and total_changes catches ingestion on this connection.
     /// Sample before counting so a racing commit forces another scan next time.
-    fn text_hunks(&mut self) -> u64 {
+    fn text_hunks(&mut self) -> i64 {
         let conn = self.store.conn();
         let data_version = conn
             .query_row("PRAGMA data_version", [], |row| row.get::<_, i64>(0))
