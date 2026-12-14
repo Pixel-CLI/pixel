@@ -19,12 +19,16 @@ const PROMPT: &str = "where is `handleError` defined?";
 const SESSION: &str = "feedback-session";
 
 fn indexed(tag: &str) -> Scratch {
+    indexed_body(tag, "")
+}
+
+fn indexed_body(tag: &str, body: &str) -> Scratch {
     let root = Scratch::for_test("brief-feedback-cli", tag);
     std::fs::create_dir_all(root.join("packages/ui")).unwrap();
     std::fs::create_dir_all(root.join("apps/web")).unwrap();
     std::fs::write(
         root.join("packages/ui/handleError.ts"),
-        "export function handleError(e: Error): string {\n  return \"boom \" + e.message;\n}\n",
+        format!("export function handleError(e: Error): string {{\n{body}  return \"boom \" + e.message;\n}}\n"),
     )
     .unwrap();
     std::fs::write(
@@ -933,5 +937,49 @@ fn metrics_should_report_the_brief_and_turn_the_hooks_wrote() {
     assert_eq!(
         report["files"]["injected_and_read"], 1,
         "the Read file was injected"
+    );
+}
+
+#[test]
+fn compact_hook_should_keep_the_definition_but_never_mark_omitted_source_as_sent() {
+    let root = indexed_body(
+        "compact",
+        &"  // omitted source goes here to fill the pack with real lines\n".repeat(42),
+    );
+    let ask = |compact: &str| {
+        pi_brief_eventually(&|| {
+            hook_as(
+                "pi",
+                &root,
+                "prompt-submit",
+                None,
+                &pi_prompt(&root, SESSION),
+                |cmd| {
+                    with_pack(cmd);
+                    cmd.env("PIXEL_BRIEF_COMPACT", compact)
+                        .env("PIXEL_BRIEF_PROBES", "0")
+                        .env("PIXEL_BRIEF_DEDUPE", "1");
+                },
+            )
+        })
+    };
+    let small = ask("1");
+    let brief = pi_context(&small).unwrap();
+    assert!(
+        brief.len() <= 2048 && brief.contains("packages/ui/handleError.ts:1-"),
+        "{brief}"
+    );
+    assert!(brief.contains("1| export function handleError"), "{brief}");
+    assert!(!brief.contains("omitted source") && !brief.contains("Answer from this context"));
+    assert!(!root.join(".pixel/brief-sessions").exists());
+    let lines = log_lines(&root);
+    let prompt = of_kind(&lines, "prompt").pop().unwrap();
+    assert_eq!(prompt["bytes"], brief.len());
+    assert!(strings(&prompt["injected"]).contains(&"packages/ui/handleError.ts"));
+    let full = ask("0");
+    let text = pi_context(&full).unwrap();
+    assert!(
+        text.len() > 2048 && text.contains("omitted source"),
+        "{text}"
     );
 }

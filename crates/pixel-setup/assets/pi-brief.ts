@@ -44,6 +44,7 @@ const run = (
   cwd: string,
   timeout: number,
   signal?: AbortSignal,
+  env = process.env,
 ): Promise<Reply | undefined> =>
   new Promise((done) => {
     if (signal?.aborted) return done(undefined);
@@ -62,7 +63,7 @@ const run = (
         done(undefined);
       }
     };
-    const child = spawn(PIXEL_BIN, args, { cwd, stdio: ["pipe", "pipe", "ignore"] });
+    const child = spawn(PIXEL_BIN, args, { cwd, env, stdio: ["pipe", "pipe", "ignore"] });
     const abort = () => {
       child.kill("SIGKILL");
       finish(null);
@@ -161,6 +162,20 @@ export default function (pi: ExtensionAPI) {
     sessionStart(event.reason === "new" ? "clear" : "startup")(event, ctx));
   pi.on("session_compact", sessionStart("compact"));
 
+  // Pi appends custom messages after the user prompt. Project the outgoing
+  // request only. A resumed conversation has the same boundary, even when
+  // this turn gets no brief or makes multiple tool calls.
+  const currentOnly = process.env.PIXEL_PI_BRIEF_HISTORY === "current";
+  if (currentOnly) {
+    pi.on("context", ({ messages }) => {
+      const start = messages.findLastIndex((message) => message.role === "user");
+      if (start < 1) return;
+      const kept = messages.filter((message, index) =>
+        index >= start || message.role !== "custom" || message.customType !== "pixel-brief");
+      if (kept.length !== messages.length) return { messages: kept };
+    });
+  }
+
   pi.on("before_agent_start", async (event, ctx) => {
     if (event.messageType === "custom") return;
     const prompt = userPrompt(event.prompt ?? "");
@@ -171,6 +186,9 @@ export default function (pi: ExtensionAPI) {
       ctx.cwd,
       BRIEF_TIMEOUT_MS,
       ctx.signal,
+      // Earlier ranges are no longer visible to the model. Let the prompt
+      // request them again without changing the environment of other tools.
+      currentOnly ? { ...process.env, PIXEL_BRIEF_DEDUPE: "0" } : process.env,
     );
     const brief = typeof reply?.context === "string" ? reply.context.trim() : "";
     if (!brief || Buffer.byteLength(brief, "utf8") > MAX_OUTPUT) return;

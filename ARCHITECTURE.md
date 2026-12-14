@@ -1280,6 +1280,7 @@ runs both entry points from Pi's extension events:
 | `SessionStart`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `Stop`, `SessionEnd`, `SubagentStart`, `SubagentStop`, plus `PostToolUseFailure` (Claude) or `Interrupt` (Codex) | `pixel run-hook task-event --provider <host> --event <event>` | Binds coding objectives, gates edits, records tool outcomes, and bounds Stop correction. Global native hooks compose with existing hooks. Once enforced, a task retains its gates if runtime settings change. On `prompt-submit` it also returns the `[PIXEL:BRIEF]` evidence brief as `additionalContext` (see below). On `post-tool-use` from Claude Code or Codex, when a Grep call or a shell `grep`/`rg`/`git grep` command (any command of the line, never a filter after a pipe) names up to three symbols the code graph defines, it returns a `[PIXEL:GRAPH]` block as `additionalContext`: each symbol's definitions and up to eight callers with their call lines (`execution_brief/graph_hint.rs`), asked of a running daemon within 800 ms and off wherever the brief is off. On `SessionStart` and a briefed `UserPromptSubmit` it may start the repository's daemon in the background (see "Keeping a daemon behind the brief"). Every hook of the table also leaves its line in `.pixel/brief-feedback.jsonl` after it has answered the host (`prompt-submit` parts, `post-tool-use`, `tool-failure`, `stop`): the read feedback of the brief, best effort and silent, so it adds no registration and cannot fail a host. |
 | `UserPromptSubmit` (Claude Code and Codex, `brief_parts` entries; default 3) | `pixel run-hook task-event --provider <host> --event prompt-submit --part K/N` | The brief split over `N` hooks (see "A brief larger than one hook"). Part 1 is the entry above with the ledger and the brief; parts 2 to `N` only print their slice. |
 | `before_agent_start` (Pi, `pixel-brief.ts`) | `pixel run-hook task-event --provider pi --event prompt-submit` | Payload `{session_id, cwd, prompt, brief_only: true}` on stdin. `brief_only` (`BRIEF_ONLY` in `task_hook.rs`) keeps the ledger out: no task is bound, nothing is gated or enforced, and the answer is the bare decision `{"decision":"observe","context":<brief>}`. The brief gets the configured `brief_parts` budget (3 by default) as one message, the 3 s hook window, and leaves its line in `.pixel/brief-feedback.jsonl` and the per-session dedupe. A delivered brief adds the `🟩 pixel prompt-submit` `systemMessage` under the same `metrics` rules as the other hosts. The package injects `context` as the `pixel-brief` custom message with the untrusted-data trailer, which its renderer draws as one summary line until a click or the tool-expand key (ctrl+o) opens it, and shows `systemMessage` to the user only (`ctx.ui.notify`, never part of the model's context). A Pi payload without `brief_only` keeps `TaskProvider::Pi`'s ledger-only behaviour and gets no brief. |
+| `context` (Pi, `PIXEL_PI_BRIEF_HISTORY=current` only) | In-memory projection | Omit custom `pixel-brief` messages before the last user prompt from outgoing requests. Keep the transcript and every other message intact. Disable range deduplication for the prompt child so a later question can request the same evidence. |
 | `session_start`, `session_compact` (Pi, `pixel-brief.ts`) | `pixel run-hook task-event --provider pi --event session-start` | Payload `{session_id, cwd, source, brief_only: true}`; `source` is `clear` for a new session, `compact` after a compaction and `startup` otherwise. It may start the repository's daemon and, for `clear` and `compact`, forgets what the brief already sent. |
 | `tool_result` of a bash call that ran `pixel` (Pi, `pixel-brief.ts`) | `pixel run-hook metrics --provider pi` | Claude-shaped payload (`tool_name`, `tool_input.command`, `tool_response`, `cwd`, `session_id`). Relays the finalized Pixel metrics line as `systemMessage`, whether or not the bash result already holds the box, as Codex does; the package shows it to the user only and never rewrites the tool result. |
 | `PostToolUse` (Claude Code, matching `Bash`) | `pixel run-hook metrics --provider claude` | Relays the finalized Pixel metrics line to Claude's `systemMessage` after a shell call. |
@@ -1457,6 +1458,15 @@ attached files above a `## My request:` heading; only the text under the first
 such heading (`user_request`) is the user's, for the continuation check and the
 typed text alike.
 
+On a strong prompt without an explicit path, `task_hook::start_brief`
+passes the canonical working directory relative to the discovered root.
+`execution_brief::chain` moves matching local code ahead of sibling matches
+in the primary text and symbol results before choosing a UID. The directory
+never filters results, removes ambiguity or changes the global retrieval caps.
+The root, explicit paths and prose keep their original chain ranking.
+When a `name-files` lead could put a sibling with the same filename ahead
+of the first block, the step prefers that block's file among its candidates.
+
 Unless `PIXEL_BRIEF_FRENCH=0`, a prompt that pixel-mvp's
 rule reads as French (`mvp_model::language`: two French function words or
 more, outnumbering its English ones) is searched, judged and gated on the
@@ -1622,6 +1632,13 @@ Whatever its tier, every brief then ends on `SKILL_LINE` (`execution_brief/chain
 brief goes through the `pixel` skill (`pixel find-code`, `pixel who-calls`, `pixel search-content`) before grep,
 rg, find or ls. Agents otherwise treated the skill as optional once a brief had arrived. The line is appended in
 `Pending::finish_with_record`, after the part budget and the probes.
+
+With `PIXEL_BRIEF_COMPACT=1`, the CLI and prompt hooks project oversized
+blocks after probes into at most 2,048 UTF-8 bytes including that line.
+`execution_brief/chain/compact.rs` keeps complete locations, prioritizes
+definitions and labels the result partial. Projected blocks do not mark
+source ranges as delivered. The decision records the projected size and
+feedback includes only retained paths already known to the chain.
 
 **The region pack** (`execution_brief/region_pack.rs`, built by `pack_evidence`
 after the packet is complete) replaces the packet with the source an agent
@@ -2189,7 +2206,9 @@ The allocation-budget test bounds allocations while reading request frames.
   Linux),
   `board-event.yml` (a secret-free PR signal) and `board-sync.yml`
   (its default-branch receiver checks the PR source and reads live state
-  and closing links from GitHub to update project 3),
+  and closing links from GitHub to update project 3. For same-repository
+  stacks without GitHub links it checks the first line against open issues.
+  Changes to the receiver on main also reconcile existing open stacks),
   `cancel-stale.yml` (immediate cleanup when a PR closes, plus an hourly
   fallback at minute 17; a sweep is limited to five minutes),
   `release-prepare-scope.yml`, `pages.yml` (the website) and `scorecard.yml`

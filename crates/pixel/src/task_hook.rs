@@ -1731,11 +1731,24 @@ fn start_brief(
     parts: u8,
 ) -> Option<crate::execution_brief::chain::Pending> {
     let prompt = brief_prompt(provider, event, payload)?;
-    let root = crate::discover_root(&payload_cwd(provider, payload)).ok()?;
+    let cwd = payload_cwd(provider, payload);
+    let root = crate::discover_root(&cwd).ok()?;
+    // Antigravity may already have reduced the workspace to its index root.
+    // Only take a hint from a real directory inside that same checkout.
+    let directory = string(payload, &["cwd"])
+        .filter(|value| !value.is_empty())
+        .map_or(cwd.as_path(), Path::new);
+    let directory = (directory != root)
+        .then(|| directory.canonicalize().ok())
+        .flatten()
+        .filter(|path| path.is_dir())
+        .and_then(|path| path.strip_prefix(&root).ok().map(Path::to_path_buf))
+        .filter(|path| !path.as_os_str().is_empty());
     // The files the session is working on: its transcript's recent tool
     // calls and the dirty files of the tree. Only the path is taken here; the
     // transcript is read, for paths alone, inside the brief's own window.
     let session = crate::execution_brief::chain::Session {
+        directory,
         id: brief_session(payload).map(str::to_string),
         transcript: string(payload, &["transcript_path", "transcriptPath"])
             .map(std::path::PathBuf::from),

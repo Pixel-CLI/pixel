@@ -7,6 +7,10 @@ name: Board sync
 # Keep PROJECTS_TOKEN on the default branch. The signal has no secrets and
 # this job consumes no PR code, artifacts, caches or checkout.
 on:
+  # Existing stacked PRs need no body edit when this workflow lands.
+  push:
+    branches: [main]
+    paths: [.github/workflows/board-sync.yml]
   workflow_run:
     workflows: [Board event]
     types: [completed]
@@ -16,13 +20,14 @@ permissions: {}
 jobs:
   sync:
     if: >-
-      github.event.workflow_run.event == 'pull_request' &&
-      github.event.workflow_run.conclusion == 'success' &&
-      (github.event.workflow_run.path == '.github/workflows/board-event.yml' ||
-       startsWith(github.event.workflow_run.path, '.github/workflows/board-event.yml@'))
+      (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+      (github.event.workflow_run.event == 'pull_request' &&
+       github.event.workflow_run.conclusion == 'success' &&
+       (github.event.workflow_run.path == '.github/workflows/board-event.yml' ||
+        startsWith(github.event.workflow_run.path, '.github/workflows/board-event.yml@')))
     # Serialize reads and writes per PR. A delayed signal reads live state.
     concurrency:
-      group: board-sync-${{ github.event.workflow_run.head_repository.id }}-${{ github.event.workflow_run.display_title }}
+      group: board-sync-${{ github.event.workflow_run.head_repository.id || 'main' }}-${{ github.event.workflow_run.display_title || 'stacks' }}
       cancel-in-progress: false
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -46,12 +51,6 @@ jobs:
               print("PROJECTS_TOKEN is not set, skipping board sync")
               raise SystemExit(0)
 
-          with open(os.environ["GITHUB_EVENT_PATH"]) as event:
-              run = json.load(event)["workflow_run"]
-          match = re.fullmatch(r"Board PR ([1-9][0-9]{0,8})", run["display_title"])
-          if not match:
-              raise SystemExit("Invalid board event")
-          number = int(match[1])
           owner, repo = os.environ["GITHUB_REPOSITORY"].split("/")
 
           def graphql(query, **variables):
@@ -61,12 +60,18 @@ jobs:
                       args.extend(["-F" if isinstance(value, int) else "-f", f"{key}={value}"])
               return json.loads(subprocess.check_output(args))["data"]
 
-          def pull_request():
+          def pull_request(number, run):
               data = graphql("""
                 query($owner:String!, $name:String!, $pr:Int!) {
                   repository(owner:$owner, name:$name) {
                     pullRequest(number:$pr) {
-                      state headRepository { id } headRefName
+                      state headRepository { id } headRefName baseRefName body
+                      baseRepository { id defaultBranchRef { name } }
+                      baseRef {
+                        associatedPullRequests(first:20, states:[OPEN]) {
+                          nodes { number headRefName headRepository { id } }
+                        }
+                      }
                       closingIssuesReferences(first:20) { nodes { id number } }
                     }
                   }
@@ -74,50 +79,132 @@ jobs:
               pr = data["repository"]["pullRequest"]
               # A fork can change the signal's run-name. Bind the PR to
               # GitHub's source repository and branch, even after a push.
-              if (not pr or not pr["headRepository"] or not run["head_repository"]
+              if run is not None and (not pr or not pr["headRepository"] or not run["head_repository"]
                   or pr["headRepository"]["id"] != run["head_repository"]["node_id"]
                   or pr["headRefName"] != run["head_branch"]):
                   raise SystemExit("PR does not match the board event source")
               return pr
 
-          pr = pull_request()
-          # GitHub may link a new closing keyword shortly after saving the PR.
-          if pr["state"] == "OPEN" and not pr["closingIssuesReferences"]["nodes"]:
-              time.sleep(15)
-              pr = pull_request()
-          option, note = statuses[pr["state"]]
-          pending = {issue["id"]: issue["number"] for issue in pr["closingIssuesReferences"]["nodes"]}
+          def stack_targets(pr, number):
+              # Only an open parent in this repository makes a non-default
+              # base a stack. Never treat a merge into that branch as Done.
+              repo_id = pr["baseRepository"]["id"]
+              if (not pr["baseRef"]
+                  or (pr["headRepository"] or {}).get("id") != repo_id):
+                  return set()
+              parents = pr["baseRef"]["associatedPullRequests"]["nodes"]
+              if not any(parent["number"] != number
+                         and parent["headRefName"] == pr["baseRefName"]
+                         and (parent["headRepository"] or {}).get("id") == repo_id
+                         for parent in parents):
+                  return set()
 
-          # Issue.projectItems can omit user-owned boards. Read project 3
-          # directly, matching global issue IDs across repository boundaries.
-          cursor = None
-          while pending:
-              page = graphql("""
-                query($project:ID!, $cursor:String) {
-                  node(id:$project) {
-                    ... on ProjectV2 {
-                      items(first:100, after:$cursor, orderBy:{field:POSITION,direction:DESC}) {
-                        nodes { id content { ... on Issue { id } } }
-                        pageInfo { hasNextPage endCursor }
+              # The PR template puts local closing clauses on line one.
+              # Reject the whole line on prose, Markdown or foreign links.
+              line = pr["body"].partition("\n")[0]
+              declarations = line.split(",")
+              if line != line.lstrip() or len(declarations) > 20:
+                  return set()
+              targets = set()
+              for clause in declarations:
+                  match = re.fullmatch(r"(?:Closes|Fixes|Resolves)[ \t]+#([1-9][0-9]{0,8})",
+                                       clause.strip(), re.IGNORECASE | re.ASCII)
+                  if not match:
+                      return set()
+                  targets.add(int(match[1]))
+              return targets
+
+          def sync(number, run=None):
+              pr = pull_request(number, run)
+              default = pr["baseRepository"]["defaultBranchRef"]["name"]
+              # A deployment only backfills open stacks. Recheck after listing.
+              if run is None and (pr["state"] != "OPEN" or pr["baseRefName"] == default):
+                  return
+              if (pr["baseRefName"] == default and pr["state"] == "OPEN"
+                  and not pr["closingIssuesReferences"]["nodes"]):
+                  # GitHub may link a new closing keyword shortly after saving the PR.
+                  time.sleep(15)
+                  pr = pull_request(number, run)
+              pending = {issue["id"]: issue["number"] for issue in pr["closingIssuesReferences"]["nodes"]}
+              stacked = set()
+              if pr["baseRefName"] != default:
+                  if pr["state"] == "MERGED":
+                      return
+                  if not pending:
+                      stacked = stack_targets(pr, number)
+              if run is None and not stacked:
+                  return
+              update_board(number, pr, pending, stacked)
+
+          def update_board(number, pr, pending, stacked):
+              option, note = statuses[pr["state"]]
+              # Issue.projectItems can omit user-owned boards. Match native
+              # links by global ID and stack hints by repository ID and number.
+              cursor = None
+              while pending or stacked:
+                  page = graphql("""
+                    query($project:ID!, $cursor:String) {
+                      node(id:$project) {
+                        ... on ProjectV2 {
+                          items(first:100, after:$cursor, orderBy:{field:POSITION,direction:DESC}) {
+                            nodes { id content { ... on Issue { id number state repository { id } } } }
+                            pageInfo { hasNextPage endCursor }
+                          }
+                        }
                       }
-                    }
-                  }
-                }""", project=PROJECT_ID, cursor=cursor)["node"]["items"]
-              for item in page["nodes"]:
-                  issue = pending.pop((item["content"] or {}).get("id"), None)
-                  if issue is None:
-                      continue
-                  graphql("""
-                    mutation($project:ID!, $item:ID!, $field:ID!, $option:String!) {
-                      updateProjectV2ItemFieldValue(input:{
-                        projectId:$project, itemId:$item, fieldId:$field,
-                        value:{singleSelectOptionId:$option}
-                      }) { projectV2Item { id } }
-                    }""", project=PROJECT_ID, item=item["id"], field=STATUS_FIELD_ID, option=option)
-                  print(f"PR {number} ({pr['state']}): issue {issue} set to {note}")
-              if not page["pageInfo"]["hasNextPage"]:
-                  break
-              cursor = page["pageInfo"]["endCursor"]
-          for issue in pending.values():
-              print(f"Issue {issue} is not on the board")
+                    }""", project=PROJECT_ID, cursor=cursor)["node"]["items"]
+                  for item in page["nodes"]:
+                      content = item["content"] or {}
+                      issue = pending.pop(content.get("id"), None)
+                      if (content.get("number") in stacked and content["state"] == "OPEN"
+                          and content["repository"]["id"] == pr["baseRepository"]["id"]):
+                          issue = content["number"]
+                          stacked.remove(issue)
+                      if issue is None:
+                          continue
+                      graphql("""
+                        mutation($project:ID!, $item:ID!, $field:ID!, $option:String!) {
+                          updateProjectV2ItemFieldValue(input:{
+                            projectId:$project, itemId:$item, fieldId:$field,
+                            value:{singleSelectOptionId:$option}
+                          }) { projectV2Item { id } }
+                        }""", project=PROJECT_ID, item=item["id"], field=STATUS_FIELD_ID, option=option)
+                      print(f"PR {number} ({pr['state']}): issue {issue} set to {note}")
+                  if not page["pageInfo"]["hasNextPage"]:
+                      break
+                  cursor = page["pageInfo"]["endCursor"]
+              for issue in [*pending.values(), *stacked]:
+                  print(f"Issue {issue} has no eligible board item")
+
+          def open_stacks():
+              cursor = None
+              while True:
+                  repository = graphql("""
+                    query($owner:String!, $name:String!, $cursor:String) {
+                      repository(owner:$owner, name:$name) {
+                        defaultBranchRef { name }
+                        pullRequests(first:100, after:$cursor, states:[OPEN]) {
+                          nodes { number baseRefName }
+                          pageInfo { hasNextPage endCursor }
+                        }
+                      }
+                    }""", owner=owner, name=repo, cursor=cursor)["repository"]
+                  page = repository["pullRequests"]
+                  for pr in page["nodes"]:
+                      if pr["baseRefName"] != repository["defaultBranchRef"]["name"]:
+                          yield pr["number"]
+                  if not page["pageInfo"]["hasNextPage"]:
+                      return
+                  cursor = page["pageInfo"]["endCursor"]
+
+          if os.environ["GITHUB_EVENT_NAME"] == "push":
+              for number in open_stacks():
+                  sync(number)
+          else:
+              with open(os.environ["GITHUB_EVENT_PATH"]) as event:
+                  run = json.load(event)["workflow_run"]
+              match = re.fullmatch(r"Board PR ([1-9][0-9]{0,8})", run["display_title"])
+              if not match:
+                  raise SystemExit("Invalid board event")
+              sync(int(match[1]), run)
           PY

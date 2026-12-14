@@ -52,12 +52,16 @@ use super::sent::{self, Seen};
 use super::session_paths::{self, SessionPaths};
 use super::{SOURCE_EXTENSIONS, Signal, brief_signal, names_code};
 
+mod compact;
+
 /// Opening line of the block; a host and a test find the brief by it.
 pub(crate) const BRIEF_TAG: &str = "[PIXEL:BRIEF]";
 /// Settings key of the opt-out (`brief: false` in `.pixel/config.yaml`).
 pub(crate) const BRIEF_FEATURE: &str = "brief";
 /// Environment opt-out: `0`, `false` or `off` silences the brief.
 pub(crate) const BRIEF_ENV: &str = "PIXEL_BRIEF";
+/// Final evidence projection for both CLI and hooks.
+const COMPACT_ENV: &str = "PIXEL_BRIEF_COMPACT";
 /// The one window shared by every operation of one brief, measured from the
 /// moment the hook receives the prompt, for a brief started in `root`: three
 /// seconds by default, because a machine running a dozen agent sessions slows
@@ -977,6 +981,8 @@ impl Admission {
 /// What the chain has learned, shared between the worker and the hook.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Brief {
+    /// A tie-break for literal matches, never a filter on the repository.
+    directory: Option<PathBuf>,
     /// A scope-bound lookup never falls back to an unqualified homonym.
     scoped_calls: Option<scoped_calls::Answer>,
     staleness: Staleness,
@@ -1323,6 +1329,20 @@ impl Brief {
     }
 }
 
+/// Move local code ahead of its homonyms while preserving the original
+/// order within each group. A local test double must not displace production.
+fn prefer_directory<T>(hits: &mut [T], dir: &Path, plan: &Plan, path: impl Fn(&T) -> &str) {
+    if hits.len() < 2 {
+        return;
+    }
+    let (tests, docs) = answer::cues(&plan.typed);
+    hits.sort_by_key(|hit| {
+        let path = path(hit);
+        !Path::new(path).starts_with(dir)
+            || answer::demoted(path, tests || plan.kind == QuestionKind::Tests, docs)
+    });
+}
+
 fn edit<T>(state: &Mutex<Brief>, change: impl FnOnce(&mut Brief) -> T) -> T {
     change(&mut state.lock().unwrap_or_else(PoisonError::into_inner))
 }
@@ -1444,6 +1464,15 @@ pub(crate) fn run(plan: &Plan, evidence: &dyn Evidence, state: &Mutex<Brief>, de
             .clone()
             .map(|phrase| format!("pixel find-code {}", super::routes::q(&phrase)));
     });
+    // Keep an explicit file authoritative and leave the prose fusion alone.
+    // Both graph definitions and their text fallback need the same ordering.
+    let directory = edit(state, |brief| {
+        brief
+            .directory
+            .as_ref()
+            .filter(|_| brief.signal == Some(Signal::Strong) && plan.anchors.paths().is_empty())
+            .cloned()
+    });
     let pinned = pin_named_files(plan, evidence, state, deadline);
     // Files named by path and all read need no word search: a stem such as
     // `scheduler` would only add prose mentions of it above nothing.
@@ -1453,17 +1482,22 @@ pub(crate) fn run(plan: &Plan, evidence: &dyn Evidence, state: &Mutex<Brief>, de
         && spend(state, deadline)
     {
         match evidence.files_matching(&term, deadline) {
-            Ok(found) => edit(state, |brief| {
-                brief.answered += 1;
-                brief.searched = true;
-                let capped = found.capped;
-                brief.absorb(found, admit_json);
-                if capped {
-                    brief.unresolved.push(format!(
-                        "search stopped at {SEARCH_ROWS} rows, the file list is a prefix"
-                    ));
+            Ok(mut found) => {
+                if let Some(dir) = &directory {
+                    prefer_directory(&mut found.hits, dir, plan, |hit| &hit.path);
                 }
-            }),
+                edit(state, |brief| {
+                    brief.answered += 1;
+                    brief.searched = true;
+                    let capped = found.capped;
+                    brief.absorb(found, admit_json);
+                    if capped {
+                        brief.unresolved.push(format!(
+                            "search stopped at {SEARCH_ROWS} rows, the file list is a prefix"
+                        ));
+                    }
+                })
+            }
             Err(reason) => edit(state, |brief| {
                 brief.unresolved.push(format!("search {term}: {reason}"));
             }),
@@ -1495,7 +1529,10 @@ pub(crate) fn run(plan: &Plan, evidence: &dyn Evidence, state: &Mutex<Brief>, de
         && spend(state, deadline)
     {
         match evidence.symbols(&name, deadline) {
-            Ok(hits) => {
+            Ok(mut hits) => {
+                if let Some(dir) = &directory {
+                    prefer_directory(&mut hits, dir, plan, |hit| &hit.path);
+                }
                 let (pick, note) = pick_uid(&hits, &name, &plan.anchors.paths());
                 let target = pick.map_or_else(|| name.clone(), |hit| hit.uid.clone());
                 let single = hits.len() == 1 && pick.is_some();
@@ -2722,6 +2759,8 @@ pub(crate) const CONTEXT_ENV: &str = "PIXEL_BRIEF_CONTEXT";
 /// What a host tells the brief about the session a prompt belongs to.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Session {
+    /// The hook's working directory relative to the repository, below its root.
+    pub(crate) directory: Option<PathBuf>,
     /// The host's id for the session, when it names one: the key of what the
     /// session has been sent (see `sent`).
     pub(crate) id: Option<String>,
@@ -2733,6 +2772,7 @@ pub(crate) struct Session {
 /// What a brief does around its chain besides running it.
 #[derive(Default)]
 pub(crate) struct Around {
+    pub(crate) directory: Option<PathBuf>,
     /// Where the decision is recorded, when it is.
     pub(crate) log: Option<PathBuf>,
     /// The repository a central mirror records for, when the central log is on.
@@ -2965,17 +3005,36 @@ impl Pending {
             !brief.silenced,
         );
         let render_started = Instant::now();
-        let (text, stats) = match fit(&brief) {
+        let (text, mut stats) = match fit(&brief) {
             Some((text, stats)) => (Some(text), stats),
             None => (None, AnswerStats::default()),
         };
-        let render_ms = millis(render_started.elapsed());
+        let mut render_ms = millis(render_started.elapsed());
         let probe_started = Instant::now();
         let packed = text.clone();
         let (text, probe_runs) = self.probe_stage(&brief, text);
         let text = self.roster_after_probes(&brief, packed.as_deref(), text);
         let text = text.map(|text| format!("{}\n{SKILL_LINE}", text.trim_end_matches('\n')));
         let probe_ms = (!probe_runs.is_empty()).then(|| millis(probe_started.elapsed()));
+        let mut paths = if text.is_some() {
+            brief.injected_paths(stats.pack_bytes > 0)
+        } else {
+            Vec::new()
+        };
+        let mut text = text;
+        if let Some(full) = text.as_deref()
+            && full.len() > BRIEF_BYTES
+            && std::env::var(COMPACT_ENV).as_deref() == Ok("1")
+        {
+            let projection = Instant::now();
+            (text, paths) = compact::project(full, brief.staleness.line(), &paths);
+            render_ms = render_ms.saturating_add(millis(projection.elapsed()));
+            // A pointer never marks its whole source range as already sent.
+            stats = AnswerStats {
+                fallback: stats.fallback,
+                ..AnswerStats::default()
+            };
+        }
         let recovered = matches!(brief.admission, Admission::Closed(_)) && text.is_some();
         // The daemon start has had the whole brief to launch; a hook about to
         // exit sees it through, for at most the hook bound.
@@ -3043,11 +3102,6 @@ impl Pending {
                 let _ = decision_log::append_central(root, &record.line());
             }
         }
-        let paths = if text.is_some() {
-            brief.injected_paths(stats.pack_bytes > 0)
-        } else {
-            Vec::new()
-        };
         // What the pack just sent is not sent to this session again.
         if let (Some((root, session)), Some(pack), true) =
             (&self.sent, &brief.pack, stats.pack_bytes > 0)
@@ -3121,6 +3175,9 @@ fn try_start_as(
         .filter(|_| dedupe)
         .map_or_default(|id| sent::load(&root, id, pixel_task::now_ms()));
     let sent_to = session_id.filter(|_| dedupe).map(|id| (root.clone(), id));
+    let directory = session
+        .as_ref()
+        .and_then(|session| session.directory.clone());
     let context: Option<ContextSource> = session
         .filter(|_| decision_log::enabled(std::env::var(CONTEXT_ENV).ok().as_deref()))
         .map(|session| -> ContextSource {
@@ -3146,6 +3203,7 @@ fn try_start_as(
         super::intent::judge,
         relevance::judge,
         Around {
+            directory,
             log,
             central,
             starter: Some(Box::new(move || autostart::start_for_prompt(&for_start))),
@@ -3245,6 +3303,7 @@ where
     J: Fn(&str, Instant) -> Option<Verdict> + Send + Sync + 'static,
 {
     let Around {
+        directory,
         log,
         central,
         starter,
@@ -3288,6 +3347,7 @@ where
         Signal::Weak | Signal::Prose => None,
     };
     let state = Arc::new(Mutex::new(Brief {
+        directory,
         scoped_calls: scoped.as_ref().map(|_| scoped_calls::Answer::default()),
         signal: Some(signal),
         // Every rendered pack path gets this line after fitting, including stale notices.
@@ -5115,6 +5175,66 @@ mod tests {
             "{:?}",
             brief.likely_def
         );
+    }
+
+    #[test]
+    fn directory_should_prefer_local_code_without_erasing_ambiguity_or_rewriting_explicit_paths() {
+        let paths = [
+            "app/ui-kit/page.ts",
+            "app/ui/tests/page.ts",
+            "app/ui/first.ts",
+            "app/ui/second.ts",
+        ];
+        let run_from = |directory: &str, prompt: &str| {
+            let mut fake = Fake::new();
+            fake.files = Ok(found(paths.map(|path| hit(path, 2)).to_vec()));
+            fake.symbols = Ok(paths.map(|path| symbol(path, "handleError")).to_vec());
+            let state = Mutex::new(Brief {
+                signal: Some(Signal::Strong),
+                directory: Some(directory.into()),
+                ..Brief::default()
+            });
+            let plan = Plan::from_prompt(prompt).unwrap();
+            run(&plan, &fake, &state, Instant::now() + SECOND);
+            (state.into_inner().unwrap(), fake.calls())
+        };
+        let prompt = "rename handleError";
+        let (local, calls) = run_from("app/ui", prompt);
+        let expected = [paths[2], paths[3], paths[0], paths[1]];
+        assert_eq!(
+            local
+                .files
+                .iter()
+                .map(|hit| hit.path.as_str())
+                .collect::<Vec<_>>(),
+            expected
+        );
+        assert_eq!(
+            local
+                .defined
+                .iter()
+                .map(|hit| hit.path.as_str())
+                .collect::<Vec<_>>(),
+            expected
+        );
+        assert!(!local.unambiguous_def);
+        assert!(
+            local
+                .unresolved
+                .iter()
+                .any(|note| note.contains("4 candidates"))
+        );
+        assert!(
+            calls
+                .iter()
+                .any(|call| call == "callers app/ui/first.ts#handleError#function"),
+            "{calls:?}"
+        );
+        let (outside, _) = run_from("app/other", prompt);
+        assert_eq!(outside.defined[0].path, paths[0]);
+        let (named, _) = run_from("app/ui", "rename handleError in app/ui-kit/page.ts");
+        assert_eq!(named.defined[0].path, paths[0]);
+        assert_eq!(named.files[0].path, paths[0]);
     }
 
     #[test]

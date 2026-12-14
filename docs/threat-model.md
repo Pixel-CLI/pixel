@@ -917,6 +917,10 @@ retention remain those described below.
   directory, written atomically, with the path as a hash and the line numbers,
   forgotten after 24 hours, refused through a linked `.pixel` or `brief-sessions`,
   and never creating `.pixel`; `PIXEL_BRIEF_DEDUPE=0|false|off` turns it off.
+  In Pi, `PIXEL_PI_BRIEF_HISTORY=current` filters earlier Pixel custom
+  messages from outgoing context by role and type, without editing the
+  session file or inspecting message text. Only the prompt child gets
+  deduplication disabled.
 - **Status**: Partial.
 - **Residual**: the recall corpus and the error sink store transcripts and
   argv unredacted (the sink keeps the whole output of every failed `sniper
@@ -1039,7 +1043,12 @@ retention remain those described below.
   receiver uses `PROJECTS_TOKEN`. It consumes no code or artifacts from the
   PR and treats the run name as an untrusted hint. It verifies the source
   repository ID and branch against the PR, then reads the state and closing
-  issues from GitHub and matches issue IDs on project 3. No workflow interpolates `github.event.*` or
+  issues from GitHub and matches issue IDs on project 3. For a local PR
+  targeting another open local PR's branch with no native links, it parses
+  only first-line closing declarations as data. The issue must be open on
+  project 3 and match both repository ID and number. A push changing the
+  receiver on main rechecks existing stacks under the same constraints.
+  No workflow interpolates `github.event.*` or
   `inputs.*` directly in a `run:` script; workflows default to `contents:
   read`; runs of outside contributors wait for a maintainer's approval;
   CodeQL always scans workflows, Python and JavaScript with default security

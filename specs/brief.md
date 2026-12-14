@@ -10,7 +10,10 @@ silence it.
 ## Inputs and output
 
 - **In:** the prompt, a repository root, the number of hook-sized `parts` the
-  caller accepts, and, for a hook, the session (its id and `transcript_path`).
+  caller accepts, and, for a hook, the session (its id, `transcript_path`
+  and working directory). For a named symbol without a path, the hook prefers
+  literal matches in its subdirectory and keeps matches elsewhere available.
+  The index and graph remain repository-wide.
   Only the typed text steers: links are stripped, a pasted block never steers
   the search, and of a long untagged paste only the last paragraph counts. A
   prompt made only of a pasted block is judged on the head of its first
@@ -34,6 +37,14 @@ silence it.
 | `pixel brief` without `--parts` | 3,900 characters | `CLI_CHARS` |
 
 A list that does not fit loses entries and says how many.
+
+In compact mode a larger result is replaced after probes with partial
+pointers. Definition headers and a short numbered line take priority.
+For a packet without region headers, keep complete evidence lines or file
+paths. Return no brief if no complete pointer fits. The projected text
+makes no coverage claim, keeps any staleness warning and records no
+full pack or excerpt as sent. It changes delivery size only. Retrieval
+still uses the normal window and budget.
 
 When a caller question names a nested function, its enclosing function and one
 source file (which may be quoted), the brief gives the declaration and exact indexed call sites as
@@ -202,7 +213,9 @@ stays within `CLI_CHARS` (3,900 characters).
 | `PIXEL_BRIEF=0\|false\|off`, `brief: false` | no brief (`pixel config brief off`, `config.md`) |
 | `PIXEL_BRIEF_WINDOW_MS`, `brief_window_ms` | the window |
 | `PIXEL_BRIEF_PARTS`, `brief_parts` | hook parts of a pack (1 to 8) |
+| `PIXEL_BRIEF_COMPACT=1` | experimental final limit of 2,048 UTF-8 bytes for the Pixel block, including its skill line, before host wrappers. Short briefs are unchanged. |
 | `PIXEL_BRIEF_PACK=0` | the packet instead of the pack |
+| `PIXEL_PI_BRIEF_HISTORY=current` | experimental Pi option at startup. Hide previous turns’ Pixel briefs from model requests, retaining the session file and the current brief across tool calls. Allows repeated ranges. Removing older messages may reduce prefix cache reuse. Unset to restore normal history. |
 | `PIXEL_BRIEF_DEDUPE=0` | send every range again |
 | `PIXEL_BRIEF_CONTEXT=0` | ignore the session's files |
 | `PIXEL_BRIEF_RECEIPT=0`, `PIXEL_BRIEF_ANSWER=0` | drop the search receipt, the excerpts |
