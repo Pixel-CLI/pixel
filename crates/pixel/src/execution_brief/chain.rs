@@ -52,12 +52,16 @@ use super::sent::{self, Seen};
 use super::session_paths::{self, SessionPaths};
 use super::{SOURCE_EXTENSIONS, Signal, brief_signal, names_code};
 
+mod compact;
+
 /// Opening line of the block; a host and a test find the brief by it.
 pub(crate) const BRIEF_TAG: &str = "[PIXEL:BRIEF]";
 /// Settings key of the opt-out (`brief: false` in `.pixel/config.yaml`).
 pub(crate) const BRIEF_FEATURE: &str = "brief";
 /// Environment opt-out: `0`, `false` or `off` silences the brief.
 pub(crate) const BRIEF_ENV: &str = "PIXEL_BRIEF";
+/// Final evidence projection for both CLI and hooks.
+const COMPACT_ENV: &str = "PIXEL_BRIEF_COMPACT";
 /// The one window shared by every operation of one brief, measured from the
 /// moment the hook receives the prompt, for a brief started in `root`: three
 /// seconds by default, because a machine running a dozen agent sessions slows
@@ -2980,17 +2984,36 @@ impl Pending {
             !brief.silenced,
         );
         let render_started = Instant::now();
-        let (text, stats) = match fit(&brief) {
+        let (text, mut stats) = match fit(&brief) {
             Some((text, stats)) => (Some(text), stats),
             None => (None, AnswerStats::default()),
         };
-        let render_ms = millis(render_started.elapsed());
+        let mut render_ms = millis(render_started.elapsed());
         let probe_started = Instant::now();
         let packed = text.clone();
         let (text, probe_runs) = self.probe_stage(&brief, text);
         let text = self.roster_after_probes(&brief, packed.as_deref(), text);
         let text = text.map(|text| format!("{}\n{SKILL_LINE}", text.trim_end_matches('\n')));
         let probe_ms = (!probe_runs.is_empty()).then(|| millis(probe_started.elapsed()));
+        let mut paths = if text.is_some() {
+            brief.injected_paths(stats.pack_bytes > 0)
+        } else {
+            Vec::new()
+        };
+        let mut text = text;
+        if let Some(full) = text.as_deref()
+            && full.len() > BRIEF_BYTES
+            && std::env::var(COMPACT_ENV).as_deref() == Ok("1")
+        {
+            let projection = Instant::now();
+            (text, paths) = compact::project(full, brief.staleness.line(), &paths);
+            render_ms = render_ms.saturating_add(millis(projection.elapsed()));
+            // A pointer never marks its whole source range as already sent.
+            stats = AnswerStats {
+                fallback: stats.fallback,
+                ..AnswerStats::default()
+            };
+        }
         let recovered = matches!(brief.admission, Admission::Closed(_)) && text.is_some();
         let elapsed_ms = millis(self.started.elapsed());
         // The daemon start has had the whole brief to launch; a hook about to
@@ -3058,11 +3081,6 @@ impl Pending {
                 let _ = decision_log::append_central(root, &record.line());
             }
         }
-        let paths = if text.is_some() {
-            brief.injected_paths(stats.pack_bytes > 0)
-        } else {
-            Vec::new()
-        };
         // What the pack just sent is not sent to this session again.
         if let (Some((root, session)), Some(pack), true) =
             (&self.sent, &brief.pack, stats.pack_bytes > 0)

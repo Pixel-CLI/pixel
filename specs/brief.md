@@ -35,6 +35,14 @@ silence it.
 
 A list that does not fit loses entries and says how many.
 
+In compact mode a larger result is replaced after probes with partial
+pointers. Definition headers and a short numbered line take priority.
+For a packet without region headers, keep complete evidence lines or file
+paths. Return no brief if no complete pointer fits. The projected text
+makes no coverage claim, keeps any staleness warning and records no
+full pack or excerpt as sent. It changes delivery size only. Retrieval
+still uses the normal window and budget.
+
 When a caller question names a nested function, its enclosing function and one
 source file (which may be quoted), the brief gives the declaration and exact indexed call sites as
 `path:line`. It marks omitted sites when the list reaches the output limit.
@@ -200,6 +208,7 @@ stays within `CLI_CHARS` (3,900 characters).
 | `PIXEL_BRIEF_WINDOW_MS`, `brief_window_ms` | the window |
 | `PIXEL_BRIEF_PARTS`, `brief_parts` | hook parts of a pack (1 to 8) |
 | `PIXEL_BRIEF_PACK=0` | the packet instead of the pack |
+| `PIXEL_BRIEF_COMPACT=1` | experimental final limit of 2,048 UTF-8 bytes for the Pixel block, including its skill line, before host wrappers. Short briefs are unchanged. |
 | `PIXEL_BRIEF_DEDUPE=0` | send every range again |
 | `PIXEL_BRIEF_CONTEXT=0` | ignore the session's files |
 | `PIXEL_BRIEF_RECEIPT=0`, `PIXEL_BRIEF_ANSWER=0` | drop the search receipt, the excerpts |

@@ -1620,6 +1620,13 @@ brief goes through the `pixel` skill (`pixel find-code`, `pixel who-calls`, `pix
 rg, find or ls. Agents otherwise treated the skill as optional once a brief had arrived. The line is appended in
 `Pending::finish_with_record`, after the part budget and the probes.
 
+With `PIXEL_BRIEF_COMPACT=1`, the CLI and prompt hooks project oversized
+blocks after probes into at most 2,048 UTF-8 bytes including that line.
+`execution_brief/chain/compact.rs` keeps complete locations, prioritizes
+definitions and labels the result partial. Projected blocks do not mark
+source ranges as delivered. The decision records the projected size and
+feedback includes only retained paths already known to the chain.
+
 **The region pack** (`execution_brief/region_pack.rs`, built by `pack_evidence`
 after the packet is complete) replaces the packet with the source an agent
 reads before it answers, as line-numbered blocks of exact lines under one
