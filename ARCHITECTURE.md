@@ -2186,7 +2186,9 @@ The allocation-budget test bounds allocations while reading request frames.
   Linux),
   `board-event.yml` (a secret-free PR signal) and `board-sync.yml`
   (its default-branch receiver checks the PR source and reads live state
-  and closing links from GitHub to update project 3),
+  and closing links from GitHub to update project 3. For same-repository
+  stacks without GitHub links it checks the first line against open issues.
+  Changes to the receiver on main also reconcile existing open stacks),
   `cancel-stale.yml` (immediate cleanup when a PR closes, plus an hourly
   fallback at minute 17; a sweep is limited to five minutes),
   `release-prepare-scope.yml`, `pages.yml` (the website) and `scorecard.yml`
