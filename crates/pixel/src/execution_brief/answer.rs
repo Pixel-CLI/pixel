@@ -265,18 +265,7 @@ pub(crate) fn asks_docs(terms: &[String]) -> bool {
     asks_about(terms, DOC_TERMS)
 }
 
-/// Whether `path` is a test file by its name or its directory.
-pub(crate) fn is_test_path(path: &str) -> bool {
-    let name = path.rsplit('/').next().unwrap_or(path);
-    path.split('/')
-        .any(|part| matches!(part, "tests" | "test" | "__tests__" | "e2e"))
-        || name.contains("_test.")
-        || name.contains("_tests.")
-        || name.contains(".test.")
-        || name.contains(".spec.")
-        || name.starts_with("test_")
-        || name == "tests.rs"
-}
+pub(crate) use pixel_proto::query::is_test_path;
 
 /// Whether `path` is prose or measurement a reader opens for documentation,
 /// not code: markdown and text, `docs/`, `.github/changelog.d/`, `eval/`, a

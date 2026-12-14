@@ -13,6 +13,7 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
+pixel-proto = { path = "../pixel-proto" }
 rustc-hash = "1"
 rusqlite = { workspace = true }
 pixel-git = { path = "../pixel-git" }

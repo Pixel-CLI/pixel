@@ -24,7 +24,7 @@ use super::js::{
     has_script_extension, imported_local_names, proven_getter_functions,
 };
 use super::super::text::{indent as indent_of, re};
-use super::{Ctx, TESTPATH, head, lines_of};
+use super::{Ctx, is_test_or_support_path, head, lines_of};
 use crate::execution_brief::steps::text::SRC;
 
 /// Bytes of the semantic blocks.
@@ -393,7 +393,7 @@ fn id_factories(ctx: &Ctx, sources: &Sources, words: &BTreeSet<String>, out: &mu
     let mut factories: Vec<(String, String, usize, usize)> = Vec::new();
     let mut declared: HashMap<String, Regex> = HashMap::new();
     for (path, lines) in sources.each() {
-        if TESTPATH.is_match(path) {
+        if is_test_or_support_path(path) {
             continue;
         }
         if ctx.timed_out() {
@@ -460,7 +460,7 @@ fn id_factories(ctx: &Ctx, sources: &Sources, words: &BTreeSet<String>, out: &mu
             if ctx.timed_out() {
                 return;
             }
-            if TESTPATH.is_match(caller_path) {
+            if is_test_or_support_path(caller_path) {
                 continue;
             }
             let source = &joined[caller_path];
@@ -521,7 +521,7 @@ fn members(sources: &Sources, receiver: &str, method: &str, prompt: &str, out: &
     let only_lib = LIB.is_match(prompt);
     let uses = re(&format!(r"\bthis\s*\.\s*{}\s*\(", regex::escape(method)));
     for (path, lines) in sources.each() {
-        if TESTPATH.is_match(path) || (only_lib && !path.starts_with("lib/")) {
+        if is_test_or_support_path(path) || (only_lib && !path.starts_with("lib/")) {
             continue;
         }
         let source = lines.join("\n");
@@ -552,7 +552,7 @@ fn members(sources: &Sources, receiver: &str, method: &str, prompt: &str, out: &
 /// factory that returns it and the alias that resolves to it.
 fn request_context(sources: &Sources, requested: &BTreeSet<String>, out: &mut Blocks) {
     for (path, lines) in sources.each() {
-        if !path.ends_with(".py") || TESTPATH.is_match(path) {
+        if !path.ends_with(".py") || is_test_or_support_path(path) {
             continue;
         }
         let len = lines.len();

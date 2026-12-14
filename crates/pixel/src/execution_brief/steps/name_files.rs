@@ -101,10 +101,6 @@ static MODULE_REFERENCE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\b(?:mod|use|import|from|require|include)\b|::")
         .expect("the module-reference pattern is a literal")
 });
-static TEST_PATH: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)(?:^|/)(?:tests?|__tests__|spec)(?:/|$)|(?:^|/)(?:test|spec)[^/]*\.")
-        .expect("the test-path pattern is a literal")
-});
 static BRIEF_HEADER: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?m)^### (\S+)").expect("the brief-header pattern is a literal")
 });
@@ -549,7 +545,7 @@ fn module_paths(safe: &Safe, rows: &[&str], prompt: &str) -> Vec<(String, String
     }
     let mut candidates: Vec<(Reverse<usize>, usize, &str, &str)> = Vec::new();
     for rel in rows {
-        if !is_source(rel) || TEST_PATH.is_match(rel) {
+        if !is_source(rel) || pixel_proto::query::is_test_or_support_path(rel) {
             continue;
         }
         let stem = file_stem(rel);
@@ -618,7 +614,7 @@ fn module_references(ctx: &Ctx, safe: &Safe, rows: &[&str], modules: &[&str]) ->
         .into_iter()
         .filter_map(|(rel, number, text)| {
             let module = modules.iter().find(|module| text.contains(**module))?;
-            (!TEST_PATH.is_match(&rel) && MODULE_REFERENCE.is_match(&text) && safe.regular(&rel))
+            (!pixel_proto::query::is_test_or_support_path(&rel) && MODULE_REFERENCE.is_match(&text) && safe.regular(&rel))
                 .then(|| (rel, number, (*module).to_owned()))
         })
         .collect();

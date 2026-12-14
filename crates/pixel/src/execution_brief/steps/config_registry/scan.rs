@@ -73,9 +73,9 @@ static LINE: LazyLock<Regex> = LazyLock::new(|| {
     let union: Vec<String> = PATTERNS.iter().map(|pattern| format!("(?:{pattern})")).collect();
     Regex::new(&union.join("|")).expect("the scan patterns are literals")
 });
-static TEST_PATH: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(^|/)(test|tests|__tests__|fixtures?|node_modules)/|\.(test|spec)\.")
-        .expect("the test-path pattern is a literal")
+static NON_SOURCE_PATH: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(^|/)(fixtures?|node_modules)/")
+        .expect("the non-source pattern is a literal")
 });
 static TEMPLATE_ENV: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^(?:\.env\.(?:example|sample|template|dist|defaults?)|(?:example|sample)\.env)$")
@@ -157,7 +157,8 @@ pub(super) fn scan(repo: &Repo) -> Option<Vec<Row>> {
         };
         // Only these extensions reach the registry, and no test path does.
         if !(CODE_EXT.iter().chain(&OTHER_EXT)).any(|ext| rel.ends_with(ext))
-            || TEST_PATH.is_match(rel)
+            || pixel_proto::query::is_test_or_support_path(rel)
+            || NON_SOURCE_PATH.is_match(rel)
         {
             continue;
         }

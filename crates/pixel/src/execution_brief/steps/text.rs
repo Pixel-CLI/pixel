@@ -23,13 +23,7 @@ pub(super) static SRC: LazyLock<Regex> = LazyLock::new(|| {
 pub(super) static LETTERS: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"[A-Za-z]{4,}").expect("the letters pattern is a literal"));
 
-/// A path of a test file.
-pub(super) static TESTPATH: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"(^|/)(tests?|__tests__|spec|testdata)/|[._-](test|spec)s?\.\w+$|(^|/)test_\w+\.\w+$|_tests?\.\w+$",
-    )
-    .expect("the test path pattern is a literal")
-});
+pub(super) use pixel_proto::query::is_test_or_support_path;
 
 /// A leading comment, attribute or decorator line of a declaration.
 pub(super) static COMMENT_START: LazyLock<Regex> = LazyLock::new(|| {
@@ -279,10 +273,10 @@ mod tests {
             "b_test.go",
             "c/spec/d.rb",
         ] {
-            assert!(TESTPATH.is_match(yes), "{yes}");
+            assert!(is_test_or_support_path(yes), "{yes}");
         }
         for no in ["src/latest.rs", "a/contest.py", "testing.rs"] {
-            assert!(!TESTPATH.is_match(no), "{no}");
+            assert!(!is_test_or_support_path(no), "{no}");
         }
         let name = |line: &str| {
             let caps = DECL.captures(line)?;

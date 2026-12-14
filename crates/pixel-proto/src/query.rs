@@ -293,18 +293,45 @@ pub fn candidate_uid_in(response: &serde_json::Value, path: &str) -> Option<Stri
         .map(str::to_owned)
 }
 
-/// True for a path whose file is a test by the usual conventions: a
-/// `tests`/`test`/`__tests__`/`spec` directory, or a `_test`, `.test`,
-/// `.spec` or `test_` file name.
-pub fn looks_like_test_path(path: &str) -> bool {
-    let mut parts = path.split('/').rev();
+/// Shared test-file convention for repository-relative paths. Only the
+/// filename carries language-specific markers. A Ruby helper under spec/
+/// need not be a runnable spec (RSpec defaults to `**/*_spec.rb`).
+pub fn is_test_path(path: &str) -> bool {
+    let lower;
+    let path = if path.bytes().any(|b| b.is_ascii_uppercase()) {
+        lower = path.to_ascii_lowercase();
+        &lower
+    } else {
+        path
+    };
+    let mut parts = path.rsplit('/');
     let file = parts.next().unwrap_or_default();
-    let in_test_dir = parts.any(|dir| matches!(dir, "tests" | "test" | "__tests__" | "spec"));
-    in_test_dir
-        || file.starts_with("test_")
-        || file.contains("_test.")
+    parts.any(|dir| matches!(dir, "test" | "tests" | "__tests__" | "e2e"))
+        || matches!(file, "test.rs" | "tests.rs")
         || file.contains(".test.")
         || file.contains(".spec.")
+        || file.ends_with("_spec.rb")
+        || (file.starts_with("test_") && file.ends_with(".py"))
+        || file
+            .rsplit_once('.')
+            .is_some_and(|(stem, _)| stem.ends_with("_test"))
+}
+
+/// Keep the public locate spelling for callers of this API.
+pub use is_test_path as looks_like_test_path;
+
+/// When searching for production code, also set aside test scaffolding.
+/// Test suggestions must never treat an arbitrary fixture as a test case.
+pub fn is_test_or_support_path(path: &str) -> bool {
+    if is_test_path(path) {
+        return true;
+    }
+    let lower = path.to_ascii_lowercase();
+    let mut parts = lower.rsplit('/');
+    let file = parts.next().unwrap_or_default();
+    parts.any(|dir| matches!(dir, "spec" | "specs" | "testdata"))
+        || file.starts_with("test_")
+        || file.contains("_tests.")
 }
 
 /// Distinct test files among the callers a `uses` response lists, sorted.
@@ -811,6 +838,13 @@ mod tests {
             "test/a.js",
             "src/__tests__/a.ts",
             "spec/a_spec.rb",
+            "lib/a_spec.rb",
+            "lib/a_test.rb",
+            "test/unit/user.rb",
+            "src/tests.rs",
+            "src/FOO_Test.RS",
+            "e2e/checkout.js",
+            "src/form.test.jsx",
             "pkg/test_util.py",
             "pkg/handler_test.go",
             "src/a.test.ts",
@@ -822,10 +856,33 @@ mod tests {
             "src/testing.rs",
             "src/contest.rs",
             "src/attest/a.rs",
+            "spec/support/invoice.rb",
+            "src/test_utils.rs",
+            "src/contest_winner.py",
+            "src/store_tests.rs",
+            "src/command_spec.rs",
+            "src/inspector.rb",
+            "src/latest_test.rb.bak",
             "latest.rs",
         ] {
             assert!(!looks_like_test_path(path), "{path}");
         }
+    }
+
+    #[test]
+    fn production_search_also_excludes_test_scaffolding() {
+        for path in [
+            "spec/support/app.rb",
+            "specs/data.json",
+            "testdata/a",
+            "src/store_tests.rs",
+            "test_util.rs",
+        ] {
+            assert!(is_test_or_support_path(path), "{path}");
+            assert!(!is_test_path(path), "{path}");
+        }
+        assert!(is_test_or_support_path("lib/user_spec.rb"));
+        assert!(!is_test_or_support_path("src/contest_winner.py"));
     }
 
     #[test]

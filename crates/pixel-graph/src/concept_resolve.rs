@@ -27,7 +27,7 @@ use rusqlite::params;
 use serde::Serialize;
 use xxhash_rust::xxh3::xxh3_64;
 
-use crate::concept::{ConceptKind, concept_words, normalize};
+use crate::concept::{ConceptKind, concept_words, is_test_path, normalize};
 use crate::store::{ConceptRow, GraphStore, StoreError, SymbolKind, SymbolRow};
 
 /// Maximum number of direct-index candidates made available to the reranker.
@@ -1022,18 +1022,6 @@ fn score_symbol(row: &SymbolRow, phrase: &str, path: &str) -> f64 {
         score *= TEST_PATH_PENALTY;
     }
     score.clamp(0.0, 1.0)
-}
-
-/// True when a path looks like a test file (`test`/`spec`/`__tests__`).
-fn is_test_path(path: &str) -> bool {
-    let p = path.to_lowercase();
-    p.contains("/test/")
-        || p.contains("/tests/")
-        || p.contains("/__tests__/")
-        || p.contains(".test.")
-        || p.contains("_test.")
-        || p.contains(".spec.")
-        || p.contains("_spec.")
 }
 
 /// Split an identifier into lowercased words on non-alphanumeric and

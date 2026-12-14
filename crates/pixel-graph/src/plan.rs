@@ -374,16 +374,7 @@ fn is_entry_point(name: &str, path: &str) -> bool {
     if name == "main" || (name == "init" && path.ends_with(".go")) {
         return true;
     }
-    let file = path.rsplit('/').next().unwrap_or(path);
-    let in_test_dir = path
-        .split('/')
-        .any(|dir| matches!(dir, "test" | "tests" | "__tests__" | "spec"));
-    in_test_dir
-        || file.ends_with("_test.go")
-        || file.ends_with("_test.py")
-        || (file.starts_with("test_") && file.ends_with(".py"))
-        || file.contains(".test.")
-        || file.contains(".spec.")
+    pixel_proto::query::is_test_or_support_path(path)
 }
 
 fn hotspots(

@@ -1176,8 +1176,7 @@ pub(crate) struct Lexical {
 /// names the kind ([`FileKind::named_by`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FileKind {
-    /// A test or spec: under `test/`, `__tests__/`, `spec/` or `specs/`, or named
-    /// `*_test.*`, `*.test.*`, `*.spec.*` or `*_spec.*`.
+    /// A test or its supporting files, including fixtures.
     Test,
     /// Configuration or data: `json`, `yaml`/`yml`, `toml`, or anything under
     /// `locales/`, `locale/` or `i18n/`.
@@ -1194,13 +1193,7 @@ impl FileKind {
         let (dirs, name) = path.rsplit_once('/').unwrap_or(("", &path));
         let mut dirs = dirs.split('/');
         let ext = name.rsplit_once('.').map_or("", |(_, ext)| ext);
-        if dirs
-            .clone()
-            .any(|dir| matches!(dir, "test" | "__tests__" | "spec" | "specs"))
-            || ["_test.", ".test.", ".spec.", "_spec."]
-                .iter()
-                .any(|marker| name.contains(marker))
-        {
+        if pixel_proto::query::is_test_or_support_path(&path) {
             Some(Self::Test)
         } else if matches!(ext, "json" | "yaml" | "yml" | "toml")
             || dirs.any(|dir| matches!(dir, "locales" | "locale" | "i18n"))
