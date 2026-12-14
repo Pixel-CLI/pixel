@@ -519,7 +519,9 @@ Invariants enforced by `Service::handle`:
 - Every retrieval op (`search`, `resolve`, `targets`, `impact`, `uses`,
   `trace`, `changes`, `context`, `symbol`, `processes`, `clusters`, `plan`) gets an
   `epistemics` object. Ops that hit a cap name it in `basis` and mirror it as
-  a warning. Ops that attested nothing get a conservative not-closed-world
+  a warning. The `review_gate` result includes unresolved same-name caller
+  counts in `caps`, independently of the visible findings.
+  Ops that attested nothing get a conservative not-closed-world
   default instead of an implied claim of completeness. `search` also returns
   each cap that fired as `cap_hits` (`{kind, text}`, kinds `byte_cap`,
   `row_limit`, `ranked_pool`, `credential_hidden`), so a reader that already
@@ -533,6 +535,10 @@ Invariants enforced by `Service::handle`:
   `dirty` path list; every other op ships `dirty_count` instead
   (`SnapshotInfo::compact`), so an untracked `vendor/bundle` of 15 000 paths
   does not inflate a `symbol` answer to 240 KB.
+
+`what-changed` names incomplete `uncovered_changes` and `suggested_tests`
+in `caps`. Both set `epistemics.lower_bound` even on the last page, as
+paging through symbols, processes and consumers cannot recover either list.
 
 `impact` reports the strongest complete path among shortest call paths: any
 probable hop makes that path probable; an exact alternative at the same
@@ -559,8 +565,18 @@ Its result carries the same `envelope` (`lower_bound`, `unresolved_same_name`):
 it counts unresolved call sites once per distinct affected name, including
 deleted symbols. A positive count opens `envelope_note` with `lower bound:`
 and sets `epistemics.lower_bound`. Both commands raise assessed risk one
-step for plausible unresolved callers. For Ruby methods, the check uses
+step for plausible unresolved callers. On a modified file with base symbols,
+`what-changed` compares the direct members of classes, modules and scripts.
+If membership is unchanged and the diff touches only member spans on each
+side, the enclosing declaration supplies no change, caller, process or risk
+evidence. Changes to its own lines (including mixins) or direct membership
+still count. Without a base extraction the file-level fallback still applies. For Ruby methods, the check uses
 Ruby sites, receiver and owner evidence, and keeps unknown value receivers.
+For TypeScript and JavaScript functions, an unresolved bare call or reference
+needs the same file or a binding through the import graph. A bare name cannot
+dispatch to a class method. Member calls and callback references use receiver
+evidence from typed fields, direct nominal parameter annotations visible in the
+stored signature and named imports. Unknown value receivers remain possible.
 Other symbols, including deleted definitions without a graph owner, use
 the same-name count for the risk step.
 

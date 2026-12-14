@@ -220,6 +220,11 @@ fn graph_findings(report: &ChangesReport, caps: &mut Vec<String>) -> Vec<ReviewF
     // paths. MEDIUM like `risk-climb`: it names where to look, and no edit
     // of the change can clear it (#555).
     if report.envelope.lower_bound {
+        // Keep the bound even if the findings cap drops its witness.
+        caps.push(format!(
+            "graph lower bound: {} unresolved same-name call site(s)",
+            report.envelope.unresolved_same_name
+        ));
         out.push(ReviewFinding {
             rule: "unresolved-callers-lower-bound".into(),
             severity: REPORT_LEVEL_SEVERITY.into(),

@@ -691,29 +691,102 @@ fn symbol_key(qualified: &str, kind: &str) -> String {
     format!("{qualified}#{kind}")
 }
 
-/// The base side's symbols of `old_path`, keyed by [`symbol_key`] to their
-/// signature and whether that signature is their whole definition
-/// (`RawSymbol::sig_is_definition`); `None` when the blob cannot be read or
-/// parsed.
+struct BaseSymbols {
+    signatures: HashMap<String, (String, bool)>,
+    containers: HashMap<String, Container>,
+}
+
+#[derive(Default)]
+struct Container {
+    members: Vec<String>,
+    own_edit: bool,
+}
+
+/// Attribute each side of the diff in its own coordinates. A class owns
+/// its header and mixins, but a hunk wholly within an existing method
+/// belongs to the method. Only direct children determine membership.
+fn containers<'a>(
+    symbols: impl Iterator<Item = (&'a str, crate::store::SymbolKind, u32, u32)>,
+    ranges: &[(u32, u32)],
+) -> HashMap<String, Container> {
+    use crate::store::SymbolKind::{Class, Function, Method, Module, Script};
+    use std::cmp::Reverse;
+
+    let mut spans: Vec<_> = symbols.collect();
+    spans.sort_by_key(|&(_, kind, start, end)| (start, Reverse(end), kind != Script));
+    let mut owners: Vec<(usize, u32)> = Vec::new();
+    let mut members = HashMap::<usize, Vec<usize>>::default();
+    for (i, &(_, kind, start, end)) in spans.iter().enumerate() {
+        while owners.last().is_some_and(|&(owner, limit)| {
+            limit < end || (limit == end && spans[owner].2 == start && spans[owner].1 != Script)
+        }) {
+            owners.pop();
+        }
+        if let Some(&(parent, _)) = owners.last()
+            && let Some(children) = members.get_mut(&parent)
+        {
+            children.push(i);
+        }
+        if matches!(kind, Class | Module | Script) {
+            members.entry(i).or_default();
+        }
+        // A function added inside a method is not a class member.
+        if matches!(kind, Class | Module | Script | Method | Function) {
+            owners.push((i, end));
+        }
+    }
+
+    let mut result = HashMap::<String, Container>::default();
+    for (i, children) in members {
+        let (name, kind, start, end) = spans[i];
+        let container = result.entry(symbol_key(name, kind.as_str())).or_default();
+        let mut covered = Vec::new();
+        for index in children {
+            let (child, child_kind, first, last) = spans[index];
+            container
+                .members
+                .push(symbol_key(child, child_kind.as_str()));
+            covered.push((first, last));
+        }
+        container.own_edit |= residues(start, end, &covered)
+            .into_iter()
+            .any(|(a, b)| overlaps(ranges, a, b));
+    }
+    for container in result.values_mut() {
+        container.members.sort_unstable();
+    }
+    result
+}
+
+/// Base signatures and direct membership, captured in one extraction.
 fn base_signatures(
     runner: &GitRunner,
     base_ref: Option<&str>,
-    old_path: &str,
-) -> Option<HashMap<String, (String, bool)>> {
-    let content = base_blob(runner, base_ref, old_path)?;
-    let extraction = extract_file(old_path, &content)?;
-    Some(
+    fd: &FileDiff,
+) -> Option<BaseSymbols> {
+    let content = base_blob(runner, base_ref, &fd.old_path)?;
+    let extraction = extract_file(&fd.old_path, &content)?;
+    let containers = containers(
         extraction
             .symbols
-            .into_iter()
-            .map(|s| {
-                (
-                    symbol_key(&s.qualified, s.kind.as_str()),
-                    (s.sig, s.sig_is_definition),
-                )
-            })
-            .collect(),
-    )
+            .iter()
+            .map(|s| (s.qualified.as_str(), s.kind, s.start_line, s.end_line)),
+        &fd.old_ranges,
+    );
+    let signatures = extraction
+        .symbols
+        .into_iter()
+        .map(|s| {
+            (
+                symbol_key(&s.qualified, s.kind.as_str()),
+                (s.sig, s.sig_is_definition),
+            )
+        })
+        .collect();
+    Some(BaseSymbols {
+        signatures,
+        containers,
+    })
 }
 
 /// How a symbol the diff touched changed: `(change, change_basis,
@@ -891,14 +964,14 @@ pub(crate) fn detect_diffs(
         // file status, which `change_basis: "file"` says.
         let base = if fd.status == FileStatus::Modified && base_reads < BASE_EXTRACTION_CAP {
             base_reads += 1;
-            base_signatures(&runner, base_ref, &fd.old_path)
+            base_signatures(&runner, base_ref, fd)
         } else {
             None
         };
         let mut complete_signatures = HashSet::default();
         if base
             .as_ref()
-            .is_some_and(|base| base.values().any(|(_, complete)| *complete))
+            .is_some_and(|base| base.signatures.values().any(|(_, complete)| *complete))
         {
             let mut stmt = store.conn().prepare_cached(
                 "SELECT id FROM symbols WHERE file_id = ?1 AND sig_is_definition = 1",
@@ -907,6 +980,14 @@ pub(crate) fn detect_diffs(
                 complete_signatures.insert(id?);
             }
         }
+        let current = base.as_ref().filter(|b| !b.containers.is_empty()).map(|_| {
+            containers(
+                in_file
+                    .iter()
+                    .map(|s| (s.qualified.as_str(), s.kind, s.start_line, s.end_line)),
+                &fd.added_ranges,
+            )
+        });
         for sym in in_file {
             let hit = match fd.status {
                 FileStatus::Deleted => true,
@@ -915,10 +996,19 @@ pub(crate) fn detect_diffs(
             if !hit {
                 continue;
             }
+            let key = symbol_key(&sym.qualified, sym.kind.as_str());
+            if let Some(old) = base.as_ref().and_then(|b| b.containers.get(&key))
+                && let Some(new) = current.as_ref().and_then(|c| c.get(&key))
+                && !old.own_edit
+                && !new.own_edit
+                && old.members == new.members
+            {
+                continue;
+            }
             let Some((change, change_basis, signature_changed)) = classify(
                 &fd.status,
-                base.as_ref(),
-                &symbol_key(&sym.qualified, sym.kind.as_str()),
+                base.as_ref().map(|b| &b.signatures),
+                &key,
                 &sym.sig,
                 complete_signatures.contains(&sym.id),
             ) else {
