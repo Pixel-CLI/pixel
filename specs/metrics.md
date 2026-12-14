@@ -184,6 +184,13 @@ above it, including the empty subset. A missing relevance answer can also
 be a transport failure. Each bundled probe has its own recorded timeouts,
 maximum duration and bytes. Use `phases.probe_ms` for elapsed probe time
 because probes can overlap. Custom probe names collapse into `other`.
+The probe counters separate ok, empty, skipped, failed and timeout outcomes.
+For timeouts with a recorded budget, `timeout_budget_samples` and
+`min_timeout_budget_ms` describe the shared window at probe-stage entry.
+The budget can be smaller by the time an individual probe starts.
+`brief.timings` gives sample counts, nearest-rank p50 and p95 and maxima
+in milliseconds. Missing measurements are excluded. Concurrent retrieval
+calls overlap and their durations cannot be summed.
 
 `hooks` groups retained feedback by host across versions. Prompt bytes
 describe preparation. `printed_bytes` sums part events and `max_session_bytes`
