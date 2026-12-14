@@ -229,7 +229,10 @@ Every judged prompt, a refusal and a decline included, is one line of
 object. Keys: `ts`, `signal`, `gate`, `reason`, `tier`, `score`, `model`,
 `features`, `best_file`, `judge`, `kind`, `ops`, `answered`, `bytes`, `cut`,
 `deadline_ms`, `elapsed_ms`, `stages` (`search_ms`, `rank_ms`, `render_ms`,
-`probe_ms`), `route` (`daemon` or `local`), `daemon` (`launched`, `running`,
+`probe_ms`, plus optional `relevance_ms`, `meaning_ms`, `word_leads_ms` and
+`judge_ms` for completed plain-prompt calls including errors and no-op judge
+checks, and `pre_probe_ms` and `probe_remaining_ms` for elapsed and remaining
+time on entering a probe stage with recorded runs), `route` (`daemon` or `local`), `daemon` (`launched`, `running`,
 `skipped: …`, `launch failed`), `receipt`, `answer`, `excerpt_bytes`,
 `pack_bytes`, `pack_parts`, `pack_targets`, `pack_located`, `fallback`,
 `enforced`, `typed`, `sha256`, `provenance`. `gate` is one of `open`,

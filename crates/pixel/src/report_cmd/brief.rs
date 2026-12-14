@@ -23,6 +23,12 @@ struct Window {
 struct Probe {
     runs: usize,
     timeouts: usize,
+    ok: usize,
+    empty: usize,
+    skipped: usize,
+    failed: usize,
+    timeout_budget_samples: usize,
+    min_timeout_budget_ms: Option<u64>,
     max_ms: Option<u64>,
     bytes: u64,
 }
@@ -30,6 +36,7 @@ struct Probe {
 #[derive(Default)]
 pub(super) struct Decisions {
     sizes: Vec<u64>,
+    timings: BTreeMap<&'static str, Vec<u64>>,
     missing: usize,
     empty: usize,
     no_answer: usize,
@@ -64,6 +71,23 @@ impl Decisions {
         ) {
             self.no_answer += 1;
         }
+        let stages = &line["stages"];
+        for key in [
+            "search_ms",
+            "rank_ms",
+            "render_ms",
+            "probe_ms",
+            "relevance_ms",
+            "meaning_ms",
+            "judge_ms",
+            "word_leads_ms",
+            "pre_probe_ms",
+            "probe_remaining_ms",
+        ] {
+            if let Some(ms) = stages[key].as_u64() {
+                self.timings.entry(key).or_default().push(ms);
+            }
+        }
         for run in line["probes"].as_array().into_iter().flatten() {
             let name = names
                 .iter()
@@ -72,7 +96,21 @@ impl Decisions {
                 .unwrap_or("other");
             let probe = self.probes.entry(name).or_default();
             probe.runs += 1;
-            probe.timeouts += usize::from(run["outcome"] == "timeout");
+            match run["outcome"].as_str() {
+                Some("timeout") => {
+                    probe.timeouts += 1;
+                    if let Some(ms) = stages["probe_remaining_ms"].as_u64() {
+                        probe.timeout_budget_samples += 1;
+                        probe.min_timeout_budget_ms =
+                            Some(probe.min_timeout_budget_ms.map_or(ms, |min| min.min(ms)));
+                    }
+                }
+                Some("empty") => probe.empty += 1,
+                Some("ok") => probe.ok += 1,
+                Some("skipped") => probe.skipped += 1,
+                Some("failed") => probe.failed += 1,
+                _ => {}
+            }
             probe.max_ms = probe.max_ms.max(run["ms"].as_u64());
             probe.bytes = probe
                 .bytes
@@ -81,6 +119,19 @@ impl Decisions {
     }
 
     pub(super) fn finish(mut self) -> Value {
+        let timings: BTreeMap<_, _> = self
+            .timings
+            .into_iter()
+            .map(|(key, mut values)| {
+                values.sort_unstable();
+                let n = values.len();
+                let at = |percent: usize| values[(n * percent).div_ceil(100) - 1];
+                (
+                    key,
+                    json!({"samples":n,"p50":at(50),"p95":at(95),"max":values.last()}),
+                )
+            })
+            .collect();
         self.sizes.sort_unstable();
         let n = self.sizes.len();
         let rank = |percent: usize| {
@@ -91,7 +142,7 @@ impl Decisions {
         };
         json!({
             "empty":self.empty,"missing_bytes":self.missing,"relevance_no_answer":self.no_answer,
-            "windows_ms":self.windows,"probes":self.probes,
+            "windows_ms":self.windows,"probes":self.probes,"timings":timings,
             "payload_bytes":{"count":n,"p50":rank(50),"p95":rank(95),"max":self.sizes.last(),
                 "total":self.sizes.iter().copied().fold(0u64,u64::saturating_add),
                 "over_2_kib":self.sizes.iter().filter(|&&b|b>2048).count()}

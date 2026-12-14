@@ -981,6 +981,7 @@ impl Admission {
 /// What the chain has learned, shared between the worker and the hook.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Brief {
+    timings: Stages,
     /// A tie-break for literal matches, never a filter on the repository.
     directory: Option<PathBuf>,
     /// A scope-bound lookup never falls back to an unqualified homonym.
@@ -3087,6 +3088,11 @@ impl Pending {
                 rank_ms,
                 render_ms: Some(render_ms),
                 probe_ms,
+                pre_probe_ms: probe_ms
+                    .map(|_| millis(probe_started.saturating_duration_since(self.started))),
+                probe_remaining_ms: probe_ms
+                    .map(|_| millis(self.deadline.saturating_duration_since(probe_started))),
+                ..brief.timings
             },
             route: brief.route,
             daemon,
@@ -3583,6 +3589,20 @@ enum Reply {
     Judge(Option<Verdict>),
 }
 
+/// Time only the call, never the wait for a sibling or the recording lock.
+/// An unfinished call stays absent when the hook takes its snapshot.
+fn timed_search<T>(
+    state: &Mutex<Brief>,
+    slot: impl FnOnce(&mut Stages) -> &mut Option<u64>,
+    search: impl FnOnce() -> T,
+) -> T {
+    let start = Instant::now();
+    let result = search();
+    let ms = millis(start.elapsed());
+    edit(state, |brief| *slot(&mut brief.timings) = Some(ms));
+    result
+}
+
 /// Ask the judge, the relevance probe and the meaning search at once, each
 /// on the shared `deadline`; the probes count against the op budget. Stops
 /// collecting as soon as `settled` says the brief is decided, so a refusal
@@ -3607,26 +3627,38 @@ where
         if ask_relevance {
             let send = send.clone();
             scope.spawn(move || {
-                let _ = send.send(Reply::Relevance(evidence.relevance(typed, deadline)));
+                let _ = send.send(Reply::Relevance(timed_search(
+                    state,
+                    |s| &mut s.relevance_ms,
+                    || evidence.relevance(typed, deadline),
+                )));
             });
         }
         if ask_meaning {
             let send = send.clone();
             scope.spawn(move || {
-                let leads = evidence.meaning(typed, MEANING_LIMIT, deadline);
+                let leads = timed_search(
+                    state,
+                    |s| &mut s.meaning_ms,
+                    || evidence.meaning(typed, MEANING_LIMIT, deadline),
+                );
                 let fallback = leads.is_err();
                 let _ = send.send(Reply::Meaning(leads));
                 if fallback {
-                    let _ = send.send(Reply::Words(evidence.word_leads(
-                        typed,
-                        MEANING_LIMIT,
-                        deadline,
+                    let _ = send.send(Reply::Words(timed_search(
+                        state,
+                        |s| &mut s.word_leads_ms,
+                        || evidence.word_leads(typed, MEANING_LIMIT, deadline),
                     )));
                 }
             });
         }
         scope.spawn(move || {
-            let _ = send.send(Reply::Judge(judge(typed, deadline)));
+            let _ = send.send(Reply::Judge(timed_search(
+                state,
+                |s| &mut s.judge_ms,
+                || judge(typed, deadline),
+            )));
         });
         while let Ok(reply) =
             receive.recv_timeout(deadline.saturating_duration_since(Instant::now()))
@@ -8073,6 +8105,12 @@ mod tests {
         assert!((30..1000).contains(&search), "{search}");
         assert!(record.stages.rank_ms.is_some_and(|ms| ms < 1000));
         assert!(record.stages.render_ms.is_some_and(|ms| ms < 1000));
+        assert!(record.stages.relevance_ms.is_some_and(|ms| ms >= 30));
+        assert!(record.stages.meaning_ms.is_some_and(|ms| ms >= 30));
+        assert!(record.stages.judge_ms.is_some());
+        // Unavailable meaning search ran its word fallback, even if it took <1 ms.
+        assert!(record.stages.word_leads_ms.is_some());
+        assert_eq!(record.stages.probe_remaining_ms, None);
         // No probe is configured here: the stage is absent, not zero.
         assert_eq!(record.stages.probe_ms, None);
         assert!(
@@ -11167,10 +11205,18 @@ mod tests {
         assert!(full.text.unwrap().contains("pub struct Library"));
         let partial = finish(Duration::from_millis(100));
         assert_eq!(slow(&partial), Some("timeout"));
+        let stages = partial.record.stages;
+        assert!(stages.pre_probe_ms.is_some());
+        assert!(
+            stages
+                .probe_remaining_ms
+                .is_some_and(|ms| ms > 0 && ms <= 100)
+        );
         assert!(!partial.record.cut);
         assert_eq!(partial.text, None);
         let expired = finish(Duration::ZERO);
         assert_eq!(expired.record.stages.probe_ms, None);
+        assert_eq!(expired.record.stages.probe_remaining_ms, None);
         assert!(expired.record.probes.is_empty());
     }
 }
