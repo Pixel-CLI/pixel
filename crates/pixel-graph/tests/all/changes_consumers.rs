@@ -659,6 +659,49 @@ fn reordered_attr_reader_names_change_nothing() {
     let _ = std::fs::remove_dir_all(root);
 }
 
+/// An external caller can break without a single byte changing in the
+/// declaration. Compare both directions, including removal of a section.
+#[test]
+fn ruby_visibility_changes_should_name_only_the_affected_signatures() {
+    let source = "class User\n  attr_reader :token\n  def name\n    1\n  end\n  def self.build; end\n  public\n  def untouched; end\nend\n";
+    for (from, to, affected) in [
+        ("def name", "private def name", vec!["name"]),
+        ("def name", "private\n  def name", vec!["name"]),
+        ("attr_reader", "private attr_reader", vec!["token"]),
+        (
+            "attr_reader",
+            "private\n  attr_reader",
+            vec!["name", "token"],
+        ),
+        ("public\n", "private :name\n  public\n", vec!["name"]),
+        ("public\n", "private :token\n  public\n", vec!["token"]),
+        (
+            "public\n",
+            "protected :name, :token\n  public\n",
+            vec!["name", "token"],
+        ),
+        (
+            "public\n",
+            "private :name\n  public :name\n  public\n",
+            vec![],
+        ),
+        ("def name", "protected\n  public def name", vec![]),
+    ] {
+        let changed = source.replace(from, to);
+        let expected: Vec<_> = affected
+            .iter()
+            .map(|name| (name.to_string(), "modified".to_string(), Some(true)))
+            .collect();
+        for (old, new) in [(source, changed.as_str()), (changed.as_str(), source)] {
+            let dir = ruby_repo_with_source("visibility", old);
+            std::fs::write(dir.path().join("app/order.rb"), new).unwrap();
+            let mut signatures = method_changes(&report(dir.path(), Some("HEAD")));
+            signatures.retain(|(_, _, changed)| *changed != Some(false));
+            assert_eq!(signatures, expected, "{old} -> {new}");
+        }
+    }
+}
+
 /// Making the readers private breaks their outside callers: each is
 /// modified with its signature, not skipped as an unchanged declaration.
 #[test]
@@ -684,8 +727,7 @@ fn an_attr_reader_made_private_inline_modifies_every_name() {
 
 /// A `private` section inserted above a line the diff also edits makes the
 /// readers on it private: each is modified with its signature, beside the
-/// name the edit added. (A line the diff leaves alone is not touched, so
-/// the section alone reports nothing there: #1549.)
+/// name the edit added. The following method enters the same section.
 #[test]
 fn a_private_section_above_an_edited_attr_reader_line_modifies_every_name() {
     let root_dir = ruby_repo("attr-private-section");
@@ -706,6 +748,7 @@ fn a_private_section_above_an_edited_attr_reader_line_modifies_every_name() {
             ("params".into(), "modified".into(), Some(true)),
             ("pick".into(), "modified".into(), Some(true)),
             ("token".into(), "added".into(), None),
+            ("total".into(), "modified".into(), Some(true)),
         ]
     );
     let _ = std::fs::remove_dir_all(root);

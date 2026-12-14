@@ -868,7 +868,9 @@ envelope talks to the daemon socket directly.
   in the file replaces the generated one. Each accessor's signature is its
   own declaration with its visibility (`attr_reader :a` out of `attr_reader
   :a, :b`, `private attr_reader :a` under a `private` section, inline or
-  after `private :a`). The graph stores whether the signature fully describes
+  after `private :a`). Ordinary Ruby `def` signatures follow the same rules.
+  When the base is available, changes to visibility count even if the
+  declaration falls outside the diff. The graph stores whether the signature fully describes
   a standalone declaration. When both sides qualify, `changes` skips equal
   signatures on a touched line. A guarded declaration stays eligible for
   impact reporting. Each literal Ruby `delegate` signature keeps its own

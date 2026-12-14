@@ -52,9 +52,9 @@ impl Visibility {
         }
     }
 
-    /// An accessor's signature with this visibility: `private attr_reader
+    /// A method or accessor's signature with this visibility: `private attr_reader
     /// :a`, or the declaration alone when public.
-    fn sign(self, declaration: &str) -> String {
+    pub(super) fn sign(self, declaration: &str) -> String {
         match self {
             Self::Public => declaration.to_string(),
             Self::Private => format!("private {declaration}"),
@@ -206,7 +206,10 @@ pub(super) fn walk_alias_keyword(w: &mut Walker, node: Node, defs: RubyDefs) {
 /// The visibility of a receiver-less `private`/`protected`/`public` call
 /// whose argument `call` is: `private attr_reader :a` makes `a` private
 /// whatever the section says.
-fn inline_visibility<'tree>(w: &Walker, call: Node<'tree>) -> Option<(Node<'tree>, Visibility)> {
+pub(super) fn inline_visibility<'tree>(
+    w: &Walker,
+    call: Node<'tree>,
+) -> Option<(Node<'tree>, Visibility)> {
     let wrapper = call
         .parent()
         .filter(|p| p.kind() == "argument_list")?
@@ -216,6 +219,16 @@ fn inline_visibility<'tree>(w: &Walker, call: Node<'tree>) -> Option<(Node<'tree
     }
     let visibility = Visibility::from_word(&field_text(w, wrapper, "method")?)?;
     Some((wrapper, visibility))
+}
+
+/// A section boundary or named modifier can lie outside the declaration.
+pub(crate) fn visibility_changed(old: &str, new: &str) -> bool {
+    let visibility = |sig: &str| {
+        sig.split_whitespace()
+            .next()
+            .and_then(Visibility::from_word)
+    };
+    visibility(old) != visibility(new)
 }
 
 /// A direct class or module body statement has no surrounding guard.
@@ -230,9 +243,7 @@ fn standalone_declaration(node: Node) -> bool {
 }
 
 /// `private :a, :b` (or `protected`, `public`) in an owner body: Ruby sets
-/// the visibility of the methods already defined under those names, so the
-/// accessors among them take it into their signature. A name defined by a
-/// `def` keeps its signature: visibility in `def` signatures is #1549's.
+/// the visibility of methods already defined under those names.
 pub(super) fn walk_visibility_call(w: &mut Walker, call: Node, method: &str, defs: RubyDefs) {
     let Some(visibility) = Visibility::from_word(method) else {
         return;
@@ -266,7 +277,8 @@ pub(super) fn walk_visibility_call(w: &mut Walker, call: Node, method: &str, def
             .strip_prefix("private ")
             .or_else(|| symbol.sig.strip_prefix("protected "))
             .unwrap_or(&symbol.sig);
-        if declaration.starts_with("attr_reader ")
+        if declaration.split_whitespace().next() == Some("def")
+            || declaration.starts_with("attr_reader ")
             || declaration.starts_with("attr_writer ")
             || declaration.starts_with("attr_accessor ")
         {
