@@ -14,12 +14,14 @@ use std::path::Path;
 
 use serde::Serialize;
 
-use crate::build::{Indexability, graph_file_cap, indexability, symbol_uids};
+use crate::build::{
+    Indexability, content_oid, graph_file_cap, indexability, read_source_file, symbol_uids,
+};
 use crate::concept::is_test_path;
 use crate::extract::{extract_file, lang_of};
 use crate::impact::{file_path_by_id, processes_for_symbol, symbol_by_id};
 use crate::resolve::UnresolvedReach;
-use crate::store::{EdgeKind, Envelope, GraphStore, SymbolRow};
+use crate::store::{EdgeKind, Envelope, GraphStore, SymbolRow, UnresolvedRow};
 use pixel_git::GitRunner;
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
@@ -462,6 +464,51 @@ impl UncoveredRanges {
     fn truncated_total(&self) -> Option<usize> {
         (self.total > self.entries.len()).then_some(self.total)
     }
+}
+
+/// A bare call can lose its coordinates when the last definition goes
+/// away. Re-extract only the deletion's destination, once per file, from
+/// the exact indexed bytes. Keep compact storage and resolution unchanged.
+fn compacted_sites(
+    store: &GraphStore,
+    root: &Path,
+    gone: &[(UnanchoredSymbol, &str)],
+) -> Result<HashMap<String, Vec<UnresolvedRow>>, BoxError> {
+    let mut sites = HashMap::<String, Vec<UnresolvedRow>>::default();
+    for group in gone.chunk_by(|a, b| a.1 == b.1) {
+        let path = group[0].1;
+        let Some(file) = store.file_by_path(path)? else {
+            continue;
+        };
+        let mut names = HashSet::default();
+        for (symbol, _) in group {
+            if store.has_unnamed_call(file.id, &symbol.name)? {
+                names.insert(symbol.name.as_str());
+            }
+        }
+        if names.is_empty() {
+            continue;
+        }
+        let Some(extraction) = read_source_file(&root.join(path))
+            .filter(|bytes| content_oid(bytes) == file.blob_oid)
+            .and_then(|bytes| extract_file(path, &bytes))
+        else {
+            continue;
+        };
+        for call in extraction.calls {
+            if call.receiver.is_none() && names.contains(call.callee_name.as_str()) {
+                sites
+                    .entry(call.callee_name)
+                    .or_default()
+                    .push(UnresolvedRow {
+                        file_id: file.id,
+                        site_line: call.site_line,
+                        kind: "calls".into(),
+                    });
+            }
+        }
+    }
+    Ok(sites)
 }
 
 /// What the change touches that no symbol covers.
@@ -918,11 +965,14 @@ pub(crate) fn detect_diffs(
     // A deleted symbol has no edges left; its former callers are the
     // unresolved sites that still write its name.
     let mut file_symbols: HashMap<i64, Vec<SymbolRow>> = HashMap::default();
+    let compacted = compacted_sites(store, root, &uncovered.unanchored)?;
     for (gone, destination_path) in &uncovered.unanchored {
+        let extra = compacted.get(&gone.name).map_or(&[][..], Vec::as_slice);
         if let BTreeEntry::Vacant(entry) = envelopes.entry(gone.name.clone()) {
             entry.insert(store.envelope_for_name(&gone.name)?);
         }
-        for site in store.unresolved_named(&gone.name)? {
+        let stored = store.unresolved_named(&gone.name)?;
+        for site in stored.iter().chain(extra) {
             // A removed definition has no graph owner to evaluate.
             risk_names.insert(gone.name.clone());
             let symbols = match file_symbols.entry(site.file_id) {
@@ -943,6 +993,13 @@ pub(crate) fn detect_diffs(
         }
     }
 
+    // Count recovered sites once per name, even for multiple deleted owners.
+    for (name, sites) in compacted {
+        if let Some(env) = envelopes.get_mut(&name) {
+            env.lower_bound = true;
+            env.unresolved_same_name += sites.len() as u64;
+        }
+    }
     let lower_bound_names: Vec<_> = envelopes
         .iter()
         .filter_map(|(name, env)| env.lower_bound.then_some(name.as_str()))
