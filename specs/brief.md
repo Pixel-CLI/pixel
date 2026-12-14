@@ -207,8 +207,8 @@ stays within `CLI_CHARS` (3,900 characters).
 | `PIXEL_BRIEF=0\|false\|off`, `brief: false` | no brief (`pixel config brief off`, `config.md`) |
 | `PIXEL_BRIEF_WINDOW_MS`, `brief_window_ms` | the window |
 | `PIXEL_BRIEF_PARTS`, `brief_parts` | hook parts of a pack (1 to 8) |
-| `PIXEL_BRIEF_PACK=0` | the packet instead of the pack |
 | `PIXEL_BRIEF_COMPACT=1` | experimental final limit of 2,048 UTF-8 bytes for the Pixel block, including its skill line, before host wrappers. Short briefs are unchanged. |
+| `PIXEL_BRIEF_PACK=0` | the packet instead of the pack |
 | `PIXEL_BRIEF_DEDUPE=0` | send every range again |
 | `PIXEL_BRIEF_CONTEXT=0` | ignore the session's files |
 | `PIXEL_BRIEF_RECEIPT=0`, `PIXEL_BRIEF_ANSWER=0` | drop the search receipt, the excerpts |
