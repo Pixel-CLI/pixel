@@ -6131,13 +6131,23 @@ mod bridge {
         base: Option<&str>,
         include_tests: bool,
     ) -> Result<Value, String> {
-        pixel_graph::changes::detect(store, root, base, include_tests)
-            .map(to_val)
-            .map_err(es)
+        let report = pixel_graph::changes::detect(store, root, base, include_tests).map_err(es)?;
+        // These lists stay incomplete even on the last page. Name them
+        // separately from the symbol/process/consumer pagination warning.
+        let mut caps = Vec::new();
+        if report.uncovered_lower_bound {
+            caps.push("uncovered_changes incomplete (range cap or unexamined base)");
+        }
+        if report.suggested_tests_lower_bound {
+            caps.push("suggested_tests incomplete (test file cap)");
+        }
+        let mut out = to_val(report);
+        out["caps"] = serde_json::json!(caps);
+        Ok(out)
     }
 
-    /// The deterministic review verdict, findings included, exact same
-    /// pass-through as `changes`: pixel-graph owns the rule semantics.
+    /// The deterministic review verdict, findings included.
+    /// As with `changes`, pixel-graph owns the rule semantics.
     pub fn review(store: &GraphStore, root: &Path, base: Option<&str>) -> Result<Value, String> {
         pixel_graph::review::review(store, root, base)
             .map(to_val)
@@ -8492,6 +8502,75 @@ mod tests {
         assert_eq!(second.data()["symbols_total"].as_u64(), Some(25));
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn assert_changes_cap(resp: &Response, list: &str, count: usize) {
+        assert!(resp.ok, "{resp:?}");
+        let data = resp.data();
+        assert_eq!(data[list].as_array().unwrap().len(), count);
+        let caps = data["caps"].as_array().expect("named list caps");
+        assert_eq!(caps.len(), 1);
+        let cap = caps[0].as_str().unwrap();
+        assert!(cap.contains(list), "{cap}");
+        let epistemics = resp.epistemics.as_ref().unwrap();
+        assert!(epistemics.lower_bound && epistemics.basis.contains(cap));
+        assert!(
+            resp.warnings
+                .iter()
+                .any(|w| w.code == "RESULT_CAPPED" && w.message == cap)
+        );
+    }
+
+    #[test]
+    fn changes_epistemics_names_uncovered_cap_even_without_pagination() {
+        let (_scratch, root) = tmpdir("uncovered-cap");
+        git(&root, &["init", "-q"]);
+        git(&root, &["commit", "--allow-empty", "-qm", "base"]);
+        for i in 0..201 {
+            std::fs::write(root.join(format!("note{i}.md")), "new text\n").unwrap();
+        }
+        git(&root, &["add", "."]);
+        let resp = Service::open(&root).unwrap().handle(Request::Changes {
+            base: Some("HEAD".into()),
+            offset: None,
+            include_tests: false,
+        });
+        assert_eq!(resp.data()["uncovered_lower_bound"], true);
+        assert_eq!(resp.data()["truncated"], false);
+        assert_changes_cap(&resp, "uncovered_changes", 200);
+    }
+
+    #[test]
+    fn changes_epistemics_names_suggested_tests_cap_on_every_page() {
+        let (_scratch, root) = tmpdir("tests-cap");
+        git(&root, &["init", "-q"]);
+        git(&root, &["commit", "--allow-empty", "-qm", "base"]);
+        for i in 0..101 {
+            std::fs::write(
+                root.join(format!("case{i}.test.ts")),
+                format!("export function test{i}() {{ return {i}; }}\n"),
+            )
+            .unwrap();
+        }
+        git(&root, &["add", "."]);
+        let mut svc = Service::open(&root).unwrap();
+        // Paging to the last symbol cannot recover the missing test.
+        for offset in [0, 100] {
+            let resp = svc.handle(Request::Changes {
+                base: Some("HEAD".into()),
+                offset: Some(offset),
+                include_tests: true,
+            });
+            assert_eq!(resp.data()["suggested_tests_lower_bound"], true);
+            assert_eq!(resp.data()["truncated"], offset == 0);
+            assert_changes_cap(&resp, "suggested_tests", 100);
+            assert_eq!(
+                resp.warnings
+                    .iter()
+                    .any(|w| w.message.contains("next_offset")),
+                offset == 0
+            );
+        }
     }
 
     /// `changes` states its completeness three times: the risk step for

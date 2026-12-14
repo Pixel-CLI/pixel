@@ -536,6 +536,10 @@ Invariants enforced by `Service::handle`:
   (`SnapshotInfo::compact`), so an untracked `vendor/bundle` of 15 000 paths
   does not inflate a `symbol` answer to 240 KB.
 
+`what-changed` names incomplete `uncovered_changes` and `suggested_tests`
+in `caps`. Both set `epistemics.lower_bound` even on the last page, as
+paging through symbols, processes and consumers cannot recover either list.
+
 `impact` reports the strongest complete path among shortest call paths: any
 probable hop makes that path probable; an exact alternative at the same
 depth upgrades it before its children are expanded. `searched_depth` names
