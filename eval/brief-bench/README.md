@@ -121,7 +121,7 @@ do not bias the aggregate comparison.
 
 `.github/workflows/perf.yml` scores these 56 questions every Monday with
 `scripts/bench/tool-census/score_brief.py`, through the prompt-submit hook
-route (3 s window, probe floor) and with the commit's own probes frozen by
+route (shared 3 s window) and with the commit's own probes frozen by
 `freeze-home`. `scripts/ci/check-perf.py --label brief` compares the report
 with `.github/perf-baseline.json`: p95 and max `elapsed_ms` at three times
 the baseline, at most three `partial` briefs (cut, or past `deadline_ms`),

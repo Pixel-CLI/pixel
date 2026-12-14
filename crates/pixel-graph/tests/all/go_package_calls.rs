@@ -330,3 +330,115 @@ fn a_go_function_passed_through_a_major_version_import_should_be_referenced() {
     );
     assert_eq!(unresolved_runs(&db), 0);
 }
+
+/// Check the site as well as the target. An alias and a local value named
+/// after the directory can call different functions in the same caller.
+fn run_sites(db: &Path) -> Vec<(u32, EdgeKind, Tier, String)> {
+    let store = GraphStore::open(db).unwrap();
+    let main = store
+        .symbol_by_uid("main.go#main#function")
+        .unwrap()
+        .unwrap();
+    let mut sites: Vec<_> = store
+        .edges_from(main.id, None)
+        .unwrap()
+        .into_iter()
+        .filter_map(|edge| {
+            let target = store.symbol_by_id(edge.dst_id).unwrap().unwrap();
+            (target.name == "Run").then_some((edge.site_line, edge.kind, edge.tier, target.uid))
+        })
+        .collect();
+    sites.sort_unstable_by_key(|site| site.0);
+    sites
+}
+
+#[test]
+fn explicit_go_imports_should_bind_calls_and_callbacks_only_under_the_written_name() {
+    const ALIAS: &str = r#"package main
+import d "example.com/app/internal/daemon"
+func main() {
+    daemon := struct{ Run func() }{Run: func(){}}
+    d.Run()
+    use(d.Run)
+    daemon.Run()
+    use(daemon.Run)
+}
+func use(f func()) { f() }
+"#;
+    const DOT: &str = r#"package main
+import . "example.com/app/internal/daemon"
+func main() {
+    Run()
+    use(Run)
+}
+func use(f func()) { f() }
+"#;
+    const BLANK: &str = r#"package main
+import _ "example.com/app/internal/daemon"
+func main() {
+    daemon := struct{ Run func() }{Run: func(){}}
+    daemon.Run()
+    use(daemon.Run)
+}
+func use(f func()) { f() }
+"#;
+    for (source, line, next, next_line) in [
+        (ALIAS, Some(5), DOT, Some(4)),
+        (DOT, Some(4), BLANK, None),
+        (BLANK, None, ALIAS, Some(5)),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let db = root.path().join(".pixel/graph.db");
+        fs::create_dir_all(db.parent().unwrap()).unwrap();
+        let check = |line: Option<u32>| {
+            let expected = line.map_or_else(Vec::new, |n| {
+                let uid = "internal/daemon/cli.go#Run#function";
+                vec![
+                    (n, EdgeKind::Calls, Tier::Probable, uid.to_owned()),
+                    (n + 1, EdgeKind::References, Tier::Probable, uid.to_owned()),
+                ]
+            });
+            assert_eq!(run_sites(&db), expected);
+        };
+        write(root.path(), "main.go", source);
+        write(root.path(), "internal/daemon/cli.go", DAEMON);
+        build_graph(root.path(), &db).unwrap();
+        check(line); // Even a unique Run must not override the import.
+        write(root.path(), "internal/start/start.go", START);
+        update_file(root.path(), &db, "internal/start/start.go").unwrap();
+        check(line);
+        write(
+            root.path(),
+            "internal/daemon/cli.go",
+            &format!("// rewritten\n{DAEMON}"),
+        );
+        update_file(root.path(), &db, "internal/daemon/cli.go").unwrap();
+        check(line);
+        write(root.path(), "main.go", next);
+        update_file(root.path(), &db, "main.go").unwrap();
+        check(next_line);
+    }
+}
+
+#[test]
+fn a_dot_import_should_not_win_by_path_length_against_another_dot_import() {
+    let root = tempfile::tempdir().unwrap();
+    let db = root.path().join(".pixel/graph.db");
+    fs::create_dir_all(db.parent().unwrap()).unwrap();
+    write(
+        root.path(),
+        "main.go",
+        r#"package main
+import (
+    . "example.com/app/internal/daemon"
+    . "example.com/app/internal/start"
+)
+func main() { Run() }
+"#,
+    );
+    write(root.path(), "internal/daemon/cli.go", DAEMON);
+    write(root.path(), "internal/start/start.go", START);
+    build_graph(root.path(), &db).unwrap();
+    assert_eq!(run_sites(&db), vec![]);
+    assert_eq!(unresolved_runs(&db), 1);
+}

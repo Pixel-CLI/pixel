@@ -65,14 +65,12 @@ tree-sitter-python = "0.25"
 libc = "0.2"
 ureq = { version = "3", default-features = false, features = ["json", "rustls"] }
 tar = "0.4"
+tempfile = "3"
 sha2 = { workspace = true }
 xxhash-rust = { workspace = true }
 
 [dev-dependencies]
 mutants = { workspace = true }
-# Tests read `website/data/agents.toml` and the workspace `Cargo.toml`
-# (tests/cli/docs_drift.rs).
-tempfile = "3"
 # The hook guarantees are checked over generated payloads
 # (tests/cli/hook_guarantees_cli.rs, task_hook::tests).
 proptest = { workspace = true }

@@ -12,7 +12,10 @@
 //! none — so the union answers "which repos' graphs reach this symbol",
 //! which is the honest multi-repo version of the question.
 
+use std::fs::File;
 use std::path::{Path, PathBuf};
+
+use fs2::FileExt;
 
 use pixel_index::index::SHARD_DIR;
 use serde::{Deserialize, Serialize};
@@ -45,9 +48,6 @@ fn load(root: &Path) -> Result<Registry, String> {
 
 fn save(root: &Path, registry: &Registry) -> Result<(), String> {
     let path = registry_path(root);
-    if let Some(dir) = path.parent() {
-        pixel_git::sidecar::private_dir(dir).map_err(|e| format!("workspace dir: {e}"))?;
-    }
     let bytes = serde_json::to_vec_pretty(registry).map_err(|e| e.to_string())?;
     // A fresh temporary file renamed over the name: a link committed at
     // either name is replaced, never written through.
@@ -106,6 +106,29 @@ pub fn print_fan_out(results: &[Value], json: bool) -> Result<(), String> {
 }
 
 pub fn run(cmd: WorkspaceCmd) -> Result<(), String> {
+    run_with_lock(cmd, FileExt::lock_exclusive)
+}
+
+fn run_with_lock(
+    cmd: WorkspaceCmd,
+    acquire: impl FnOnce(&File) -> std::io::Result<()>,
+) -> Result<(), String> {
+    // The registry itself is replaced by rename. Keep the lock on a
+    // persistent sibling from before load through publication, including
+    // clear. Readers can use either complete snapshot without writing.
+    let _writer = match &cmd {
+        WorkspaceCmd::List { .. } => None,
+        WorkspaceCmd::Add { path, .. }
+        | WorkspaceCmd::Remove { path, .. }
+        | WorkspaceCmd::Clear { path } => {
+            let dir = path.join(SHARD_DIR);
+            pixel_git::sidecar::private_dir(&dir).map_err(|e| format!("workspace dir: {e}"))?;
+            let file = pixel_git::nofollow::open_lock(&dir.join("workspace.lock"))
+                .map_err(|e| format!("workspace lock: {e}"))?;
+            acquire(&file).map_err(|e| format!("workspace lock: {e}"))?;
+            Some(file)
+        }
+    };
     match cmd {
         WorkspaceCmd::Add { member, path } => {
             let member = member
@@ -230,6 +253,80 @@ mod tests {
         })
         .unwrap();
         assert!(members(root_path).unwrap().is_empty());
+    }
+
+    #[test]
+    fn waiting_writers_observe_the_registry_published_before_unlock() {
+        let root = scratch("writers");
+        let path = root.path().to_path_buf();
+        let first = scratch("first");
+        let second = scratch("second");
+        let a = first.path().canonicalize().unwrap();
+        let b = second.path().canonicalize().unwrap();
+        let dir = path.join(".pixel");
+        std::fs::create_dir(&dir).unwrap();
+        let lock = dir.join("workspace.lock");
+        // Pause the previous writer after it has decided what to save.
+        // Publish only when the contender actually encounters its lock.
+        let overlap = |cmd, next: Vec<PathBuf>| {
+            let previous = pixel_git::nofollow::open_lock(&lock).unwrap();
+            previous.lock_exclusive().unwrap();
+            let mut waited = false;
+            run_with_lock(cmd, |file| {
+                assert_eq!(
+                    file.try_lock_exclusive().unwrap_err().kind(),
+                    std::io::ErrorKind::WouldBlock
+                );
+                waited = true;
+                save(&path, &Registry { members: next }).unwrap();
+                drop(previous);
+                file.lock_exclusive()
+            })
+            .unwrap();
+            assert!(waited);
+            members(&path).unwrap()
+        };
+        let add = WorkspaceCmd::Add {
+            path: path.clone(),
+            member: b.clone(),
+        };
+        assert_eq!(overlap(add, vec![a.clone()]), [a.clone(), b.clone()]);
+        let remove = WorkspaceCmd::Remove {
+            path: path.clone(),
+            member: a.clone(),
+        };
+        // The previous writer has just removed b. A stale read resurrects it.
+        assert!(overlap(remove, vec![a.clone()]).is_empty());
+        let clear = WorkspaceCmd::Clear { path: path.clone() };
+        assert!(overlap(clear, vec![a, b]).is_empty());
+    }
+
+    #[test]
+    fn registry_writers_refuse_a_symlink_lock_but_listing_is_read_only() {
+        let root = scratch("lock-link");
+        let path = root.path().to_path_buf();
+        let directory = path.join(".pixel");
+        std::fs::create_dir(&directory).unwrap();
+        let other = path.join("other");
+        std::fs::write(&other, "other").unwrap();
+        std::os::unix::fs::symlink(&other, directory.join("workspace.lock")).unwrap();
+        assert!(
+            run(WorkspaceCmd::List {
+                path: path.clone(),
+                json: true
+            })
+            .is_ok()
+        );
+        assert!(run(WorkspaceCmd::Clear { path: path.clone() }).is_err());
+        assert!(
+            run(WorkspaceCmd::Add {
+                member: other.clone(),
+                path: path.clone()
+            })
+            .is_err()
+        );
+        assert!(!registry_path(&path).exists());
+        assert_eq!(std::fs::read_to_string(other).unwrap(), "other");
     }
 
     #[test]

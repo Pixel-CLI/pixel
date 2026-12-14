@@ -20,7 +20,7 @@ are reachable at the December baseline even with the November fixes in place.
 | P1 [#1576](https://github.com/Pixel-CLI/pixel/issues/1576) | Moving a branch after recording push intent changes the object sent. A same-named tag can mislead confirmation. | §4 binds dispatch and confirmation to one plan. [#1582](https://github.com/Pixel-CLI/pixel/pull/1582) `9ce42ad8` and [#1583](https://github.com/Pixel-CLI/pixel/pull/1583) `f2e355d0`, `pinned_push` |
 | P2 [#1577](https://github.com/Pixel-CLI/pixel/issues/1577) | A second command consumes the pending verification ID or cancellation replaces a terminal outcome. | §7 reserves the ID through finalization and preserves terminal outcomes. [#1584](https://github.com/Pixel-CLI/pixel/pull/1584) `3aa4125b`, `pending_verification` and `completion_requires_actual` |
 | P2 [#1578](https://github.com/Pixel-CLI/pixel/issues/1578) | A page of 200 certifies ID 201, or a concurrent insertion advances the watermark after the read. | §11 binds the cursor to delivery or one snapshot. [#1585](https://github.com/Pixel-CLI/pixel/pull/1585) `a3fb2064`, `error_pages_should_never_skip` and `snapshot_should_leave` |
-| P2, open (§14) | Two workspace writers load the same membership. The last rename can discard an acknowledged add. | Serialize registry mutation from read through replacement. No repair included in this audit. |
+| P2 [#1595](https://github.com/Pixel-CLI/pixel/issues/1595) | Two workspace writers load the same membership. The last rename can discard an acknowledged add. | §14 serializes registry mutation from read through replacement. See `waiting_writers_observe`. |
 
 ### Coverage against the [crate map](../ARCHITECTURE.md#crates)
 
@@ -489,7 +489,7 @@ The [action log](../crates/pixel-actionlog/src/lib.rs) queues events for
 `actions.jsonl`. `finish` closes the sender without waiting. `finish_flush`
 bounds the wait. Late events can be lost in either case.
 
-## 14. Workspace membership (open concurrency finding)
+## 14. Workspace membership ([#1595](https://github.com/Pixel-CLI/pixel/issues/1595))
 
 [workspace_cmd.rs](../crates/pixel/src/workspace_cmd.rs) loads a missing
 `workspace.json` as empty and rejects malformed JSON. Add canonicalizes and
@@ -497,12 +497,19 @@ deduplicates a path. Remove canonicalizes and requires membership. Each
 successful change replaces the registry atomically. Fan-out reads one list
 and keeps each member's error alongside the other results.
 
-The replacement protects readers from a torn file. It leaves an interval
-between load and save where two writers can both read S, compute S+A and
-S+B, and report success with only S+B on disk. A fix needs to cover both
-add and remove under the same ownership interval. Retrying one add cannot
-detect an unrelated lost member. Until repaired, serialize registry writes
-and check `pixel workspace list` after overlapping changes.
+At `80ec811f` two writers could read S, compute S+A and S+B and report
+success with only S+B on disk. Add, remove and clear now open the same
+persistent `workspace.lock` without following a link. The writer holds it
+exclusively before reading until after replacement. A waiter reads the
+published list after acquiring the lock. A lock error refuses the write.
+The lock is released on close or process death. The sibling stays in place
+across registry renames. Older clients that ignore the lock can still race.
+
+The `waiting_writers_observe` regression pauses a writer until the next
+command meets its lock, then publishes and releases it. Add must retain
+the prior change, remove must not restore a removed member, and clear
+must serialize with both. The linked-lock test checks refusal on write
+and continued read-only listing.
 
 On macOS arm64 with Pixel 0.12.3 (`ed7f8af6`, same registry source at
 `c6bd63e1` and `80ec811f`), seed a disposable repository with 1,000 prior

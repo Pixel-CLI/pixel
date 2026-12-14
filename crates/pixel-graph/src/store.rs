@@ -939,17 +939,37 @@ impl GraphStore {
         bindings: &[ImportBinding],
         scope: &[(u32, u32)],
     ) -> Result<()> {
+        self.insert_import_row(
+            file_id,
+            (spec, path),
+            resolved_file_id,
+            bindings,
+            scope,
+            None,
+        )
+    }
+
+    pub(crate) fn insert_import_row(
+        &self,
+        file_id: i64,
+        (spec, path): (&str, &str),
+        resolved_file_id: Option<i64>,
+        bindings: &[ImportBinding],
+        scope: &[(u32, u32)],
+        go_name: Option<&str>,
+    ) -> Result<()> {
         let bindings_csv = encode_bindings(bindings);
         self.conn.exec_cached(
-            "INSERT INTO imports (file_id, spec, path, resolved_file_id, bindings, scope)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            "INSERT INTO imports (file_id, spec, path, resolved_file_id, bindings, scope, go_name)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![
                 file_id,
                 spec,
                 path,
                 resolved_file_id,
                 bindings_csv,
-                encode_scope(scope)
+                encode_scope(scope),
+                go_name
             ],
         )?;
         Ok(())
@@ -2019,7 +2039,8 @@ CREATE TABLE IF NOT EXISTS imports (
   path TEXT NOT NULL DEFAULT '',
   resolved_file_id INTEGER,
   bindings TEXT NOT NULL DEFAULT '',
-  scope TEXT NOT NULL DEFAULT ''
+  scope TEXT NOT NULL DEFAULT '',
+  go_name TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_imports_file ON imports(file_id);
 CREATE INDEX IF NOT EXISTS idx_imports_resolved ON imports(resolved_file_id);
@@ -2317,6 +2338,9 @@ fn migrate(conn: &Connection) -> Result<()> {
         "CREATE INDEX IF NOT EXISTS idx_files_basename ON files(basename, dir_base);
          CREATE INDEX IF NOT EXISTS idx_files_dir_base ON files(dir_base);",
     )?;
+    if !has_column("imports", "go_name")? {
+        conn.execute("ALTER TABLE imports ADD COLUMN go_name TEXT", [])?;
+    }
     if !has_column("imports", "scope")? {
         conn.execute(
             "ALTER TABLE imports ADD COLUMN scope TEXT NOT NULL DEFAULT ''",
@@ -2377,6 +2401,22 @@ mod tests {
         assert!(optimize.is_some(), "{statements:?}");
         assert!(at("COMMIT") > optimize, "{statements:?}");
         assert_eq!(store.meta_get("k").unwrap().as_deref(), Some("v"));
+    }
+
+    #[test]
+    fn old_go_imports_should_have_no_explicit_name_after_migration() {
+        let store = super::GraphStore::open_in_memory().unwrap();
+        let db = store.conn();
+        db.execute_batch(
+            "ALTER TABLE imports DROP COLUMN go_name;
+            INSERT INTO imports(file_id, spec, path) VALUES (1, 'fmt', 'fmt');",
+        )
+        .unwrap();
+        super::migrate(db).unwrap();
+        let name: Option<String> = db
+            .query_row("SELECT go_name FROM imports", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(name, None);
     }
 
     #[test]
