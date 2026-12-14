@@ -14,15 +14,7 @@ use super::repo::Repo;
 use super::scan::searchable;
 
 const SCOPED_SCAN_MAX_FILES: usize = 160;
-const EXCLUDES: [&str; 7] = [
-    "!.git",
-    "!target",
-    "!node_modules",
-    "!tests",
-    "!test",
-    "!__tests__",
-    "!*.test.*",
-];
+const EXCLUDES: [&str; 3] = ["!.git", "!target", "!node_modules"];
 
 /// Whether `rel`, or a directory above it, is left out by the globs.
 fn excluded(globs: &Override, rel: &str) -> bool {
@@ -67,7 +59,10 @@ pub(super) fn scoped_source_files(
         if Instant::now() >= deadline || repo.timed_out() || found.len() >= SCOPED_SCAN_MAX_FILES {
             break;
         }
-        if !suffixes.iter().any(|suffix| rel.ends_with(suffix)) || excluded(&globs, rel) {
+        if !suffixes.iter().any(|suffix| rel.ends_with(suffix))
+            || pixel_proto::query::is_test_or_support_path(rel)
+            || excluded(&globs, rel)
+        {
             continue;
         }
         let Some((resolved, _)) = repo.checked(rel) else {

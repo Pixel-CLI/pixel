@@ -133,27 +133,8 @@ fn string_worth_indexing(text: &str) -> bool {
     text.split_whitespace().count() >= MIN_STRING_WORDS && text.chars().count() >= MIN_STRING_CHARS
 }
 
-/// True when a repo-relative path looks like a test file. String concepts are
-/// skipped in test files to cut index noise (assertion messages, fixture
-/// literals, generated snapshots, etc.). Matches `/tests?/` path segments,
-/// `__tests__` directories, and `*_test.*` / `*_spec.rb` / `*.spec.*` /
-/// `*.test.*` files. RSpec loads `*_spec.rb` by default (`--pattern`), so a
-/// spec file is a test wherever it lives, while a helper under `spec/` is
-/// not one by its directory alone.
-/// <https://rspec.info/features/3-13/rspec-core/command-line/pattern/>
-pub(crate) fn is_test_path(path: &str) -> bool {
-    let file = path.rsplit('/').next().unwrap_or(path);
-    if file.contains(".spec.") || file.contains(".test.") || file.ends_with("_spec.rb") {
-        return true;
-    }
-    if let Some((stem, _ext)) = file.rsplit_once('.')
-        && stem.ends_with("_test")
-    {
-        return true;
-    }
-    path.split('/')
-        .any(|seg| seg == "tests" || seg == "test" || seg == "__tests__")
-}
+// Skip string concepts in tests to cut assertion and snapshot noise.
+pub(crate) use pixel_proto::query::is_test_path;
 
 /// The inverted-index words for a normalized concept: split on non-alphanumeric
 /// boundaries, lowercased, deduped, keeping words of length ≥ 2. Used to build

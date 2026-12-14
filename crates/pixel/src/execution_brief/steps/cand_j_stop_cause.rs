@@ -30,7 +30,7 @@ use regex::Regex;
 
 use super::graph::{Role, Sym};
 use super::text::{
-    BRACE_NOISE, COMMENT_START, DECL, LETTERS, SRC, TESTPATH, escape, head, lines_of, stem,
+    BRACE_NOISE, COMMENT_START, DECL, LETTERS, SRC, is_test_or_support_path, escape, head, lines_of, stem,
 };
 use super::{Ctx, Step};
 
@@ -151,7 +151,7 @@ struct Unit {
 /// leading comments are not part of a unit.
 fn units(path: &str, lines: &[String]) -> Vec<Unit> {
     let mut found = Vec::new();
-    let in_test_file = TESTPATH.is_match(path);
+    let in_test_file = is_test_or_support_path(path);
     for (at, line) in lines.iter().enumerate() {
         let Some(decl) = DECL.captures(line) else {
             continue;
@@ -644,7 +644,7 @@ fn stop_cause(ctx: &Ctx) -> Option<String> {
             .filter(|window| window.1 >= MIN_WINDOW)
             .map(|(score, got, a, b)| (score * boost, got, a, b))
             .collect();
-        if !found.is_empty() && !TESTPATH.is_match(path) {
+        if !found.is_empty() && !is_test_or_support_path(path) {
             let mut marked: HashSet<usize> = HashSet::new();
             for unit in units(path, lines) {
                 // A unit's leading comments count as test lines here.
@@ -705,7 +705,7 @@ fn stop_cause(ctx: &Ctx) -> Option<String> {
 
     let mut rows: Vec<(f64, &str, usize, usize)> = Vec::new();
     for (path, windows) in &scored {
-        if TESTPATH.is_match(path) {
+        if is_test_or_support_path(path) {
             continue;
         }
         for (score, _, a, b) in windows {
@@ -761,7 +761,7 @@ fn stop_cause(ctx: &Ctx) -> Option<String> {
         let _ = writeln!(text, "drop: ^(?:{})", drops.join("|"));
     }
     for (path, a, b) in &chosen {
-        let kind = if TESTPATH.is_match(path) { "test" } else { "code" };
+        let kind = if pixel_proto::query::is_test_path(path) { "test" } else { "code" };
         let _ = writeln!(text, "### {path}:{a}-{b} — {kind}");
         let lines = &texts[path];
         for n in *a..=*b {
@@ -786,7 +786,7 @@ fn callers_of_named(
     let long: Vec<&str> = names.iter().copied().filter(|name| name.chars().count() >= 4).collect();
     let mut extra: Vec<(String, usize, usize)> = Vec::new();
     for (path, a, b) in chosen {
-        if TESTPATH.is_match(path) {
+        if is_test_or_support_path(path) {
             continue;
         }
         let lines = &texts[path];

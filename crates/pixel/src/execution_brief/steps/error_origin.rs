@@ -89,7 +89,6 @@ static QUOTED: LazyLock<Regex> = LazyLock::new(|| {
     re(&format!(r#"['"`‘“]([^'"`’”]{{{MIN_QUOTE},}})['"`’”]"#))
 });
 static COMMENT: LazyLock<Regex> = LazyLock::new(|| re(r"^\s*(//|#|\*|/\*)"));
-static TEST_PATH: LazyLock<Regex> = LazyLock::new(|| re(r"(^|/)tests?/|_test\.|test_"));
 static TEST_MODULE: LazyLock<Regex> = LazyLock::new(|| re(r"^\s*(pub\s+)?mod tests\b"));
 static EXAMPLES: LazyLock<Regex> = LazyLock::new(|| re(r"(?i)(^|/)examples?/"));
 static CATALOGUE_KEY: LazyLock<Regex> =
@@ -98,10 +97,7 @@ static EMITTER: LazyLock<Regex> = LazyLock::new(|| {
     re(r"(?:print_error!|eprintln!|bail!|throw\s+(?:new\s+)?(?:Error|Exception)|next\(err\))")
 });
 
-/// A path of a test file.
-pub(super) fn is_test_path(path: &str) -> bool {
-    TEST_PATH.is_match(path)
-}
+pub(super) use pixel_proto::query::is_test_path;
 
 
 /// A word without one plural or tense ending.
