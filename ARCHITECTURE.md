@@ -559,7 +559,12 @@ Its result carries the same `envelope` (`lower_bound`, `unresolved_same_name`):
 it counts unresolved call sites once per distinct affected name, including
 deleted symbols. A positive count opens `envelope_note` with `lower bound:`
 and sets `epistemics.lower_bound`. Both commands raise assessed risk one
-step for plausible unresolved callers. For Ruby methods, the check uses
+step for plausible unresolved callers. On a modified file with base symbols,
+`what-changed` compares the direct members of classes, modules and scripts.
+If membership is unchanged and the diff touches only member spans on each
+side, the enclosing declaration supplies no change, caller, process or risk
+evidence. Changes to its own lines (including mixins) or direct membership
+still count. Without a base extraction the file-level fallback still applies. For Ruby methods, the check uses
 Ruby sites, receiver and owner evidence, and keeps unknown value receivers.
 Other symbols, including deleted definitions without a graph owner, use
 the same-name count for the risk step.
