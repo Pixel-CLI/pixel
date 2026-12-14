@@ -1819,7 +1819,8 @@ or update the graph, which a brief must not do. Where both routes answer the
 same question, the shared logic goes into a function both call
 (`pixel_daemon::api::impact_on_graph`), not into routing the brief through
 `Service`. The hook decides on
-a thread of its own and waits `HOOK_BOUND` (100 ms) for the decision at most,
+a thread of its own. It waits at most `HOOK_BOUND` (100 ms) for the decision,
+limited to the remaining brief window on prompt submission,
 so a wedged socket costs a start, never the hook; the decision log records
 what came of it (`daemon`: `launched`, `running`, `skipped: …`,
 `launch failed`) beside where the evidence came from (`route`: `daemon` or

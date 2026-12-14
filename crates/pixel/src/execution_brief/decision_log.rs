@@ -97,7 +97,7 @@ pub(crate) struct Record {
     pub(crate) pack_located: usize,
     /// The text search stood in for a graph that could not answer.
     pub(crate) fallback: bool,
-    /// From the prompt to the brief's text, probes included.
+    /// From the prompt through probes and any final wait for daemon startup.
     pub(crate) elapsed_ms: u64,
     /// The packet was cut short (its window ended before the chain did, or
     /// the op cap refused an operation): what was rendered is hedged as

@@ -2807,6 +2807,13 @@ fn hook_deadlines(timing: crate::hook_input::Timing, window: Duration) -> (Insta
     (end, end.min(timing.started + window / 2))
 }
 
+/// Never grant startup an extra window when the worker or probes ran late.
+fn startup_wait(deadline: Instant, now: Instant) -> Duration {
+    deadline
+        .saturating_duration_since(now)
+        .min(autostart::HOOK_BOUND)
+}
+
 /// What the one-part `brief` command may print once probes added to it: a
 /// caller that did not ask for more parts (`--parts`) takes one 4 000-byte
 /// message.
@@ -2970,14 +2977,14 @@ impl Pending {
         let text = text.map(|text| format!("{}\n{SKILL_LINE}", text.trim_end_matches('\n')));
         let probe_ms = (!probe_runs.is_empty()).then(|| millis(probe_started.elapsed()));
         let recovered = matches!(brief.admission, Admission::Closed(_)) && text.is_some();
-        let elapsed_ms = millis(self.started.elapsed());
         // The daemon start has had the whole brief to launch; a hook about to
         // exit sees it through, for at most the hook bound.
         let daemon = self
             .kicked
             .as_ref()
-            .and_then(|kicked| kicked.wait(autostart::HOOK_BOUND))
+            .and_then(|kicked| kicked.wait(startup_wait(self.deadline, Instant::now())))
             .map(autostart::Outcome::as_str);
+        let elapsed_ms = millis(self.started.elapsed());
         let record = Record {
             ts_ms: pixel_task::now_ms(),
             signal: Some(self.signal.as_str()),
@@ -8625,6 +8632,15 @@ mod tests {
     }
 
     #[test]
+    fn startup_wait_should_leave_the_delivery_reserve_alone() {
+        let now = Instant::now();
+        let short = Duration::from_millis(12);
+        assert_eq!(startup_wait(now + SECOND, now), autostart::HOOK_BOUND);
+        assert_eq!(startup_wait(now + short, now), short);
+        assert_eq!(startup_wait(now, now + short), Duration::ZERO);
+    }
+
+    #[test]
     fn a_start_that_hangs_should_not_hold_the_brief_past_its_bound() {
         let daemons = Counting::new(crate::DaemonProbe::Absent, Duration::from_secs(30));
         let window = Duration::from_millis(200);
@@ -8634,6 +8650,10 @@ mod tests {
             .finish_with_record();
         let held = started.elapsed();
         assert_eq!(finished.record.daemon, None, "the outcome was not known");
+        assert!(
+            finished.record.elapsed_ms >= millis(autostart::HOOK_BOUND),
+            "the decision log must account for the wait"
+        );
         assert!(
             held < window + autostart::HOOK_BOUND + Duration::from_secs(2),
             "the brief was held for {held:?}"

@@ -223,6 +223,9 @@ object. Keys: `ts`, `signal`, `gate`, `reason`, `tier`, `score`, `model`,
 `closed`, `denied`, `unjudged`, `declined`. `typed` is the masked task text cut
 at 600 characters. Retention and the other logs: `state-and-threats.md`.
 
+`elapsed_ms` includes the final wait for a daemon startup outcome. This wait
+is limited to 100 ms and never extends the brief window.
+
 ## Failure behaviour
 
 A missing index, a missing or stale graph, no daemon, an unanswered probe, a
