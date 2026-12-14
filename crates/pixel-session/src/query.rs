@@ -17,7 +17,8 @@ const SINCE_LIMIT: i64 = 200;
 #[derive(Debug, Serialize)]
 pub struct ErrorList {
     pub errors: Vec<ErrorRecord>,
-    /// Highest error id in the store — quote it back to `since`.
+    /// Quote back to `since`. Ascending pages stop before any unseen row.
+    /// Filtered snapshots use the global high-water mark at read time.
     pub cursor: i64,
 }
 
@@ -62,24 +63,26 @@ pub struct CursorResult {
 }
 
 pub fn last(store: &Store, n: i64, surface: Option<Surface>) -> Result<ErrorList> {
-    Ok(ErrorList {
-        errors: store.last_errors(n, surface)?,
-        cursor: store.max_cursor()?,
-    })
+    let (errors, cursor) = store.error_snapshot(|db| db.last_errors(n, surface))?;
+    Ok(ErrorList { errors, cursor })
 }
 
 pub fn since(store: &Store, cursor: i64) -> Result<ErrorList> {
-    Ok(ErrorList {
-        errors: store.errors_since(cursor, SINCE_LIMIT)?,
-        cursor: store.max_cursor()?,
-    })
+    let errors = store.errors_since(cursor, SINCE_LIMIT)?;
+    let cursor = errors.last().map_or(cursor, |row| row.id);
+    Ok(ErrorList { errors, cursor })
 }
 
 pub fn since_ts(store: &Store, ts: i64) -> Result<ErrorList> {
-    Ok(ErrorList {
-        errors: store.errors_since_ts(ts, SINCE_LIMIT)?,
-        cursor: store.max_cursor()?,
-    })
+    // Look ahead one match. A complete timestamp query can skip older,
+    // nonmatching rows. A truncated page must leave the next match visible.
+    let (mut errors, mut cursor) =
+        store.error_snapshot(|db| db.errors_since_ts(ts, SINCE_LIMIT + 1))?;
+    if errors.len() > SINCE_LIMIT as usize {
+        errors.pop();
+        cursor = errors.last().expect("nonempty capped page").id;
+    }
+    Ok(ErrorList { errors, cursor })
 }
 
 pub fn show(store: &Store, id: i64) -> Result<Option<ShowResult>> {
@@ -107,10 +110,8 @@ pub fn show(store: &Store, id: i64) -> Result<Option<ShowResult>> {
 }
 
 pub fn search(store: &Store, text: &str, limit: i64) -> Result<ErrorList> {
-    Ok(ErrorList {
-        errors: store.search_errors(text, limit)?,
-        cursor: store.max_cursor()?,
-    })
+    let (errors, cursor) = store.error_snapshot(|db| db.search_errors(text, limit))?;
+    Ok(ErrorList { errors, cursor })
 }
 
 /// "Was my edit applied?" — recent HMR-related lifecycle events, optionally
@@ -275,6 +276,40 @@ pub fn parse_duration_ms(text: &str) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snapshot_should_leave_a_concurrent_insert_for_the_next_poll() {
+        use crate::types::ErrorInput;
+
+        let dir = tempfile::tempdir().unwrap();
+        let reader = Store::open_at(dir.path(), dir.path()).unwrap();
+        let writer = Store::open_at(dir.path(), dir.path()).unwrap();
+        let input = ErrorInput {
+            surface: Surface::Vitest,
+            message: "during read".into(),
+            kind: None,
+            stack_raw: None,
+            frames: None,
+            values: None,
+            http: None,
+            extra: None,
+            run_id: None,
+            ts: None,
+        };
+        let (errors, cursor) = reader
+            .error_snapshot(|db| {
+                let rows = db.last_errors(1, None)?;
+                writer.record_error(&input)?;
+                Ok(rows)
+            })
+            .unwrap();
+        assert!(errors.is_empty());
+        assert_eq!(cursor, 0);
+        let next = since(&reader, cursor).unwrap();
+        assert_eq!(next.errors.len(), 1);
+        assert_eq!(next.errors[0].message, input.message);
+        assert_eq!(next.cursor, next.errors[0].id);
+    }
 
     #[test]
     fn durations() {
