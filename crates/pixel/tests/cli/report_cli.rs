@@ -54,7 +54,7 @@ fn report_should_only_export_aggregates_even_for_hostile_journals() {
     assert_eq!(v["groups"].as_array().unwrap().len(), 3);
     let impact = &v["groups"][0];
     assert_eq!(
-        impact,
+        *impact,
         json!({"version":"0.12.3","command":"impact","calls":20,"errors":1,
         "p50_ms":100,"p95_ms":190,"max_ms":200,"total_ms":2100,"without_steps":19,
         "routes":{"daemon":1,"in_process":1},"reasons":{"start_timed_out":1},
