@@ -201,3 +201,88 @@ fn report_should_validate_progress_slots_and_respect_the_start_window() {
     );
     assert!(!String::from_utf8_lossy(&out.stdout).contains("private"));
 }
+
+#[test]
+fn report_should_separate_probe_wall_time_payload_and_printed_parts() {
+    let dir = Scratch::for_test("pixel-report", "probe");
+    let side = dir.join(".pixel");
+    fs::create_dir(&side).unwrap();
+    // Metadata alone is enough. An unreadable database must not trigger a rebuild.
+    fs::write(side.join("graph.v2.db"), b"invalid").unwrap();
+    std::os::unix::fs::symlink("graph.v2.db", side.join("base.shard")).unwrap();
+    let now = pixel_actionlog::now_ms();
+    let rows = [
+        json!({"ts":now,"bytes":0,"elapsed_ms":4200,"deadline_ms":3000,"stages":{"probe_ms":1200},
+            "reason":"relevance: the daemon did not answer within the window",
+            "probes":[{"name":"name-files","ms":1200,"outcome":"timeout","bytes":0},
+                      {"name":"error-origin","ms":1199,"outcome":"timeout","bytes":0}]}),
+        json!({"ts":now,"bytes":2048,"elapsed_ms":3000,"deadline_ms":3000,
+            "reason":"private","probes":[{"name":"private","ms":20,"outcome":"ok","bytes":100}]}),
+        json!({"ts":now,"bytes":13800,"elapsed_ms":20}),
+        json!({"ts":now,"elapsed_ms":10}),
+    ];
+    let lines = |rows: &[Value]| {
+        rows.iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    fs::write(side.join("brief-decisions.jsonl"), lines(&rows)).unwrap();
+    let events = ["prompt", "part", "part", "turn", "part"].map(|kind| {
+        json!({
+            "ts":now,"t":kind,"provider":"pi","bytes":2048,"session":"private",
+            "calls":0,"late":false,"briefed":true,"provenance":{"invocation_id":"private"}
+        })
+    });
+    let mut events = events.to_vec();
+    events[4] = json!({"t":"part","ts":now,"provider":"pi","bytes":0,"late":true});
+    for (session, bytes) in [("private", 500), ("another-private", 2300)] {
+        events.push(json!({"t":"part","ts":now,"provider":"pi","bytes":bytes,"session":session}));
+    }
+    events.push(json!({"t":"turn","ts":now,"provider":"pi","calls":4,"briefed":true}));
+    events.push(json!({"t":"turn","ts":now,"provider":"pi","calls":0,"briefed":false}));
+    events.push(json!({"t":"part","ts":now,"provider":"private","bytes":139,"late":false}));
+    fs::write(side.join("brief-feedback.jsonl"), lines(&events)).unwrap();
+    let out = pixel_command()
+        .current_dir(&dir)
+        .args(["report", "--share"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("private"));
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["index_bytes"], json!({"graph":7,"base":null}));
+    let group = &v["groups"][0];
+    assert_eq!(
+        group["phases"]["probe_ms"],
+        json!({"samples":1,"total_ms":1200})
+    );
+    let details = &group["brief"];
+    assert_eq!(details["empty"], 1);
+    assert_eq!(details["missing_bytes"], 1);
+    assert_eq!(
+        details["payload_bytes"],
+        json!({"count":2,"total":15848,"max":13800,"p50":2048,"p95":13800,"over_2_kib":1})
+    );
+    assert_eq!(
+        details["windows_ms"],
+        json!({"3000":{"samples":2,"over":1,"empty_over":1}})
+    );
+    assert_eq!(details["relevance_no_answer"], 1);
+    assert_eq!(
+        details["probes"]["name-files"],
+        json!({"runs":1,"timeouts":1,"max_ms":1200,"bytes":0})
+    );
+    assert_eq!(details["probes"]["error-origin"]["timeouts"], 1);
+    assert_eq!(details["probes"]["other"]["bytes"], 100);
+    assert_eq!(v["feedback"]["duplicates"], 1);
+    let hosts = &v["hooks"];
+    assert_eq!(
+        hosts["pi"],
+        json!({"prompts":1,"nonempty_prompts":1,"parts":4,"late_parts":1,
+        "printed_bytes":4848,"max_session_bytes":2548,"closed_turns":3,"zero_call_briefed":1,
+        "briefed_turns":2,"calls":4})
+    );
+    assert_eq!(hosts["other"]["printed_bytes"], 139);
+    assert_eq!(fs::read(side.join("graph.v2.db")).unwrap(), b"invalid");
+}

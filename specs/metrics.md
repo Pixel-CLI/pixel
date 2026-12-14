@@ -177,9 +177,27 @@ A daemon start timeout can precede a successful local answer. An error alone
 does not establish a timeout. Brief decisions have separate rows with stage
 timings and cuts, which can reflect either a deadline or an operation cap.
 
+Within each decision row, `brief.payload_bytes` summarizes nonempty payloads
+and counts those above 2 KiB. Empty and missing measurements are separate.
+`windows_ms` groups by configured deadline and counts elapsed times strictly
+above it, including the empty subset. A missing relevance answer can also
+be a transport failure. Each bundled probe has its own recorded timeouts,
+maximum duration and bytes. Use `phases.probe_ms` for elapsed probe time
+because probes can overlap. Custom probe names collapse into `other`.
+
+`hooks` groups retained feedback by host across versions. Prompt bytes
+describe preparation. `printed_bytes` sums part events and `max_session_bytes`
+is the largest such sum for a single identified session in the window.
+Turn counts cover closed turns and use the prompt's nonempty flag for
+`briefed_turns` and `zero_call_briefed`. These independent samples cannot
+prove model consumption, cache reuse, correctness or cost. `index_bytes`
+reports current regular file lengths for the base shard and graph database
+without opening them. Missing or linked files give null.
+
 Each log contributes at most its newest 16 MiB, excluding a possibly partial
-first line. Lines over 256 KiB count as invalid. Records with the same invocation ID count once per journal within
-the window. The report flags missing or truncated inputs, invalid records and
+first line. Lines over 256 KiB count as invalid. Records with the same
+invocation ID count once per journal within the window, separately for
+each feedback event kind. The report flags missing or truncated inputs, invalid records and
 duplicates. Rotation, disabled logging and killed processes can leave gaps.
 The reporter platform describes the machine reading the logs.
 

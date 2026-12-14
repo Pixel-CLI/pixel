@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: The Pixel contributors
 // SPDX-License-Identifier: MIT
 
-//! Local performance diagnostics. Treat both journals as untrusted input.
+//! Local performance diagnostics. Treat all journals as untrusted input.
 //! Only known vocabulary and numeric measurements cross the export boundary.
 
 use std::collections::{BTreeMap, HashSet};
@@ -13,7 +13,9 @@ use pixel_actionlog::{LOG_FILE_NAME, Outcome, ServeStep};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::execution_brief::decision_log;
+use crate::execution_brief::{decision_log, feedback};
+
+mod brief;
 
 // Read the newest 16 MiB per log, even if a writer has not rotated it yet.
 const MAX_BYTES: u64 = 16_777_216;
@@ -23,6 +25,7 @@ struct Group {
     durations: Vec<u64>,
     errors: usize,
     cuts: usize,
+    brief: Option<Box<brief::Decisions>>,
     without_steps: usize,
     routes: BTreeMap<String, usize>,
     reasons: BTreeMap<String, usize>,
@@ -74,7 +77,8 @@ impl Group {
             "p50_ms":rank(50),"p95_ms":rank(95),"max_ms":self.durations.last(),
             "total_ms":self.durations.into_iter().fold(0u64,u64::saturating_add),
             "phases":self.phases});
-        if command == "brief-decision" {
+        if let Some(details) = self.brief {
+            row["brief"] = details.finish();
             row["cuts"] = json!(self.cuts);
         } else {
             row["errors"] = json!(self.errors);
@@ -162,7 +166,15 @@ fn read_log(
                     .and_then(Value::as_str)
             })
             .filter(|s| !s.is_empty())
-            .map(str::to_owned);
+            .map(|id| {
+                // A hook invocation can produce both prompt and part, or stop and turn.
+                let event = if path.ends_with(feedback::LOG_FILE) {
+                    value["t"].as_str().unwrap_or("")
+                } else {
+                    ""
+                };
+                (id.to_owned(), event.to_owned())
+            });
         if id.as_ref().is_some_and(|key| seen.contains(key)) {
             duplicates += 1;
             continue;
@@ -203,11 +215,31 @@ pub(crate) fn run(path: &Path, since: &str, share: bool) -> Result<(), String> {
         Some(())
     })?;
     let diagnostics = crate::diagnostics::report(&dir, &window, &cli);
+    let mut hooks = BTreeMap::new();
+    let feedback = read_log(
+        &dir.join(feedback::LOG_FILE),
+        "ts",
+        window.clone(),
+        |line| brief::hook(&mut hooks, &line),
+    )?;
+    let size = |name: &str| {
+        dir.join(name)
+            .symlink_metadata()
+            .ok()
+            .filter(std::fs::Metadata::is_file)
+            .map(|m| m.len())
+    };
+    let index_bytes = json!({"graph":size(pixel_daemon::api::GRAPH_DB_FILE),"base":size(pixel_index::index::SHARD_FILE)});
+    let names = pixel_setup::bundled_probes::names();
     let briefs = read_log(&dir.join(decision_log::LOG_FILE), "ts", window, |line| {
         let elapsed = line["elapsed_ms"].as_u64()?;
         let group = groups
             .entry((version(&line).to_owned(), "brief-decision".into()))
             .or_default();
+        group
+            .brief
+            .get_or_insert_default()
+            .observe(&line, elapsed, &names);
         group.durations.push(elapsed);
         group.cuts += usize::from(line["cut"] == true);
         for key in ["search_ms", "rank_ms", "render_ms", "probe_ms"] {
@@ -225,6 +257,7 @@ pub(crate) fn run(path: &Path, since: &str, share: bool) -> Result<(), String> {
         .collect();
     let report = json!({"schema":1,"window_ms":span,"coverage":"retained records only",
         "reporter":{"version":env!("CARGO_PKG_VERSION"),"os":std::env::consts::OS,"arch":std::env::consts::ARCH},
+        "feedback":feedback,"hooks":hooks,"index_bytes":index_bytes,
         "actions":actions,"briefs":briefs,"groups":rows,"diagnostics":diagnostics});
     let text = if share {
         report.to_string()
