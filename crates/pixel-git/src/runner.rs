@@ -130,12 +130,21 @@ impl GitRunner {
         }
     }
 
+    /// Suppress optional index refreshes across all subprocess paths. A
+    /// background status must leave index.lock available to the user's
+    /// checkout. Git still takes mandatory locks for writes such as add.
+    fn command(&self) -> Command {
+        let mut cmd = Command::new("git");
+        cmd.arg("--no-optional-locks").arg("-C").arg(&self.root);
+        cmd
+    }
+
     /// Runs `git -C <root> <args>`, enforcing the configured timeout and
     /// output byte cap. Returns raw stdout bytes on success (status 0).
     /// stderr on failure is redacted before being embedded in `GitError`.
     pub fn run(&self, args: &[&str]) -> Result<Vec<u8>, GitError> {
-        let mut cmd = Command::new("git");
-        cmd.arg("-C").arg(&self.root).args(args);
+        let mut cmd = self.command();
+        cmd.args(args);
         let arg_strings: Vec<String> = args.iter().map(ToString::to_string).collect();
         execute(cmd, arg_strings, &self.options)
     }
@@ -143,7 +152,7 @@ impl GitRunner {
     /// Run repository plumbing without inherited Git routing, injected config,
     /// global configuration or hooks. Existing callers retain `run` semantics.
     pub fn run_isolated(&self, args: &[&str]) -> Result<Vec<u8>, GitError> {
-        let mut cmd = Command::new("git");
+        let mut cmd = self.command();
         for (name, _) in std::env::vars_os() {
             if name.as_encoded_bytes().starts_with(b"GIT_") {
                 cmd.env_remove(name);
@@ -152,8 +161,6 @@ impl GitRunner {
         cmd.env_remove("ANTHROPIC_API_KEY")
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_CONFIG_SYSTEM", "/dev/null")
-            .arg("-C")
-            .arg(&self.root)
             .args([
                 "-c",
                 "core.hooksPath=/dev/null",
@@ -181,8 +188,8 @@ impl GitRunner {
     /// they are the only `Err`s, so a caller never blocks on a hung
     /// subprocess the way a bare `std::process::Command` would.
     pub fn run_output(&self, args: &[&str], env: &[(&str, &str)]) -> Result<GitOutput, GitError> {
-        let mut cmd = Command::new("git");
-        cmd.arg("-C").arg(&self.root).args(args);
+        let mut cmd = self.command();
+        cmd.args(args);
         for (key, value) in env {
             cmd.env(key, value);
         }
@@ -198,8 +205,8 @@ impl GitRunner {
     /// its own thread so a patch larger than the pipe buffer cannot
     /// deadlock against a child that is already producing output.
     pub fn run_with_stdin(&self, args: &[&str], input: &[u8]) -> Result<GitOutput, GitError> {
-        let mut cmd = Command::new("git");
-        cmd.arg("-C").arg(&self.root).args(args);
+        let mut cmd = self.command();
+        cmd.args(args);
         let arg_strings: Vec<String> = args.iter().map(ToString::to_string).collect();
         execute_output_with_stdin(cmd, arg_strings, &self.options, Some(input.to_vec()))
     }
@@ -251,8 +258,8 @@ impl GitRunner {
         let reads = crate::batch::plan_reads(&check.stdout, &sent, max_blob_bytes, &mut visit)
             .map_err(GitError::Io)?;
         let oids: Vec<String> = reads.iter().map(|(_, oid)| oid.clone()).collect();
-        let mut cmd = Command::new("git");
-        cmd.arg("-C").arg(self.root()).args(["cat-file", "--batch"]);
+        let mut cmd = self.command();
+        cmd.args(["cat-file", "--batch"]);
         crate::batch::batch_session(
             cmd,
             &oids,
@@ -293,8 +300,8 @@ impl GitRunner {
         other: &Path,
         labels: Option<[&str; 3]>,
     ) -> Result<GitOutput, GitError> {
-        let mut cmd = Command::new("git");
-        cmd.arg("-C").arg(&self.root).arg("merge-file");
+        let mut cmd = self.command();
+        cmd.arg("merge-file");
         let mut args_for_err = vec!["merge-file".to_string()];
         if let Some(labels) = labels {
             for label in labels {
@@ -545,6 +552,53 @@ fn wait_for_child_exit(pid: u32) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn background_status_should_leave_the_index_for_concurrent_git_writers() {
+        use crate::testutil::{git, init_repo, tmpdir};
+        use std::fs;
+
+        let dir = tmpdir("optional-locks");
+        let root = dir.path();
+        init_repo(root);
+        let path = root.join("tracked");
+        fs::write(&path, "original").unwrap();
+        git(root, &["add", "tracked"]);
+        git(root, &["commit", "-qm", "base"]);
+        let index = root.join(".git/index");
+        let before = fs::read(&index).unwrap();
+
+        // Same contents, different stat data. An ordinary status refreshes
+        // this entry under index.lock even though the worktree is clean.
+        fs::File::open(&path)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(60))
+            .unwrap();
+        let runner = GitRunner::new(root);
+        assert_eq!(runner.status_porcelain_or_err().unwrap(), Vec::new());
+        assert_eq!(fs::read(&index).unwrap(), before);
+        let status = ["status", "--porcelain"];
+        assert!(runner.run_isolated(&status).unwrap().is_empty());
+        assert_eq!(fs::read(&index).unwrap(), before);
+        let output = runner.run_output(&status, &[]).unwrap();
+        assert!(output.success() && output.stdout.is_empty());
+        assert_eq!(fs::read(&index).unwrap(), before);
+        let output = runner.run_with_stdin(&status, b"").unwrap();
+        assert!(output.success() && output.stdout.is_empty());
+        assert_eq!(fs::read(&index).unwrap(), before);
+
+        // A real index update still needs exclusive access.
+        fs::write(&path, "edited").unwrap();
+        let lock = root.join(".git/index.lock");
+        fs::write(&lock, "other writer").unwrap();
+        let add = ["add", "tracked"];
+        assert!(runner.run(&add).is_err());
+        assert_eq!(fs::read(&lock).unwrap(), b"other writer");
+        assert_eq!(fs::read(&index).unwrap(), before);
+        fs::remove_file(lock).unwrap();
+        runner.run(&add).unwrap();
+        assert_eq!(runner.run(&["show", ":tracked"]).unwrap(), b"edited");
+    }
 
     #[test]
     fn isolated_git_obeys_root_and_ignores_external_routing_config_and_hooks() {
