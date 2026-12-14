@@ -326,6 +326,45 @@ fn distant_hunks_in_an_unsupported_file_are_reported_one_range_each() {
 }
 
 #[test]
+fn uncovered_cap_keeps_later_files_after_three_hundred_hunks() {
+    let dir = repo("range-cap");
+    let root = dir.path();
+    let mut before = String::new();
+    let mut after = String::new();
+    for i in 0..300 {
+        let line = format!("key{i} = {i}\n");
+        before.push_str(&line);
+        after.push_str(&line);
+        after.push_str("# added\n");
+    }
+    std::fs::write(root.join("a.toml"), before).unwrap();
+    git(root, &["add", "."]);
+    git(root, &["commit", "-qm", "config"]);
+    std::fs::write(root.join("a.toml"), after).unwrap();
+    for path in ["b.toml", "c.toml", "d.toml"] {
+        std::fs::write(root.join(path), "# added\n").unwrap();
+    }
+    git(root, &["add", "."]);
+
+    let r = report(root, Some("HEAD"));
+    assert!(r.uncovered_lower_bound);
+    assert_eq!(
+        r.uncovered_note,
+        "lower bound: 303 uncovered ranges found, truncated to 200"
+    );
+    let ranges: Vec<_> = r
+        .uncovered_changes
+        .iter()
+        .map(|u| (u.path.as_str(), u.new_lines))
+        .collect();
+    let mut expected: Vec<_> = (1..=197)
+        .map(|i| ("a.toml", Some([i * 2, i * 2])))
+        .collect();
+    expected.extend(["b.toml", "c.toml", "d.toml"].map(|p| (p, Some([1, 1]))));
+    assert_eq!(ranges, expected);
+}
+
+#[test]
 fn a_binary_change_is_a_non_text_change() {
     let root_dir = repo("binary");
     let root = root_dir.path();

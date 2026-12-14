@@ -702,3 +702,179 @@ fn resumed_started_push_should_cross_the_same_pre_dispatch_boundary() {
     assert!(retry.starts_with("NETWORK_AMBIGUITY"), "{retry}");
     assert_eq!(list_refs(bare.path()), before);
 }
+
+fn pinned_options(refspec: &str) -> PushOptions {
+    PushOptions {
+        remote: "origin".into(),
+        refspec: refspec.into(),
+        request_id: uuid::Uuid::new_v4().to_string(),
+        force_with_lease: false,
+    }
+}
+
+#[test]
+fn pinned_push_should_dispatch_the_journaled_oid_on_start_and_resume() {
+    for resume in [false, true] {
+        let local = TempDir::new().unwrap();
+        let bare = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let (root, remote) = (local.path(), bare.path());
+        init_push_fixture(root, remote);
+        let opts = pinned_options("main:copy");
+        if resume {
+            let (_, stop) = crash_probe("journal:started");
+            assert_eq!(
+                push_with_state(root, &opts, Some(stop), state.path()).unwrap_err(),
+                "CRASH@journal:started"
+            );
+        }
+        let source = list_refs(remote)["refs/heads/main"].clone();
+        let work = root.to_path_buf();
+        let drift = Box::new(move |phase: &str| {
+            if phase == "journal:push_started" {
+                commit_file(&work, "later", "later", "concurrent");
+            }
+            Ok(())
+        });
+        let receipt = push_with_state(root, &opts, Some(drift), state.path()).unwrap();
+        assert_ne!(git(root, &["rev-parse", "HEAD"]).trim(), source);
+        assert_eq!(receipt["source_oid"], source);
+        assert_eq!(list_refs(remote)["refs/heads/copy"], source);
+    }
+}
+
+#[test]
+fn pinned_push_should_never_substitute_head_or_guess_an_ambiguous_source() {
+    let local = TempDir::new().unwrap();
+    let bare = TempDir::new().unwrap();
+    let state = TempDir::new().unwrap();
+    let (root, remote) = (local.path(), bare.path());
+    init_push_fixture(root, remote);
+    git(root, &["tag", "main"]);
+    let before = list_refs(remote);
+    for spec in ["missing:main", "main:copy"] {
+        let opts = pinned_options(spec);
+        for _ in 0..2 {
+            let error = push_with_state(root, &opts, None, state.path()).unwrap_err();
+            assert!(error.contains("source"), "{error}");
+        }
+        assert_eq!(list_refs(remote), before);
+    }
+}
+
+#[test]
+fn pinned_push_should_ignore_a_matching_tag_when_confirming_a_branch() {
+    let local = TempDir::new().unwrap();
+    let bare = TempDir::new().unwrap();
+    let state = TempDir::new().unwrap();
+    let (root, remote) = (local.path(), bare.path());
+    init_push_fixture(root, remote);
+    git(remote, &["tag", "copy", "main"]);
+    let opts = pinned_options("main:copy");
+    let (_, stop) = crash_probe("journal:push_started");
+    assert_eq!(
+        push_with_state(root, &opts, Some(stop), state.path()).unwrap_err(),
+        "CRASH@journal:push_started"
+    );
+    let retry = push_with_state(root, &opts, None, state.path()).unwrap_err();
+    assert!(retry.starts_with("NETWORK_AMBIGUITY"), "{retry}");
+    assert!(!list_refs(remote).contains_key("refs/heads/copy"));
+}
+
+#[test]
+fn pinned_push_should_refuse_a_leased_update_after_a_concurrent_creation_or_move() {
+    for dest in ["copy", "main"] {
+        let local = TempDir::new().unwrap();
+        let bare = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let (root, remote) = (local.path(), bare.path());
+        init_push_fixture(root, remote);
+        commit_file(root, "first", "first", "planned");
+        let mut opts = pinned_options(&format!("main:{dest}"));
+        opts.force_with_lease = true;
+        let work = root.to_path_buf();
+        let drift = Box::new(move |phase: &str| {
+            if phase == "journal:push_started" {
+                commit_file(&work, "later", "later", "racing");
+                git(
+                    &work,
+                    &["push", "origin", &format!("HEAD:refs/heads/{dest}")],
+                );
+            }
+            Ok(())
+        });
+        let err = push_with_state(root, &opts, Some(drift), state.path()).unwrap_err();
+        assert!(err.contains("git push"), "{err}");
+        assert_eq!(
+            list_refs(remote)[&format!("refs/heads/{dest}")],
+            git(root, &["rev-parse", "HEAD"]).trim()
+        );
+        let retry = push_with_state(root, &opts, None, state.path()).unwrap_err();
+        assert!(retry.starts_with("NETWORK_AMBIGUITY"), "{retry}");
+    }
+}
+
+#[test]
+fn pinned_push_should_confirm_an_annotated_tag_only_at_its_push_endpoint() {
+    let local = TempDir::new().unwrap();
+    let bare = TempDir::new().unwrap();
+    let target = TempDir::new().unwrap();
+    let state = TempDir::new().unwrap();
+    let (root, remote) = (local.path(), bare.path());
+    init_push_fixture(root, remote);
+    git(target.path(), &["init", "--bare", "-q"]);
+    git(
+        root,
+        &[
+            "remote",
+            "set-url",
+            "--push",
+            "origin",
+            target.path().to_str().unwrap(),
+        ],
+    );
+    git(root, &["tag", "-a", "release", "-m", "annotated"]);
+    let oid = git(root, &["rev-parse", "refs/tags/release"]);
+    let mut opts = pinned_options("release:version");
+    opts.force_with_lease = true;
+    let (_, stop) = crash_probe("remote:returned");
+    assert_eq!(
+        push_with_state(root, &opts, Some(stop), state.path()).unwrap_err(),
+        "CRASH@remote:returned"
+    );
+    assert_eq!(list_refs(target.path())["refs/tags/version"], oid.trim());
+    assert!(!list_refs(remote).contains_key("refs/tags/version"));
+    git(root, &["tag", "-d", "release"]);
+    git(
+        root,
+        &[
+            "push",
+            remote.to_str().unwrap(),
+            &format!("{}:refs/tags/version", oid.trim()),
+        ],
+    );
+    git(
+        root,
+        &[
+            "remote",
+            "set-url",
+            "--push",
+            "origin",
+            remote.to_str().unwrap(),
+        ],
+    );
+    let err = push_with_state(root, &opts, None, state.path()).unwrap_err();
+    assert!(err.starts_with("NETWORK_AMBIGUITY"), "{err}");
+    git(
+        root,
+        &[
+            "remote",
+            "set-url",
+            "--push",
+            "origin",
+            target.path().to_str().unwrap(),
+        ],
+    );
+    let receipt = push_with_state(root, &opts, None, state.path()).unwrap();
+    assert_eq!(receipt["source_oid"], oid.trim());
+}

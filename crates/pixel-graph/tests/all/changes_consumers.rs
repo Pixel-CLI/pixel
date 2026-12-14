@@ -345,7 +345,6 @@ fn sites(r: &ChangesReport) -> Vec<(String, String, bool)> {
     sites
 }
 
-const SVC: &str = "src/svc.ts#Svc#class";
 const HELPER: &str = "src/svc.ts#Svc.helper#method";
 
 fn site(of: &str, path: &str, same_file: bool) -> (String, String, bool) {
@@ -359,13 +358,12 @@ fn callers_in_the_changed_symbols_own_file_are_listed_but_do_not_raise_the_risk(
     std::fs::write(root.join("src/svc.ts"), svc(20, "n + 2")).unwrap();
     let r = report(root, Some("HEAD"));
     let changed: Vec<&str> = r.symbols.iter().map(|s| s.name.as_str()).collect();
-    assert_eq!(changed, vec!["Svc", "helper"]);
+    assert_eq!(changed, vec!["helper"]);
     // The class's 20 readers of `helper` are read with the change; only
     // `use0`, in another file, is blast radius: one caller, LOW.
     assert_eq!(r.risk, "LOW", "{}", r.envelope_note);
     let mut want = vec![site(HELPER, "src/svc.ts", true); 20];
     want.push(site(HELPER, "src/use0.ts", false));
-    want.push(site(SVC, "src/use0.ts", false));
     want.sort();
     assert_eq!(sites(&r), want);
     let _ = std::fs::remove_dir_all(root);
@@ -379,14 +377,82 @@ fn callers_in_other_files_still_raise_the_risk() {
     let r = report(root, Some("HEAD"));
     assert_eq!(r.risk, "HIGH", "{}", r.envelope_note);
     let mut want: Vec<(String, String, bool)> = (0..20)
-        .flat_map(|i| {
-            let path = format!("src/use{i}.ts");
-            [site(HELPER, &path, false), site(SVC, &path, false)]
-        })
+        .map(|i| site(HELPER, &format!("src/use{i}.ts"), false))
         .collect();
     want.sort();
     assert_eq!(sites(&r), want);
     let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn erased_sites_should_not_count_toward_external_risk_but_rewritten_calls_still_do() {
+    for (live, risk) in [(3, "LOW"), (4, "MEDIUM"), (15, "MEDIUM")] {
+        let project = tmpdir("stale-risk");
+        let root = project.path();
+        let db_dir = tmpdir("db");
+        let db = db_dir.path().join("graph.db");
+        let lib = root.join("lib.ts");
+        let client = root.join("use.ts");
+        let callers = (0..live)
+            .map(|i| format!("export function use{i}() {{ return f() }}\n"))
+            .collect::<String>();
+        let prefix = format!("import {{ f }} from './lib'\n{callers}");
+        std::fs::write(&lib, "export function f() { return 1 }\n").unwrap();
+        std::fs::write(
+            &client,
+            format!("{prefix}export function g() {{ return f() }}\n"),
+        )
+        .unwrap();
+        git(root, &["init", "-q"]);
+        git(root, &["add", "."]);
+        git(
+            root,
+            &["-c", "commit.gpgsign=false", "commit", "-qm", "base"],
+        );
+        build_graph(root, &db).unwrap();
+        let stale = GraphStore::open(&db).unwrap();
+        std::fs::write(&lib, "export function f() { return 2 }\n").unwrap();
+        std::fs::write(
+            &client,
+            format!("{prefix}export function g() {{ return 0 }}\n"),
+        )
+        .unwrap();
+        for r in [
+            detect(&stale, root, Some("HEAD"), false).unwrap(),
+            report(root, Some("HEAD")),
+        ] {
+            let callers = r
+                .consumers
+                .iter()
+                .map(|c| c.caller.as_deref().unwrap())
+                .collect::<std::collections::BTreeSet<_>>();
+            assert_eq!(callers.len(), live);
+            assert!(!callers.contains("use.ts#g#function"));
+            assert!(
+                r.consumers
+                    .iter()
+                    .all(|c| !c.same_file && c.of == "lib.ts#f#function")
+            );
+            assert_eq!(r.risk, risk, "{live} surviving callers");
+        }
+
+        // A fresh edge on the new side of a replacement may have the
+        // exact line number of the erased old site.
+        std::fs::write(
+            &client,
+            format!("{prefix}export function g() {{ return 2 * f() }}\n"),
+        )
+        .unwrap();
+        let current = report(root, Some("HEAD"));
+        assert!(
+            current
+                .consumers
+                .iter()
+                .any(|c| c.caller.as_deref() == Some("use.ts#g#function"))
+        );
+        assert_eq!(current.consumers.len(), live + 1);
+        assert_eq!(current.risk, if live == 15 { "HIGH" } else { "MEDIUM" });
+    }
 }
 
 /// The risk step, the note and the envelope are one fact: unresolved
@@ -587,6 +653,87 @@ fn delegate_new_prefix_alongside_original_is_an_addition() {
     );
 }
 
+#[test]
+fn body_changes_should_not_borrow_risk_from_enclosing_declarations() {
+    let source = "module Accounts\n  class User < Base\n    include Searchable\n    def name\n      :first\n    end\n  end\nend\n";
+    let project = ruby_repo_with_source("containers", source);
+    let root = project.path();
+    // A competing definition leaves the User call unresolved. It should
+    // raise the step only when the class itself is touched.
+    std::fs::write(root.join("app/another.ts"), "export class User {}\n").unwrap();
+    std::fs::write(
+        root.join("app/other.ts"),
+        "export function other(obj: any) { obj.User() }\n",
+    )
+    .unwrap();
+    git(root, &["add", "."]);
+    git(
+        root,
+        &["-c", "commit.gpgsign=false", "commit", "-qm", "external"],
+    );
+    let change = |text: String| {
+        std::fs::write(root.join("app/order.rb"), text).unwrap();
+        report(root, Some("HEAD"))
+    };
+    for edited in [
+        source.replace(":first", ":last"),
+        source.replace(":first", ":last\n      :more"),
+        source.replace("      :first\n", ""),
+    ] {
+        let r = change(edited);
+        assert_eq!(
+            r.symbols
+                .iter()
+                .map(|s| s.name.as_str())
+                .collect::<Vec<_>>(),
+            ["name"]
+        );
+        assert_eq!(r.risk, "LOW");
+        assert!(!r.envelope.lower_bound);
+        assert!(r.consumers.is_empty());
+    }
+    for edited in [
+        source.replace("< Base", "< Other"),
+        source.replace("include Searchable", "include Persisted"),
+        source.replace("    def name", "    def id; 1; end\n    def name"),
+        source.replace("    def name\n      :first\n    end\n", ""),
+    ] {
+        let r = change(edited);
+        assert!(
+            r.symbols.iter().any(|s| s.name == "User"),
+            "{:?}",
+            r.symbols
+        );
+        assert!(
+            r.symbols
+                .iter()
+                .all(|s| s.name != "Accounts" && !s.uid.ends_with("#script"))
+        );
+        assert!(r.envelope.lower_bound, "{}", r.envelope_note);
+        assert_eq!(r.risk, "MEDIUM");
+    }
+    let script = change(format!("{source}boot()\n"));
+    assert!(script.symbols.iter().any(|s| s.uid.ends_with("#script")));
+}
+
+#[test]
+fn nested_function_addition_should_not_count_as_class_membership() {
+    let dir = fan_in_repo("nested", 0, 0);
+    let src = svc(0, "inner()");
+    std::fs::write(
+        dir.path().join("src/svc.ts"),
+        src.replace(
+            "    return",
+            "    function inner() { return 1 }\n    return",
+        ),
+    )
+    .unwrap();
+    let r = report(dir.path(), Some("HEAD"));
+    assert!(r.symbols.iter().any(|s| s.name == "inner"));
+    assert!(r.symbols.iter().any(|s| s.name == "helper"));
+    assert!(!r.symbols.iter().any(|s| s.name == "Svc"));
+}
+
 /// Appending a name to an `attr_reader` line adds that reader and changes
 /// no other: `pick` keeps its definition, so `total`, which calls it, is no
 /// consumer of the change and the risk stays where the new reader puts it.
@@ -655,7 +802,9 @@ fn reordered_attr_reader_names_change_nothing() {
     let r = report(root, Some("HEAD"));
     assert_eq!(method_changes(&r), []);
     assert_eq!(r.consumers, Vec::<Consumer>::new());
-    assert_eq!(r.risk, "LOW");
+    // No changed anchor remains once the class and script are excluded.
+    assert!(r.symbols.is_empty());
+    assert_eq!(r.risk, "UNKNOWN");
     let _ = std::fs::remove_dir_all(root);
 }
 

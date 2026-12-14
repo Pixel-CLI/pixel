@@ -101,7 +101,7 @@ ARCHITECTURE, CONTRIBUTING, `docs/manual-setup.md`, the site's `website/content/
 | `pixel cycles` | Bounded recursion-cycle enumeration with witnesses and explicit coverage: finds strongly connected components in the call graph (potential recursion cycles) over `Calls` edges only — `HasMethod` ownership is excluded because ownership is not runtime invocation. Bounded by node, edge, time, and component budgets; each reported cycle carries a concrete closed-path witness re-read from the store. The coverage report states whether the enumeration was exhaustive or which budget stopped it, so an incomplete graph is never read as proof of safety |
 | `pixel list-flows` | Discovered execution flows |
 | `pixel list-areas` | Functional-area clusters |
-| `pixel what-changed` | Symbols/flows affected by working-tree changes; a nonempty diff with no changed symbols has `risk: UNKNOWN`, with paths and coverage gaps in `uncovered_changes` (one `[start, end]` range per hunk) and deleted anchors in `unanchored`. A clean diff keeps `LOW` |
+| `pixel what-changed` | Symbols/flows affected by working-tree changes; a nonempty diff with no changed symbols has `risk: UNKNOWN`, with paths and coverage gaps in `uncovered_changes` (up to 200 ranges, prioritizing the first range of each path in diff order) and deleted anchors in `unanchored`. A clean diff keeps `LOW` |
 | `pixel rebuild-graph` | Force (re)build of the code graph db |
 | `pixel graph-shadow` | Compare this graph's Rust edges with pixel-mvp's index, or (`--lang ruby`) count what merging its Ruby answer site by site would change (both built in a scratch directory) |
 | `pixel workspace` | Multi-repo registry (`.pixel/workspace.json` members add/remove/list); `--workspace` fans `impact`/`who-calls` out across registered repos with per-repo provenance |
@@ -276,6 +276,9 @@ Machine-wide:
   incomplete error. Rewrite checks branch and tip at the reset and commit
   boundaries. Reset and rollback compare and swap the named branch. The
   leased push sends the observed squash OID to the full destination ref.
+  Push records the source OID, full destination ref, push endpoint hash
+  and optional lease at `push_started`. Incomplete older records without
+  destination evidence return `NETWORK_AMBIGUITY` on retry.
   Branch creation and fast-forward journal `ref_update_started` intent with
   worktree/branch identity before Git runs; retries acknowledge the exact target.
   Branch creation uses one atomic Git create-and-checkout operation.
@@ -516,7 +519,9 @@ Invariants enforced by `Service::handle`:
 - Every retrieval op (`search`, `resolve`, `targets`, `impact`, `uses`,
   `trace`, `changes`, `context`, `symbol`, `processes`, `clusters`, `plan`) gets an
   `epistemics` object. Ops that hit a cap name it in `basis` and mirror it as
-  a warning. Ops that attested nothing get a conservative not-closed-world
+  a warning. The `review_gate` result includes unresolved same-name caller
+  counts in `caps`, independently of the visible findings.
+  Ops that attested nothing get a conservative not-closed-world
   default instead of an implied claim of completeness. `search` also returns
   each cap that fired as `cap_hits` (`{kind, text}`, kinds `byte_cap`,
   `row_limit`, `ranked_pool`, `credential_hidden`), so a reader that already
@@ -531,6 +536,10 @@ Invariants enforced by `Service::handle`:
   (`SnapshotInfo::compact`), so an untracked `vendor/bundle` of 15 000 paths
   does not inflate a `symbol` answer to 240 KB.
 
+`what-changed` names incomplete `uncovered_changes` and `suggested_tests`
+in `caps`. Both set `epistemics.lower_bound` even on the last page, as
+paging through symbols, processes and consumers cannot recover either list.
+
 `impact` reports the strongest complete path among shortest call paths: any
 probable hop makes that path probable; an exact alternative at the same
 depth upgrades it before its children are expanded. `searched_depth` names
@@ -540,6 +549,9 @@ remain separate from this traversal bound. Risk uses direct-call counts and
 the unresolved-call envelope, independently of the optional cached process
 context populated by `list-flows`. The shared risk helper still uses process
 counts for `what-changed`; that command's assessment is a separate contract.
+A removed call site on the old side contributes neither a consumer nor
+caller or process risk. A current indexed call on a replacement line remains
+live even when the line number matches the old site.
 Its caller count leaves out callers in a changed symbol's own file, which the
 review of the diff reads anyway; they stay listed in `consumers` with
 `same_file: true`. For a symbol removed during a rename, that flag uses the
@@ -553,8 +565,18 @@ Its result carries the same `envelope` (`lower_bound`, `unresolved_same_name`):
 it counts unresolved call sites once per distinct affected name, including
 deleted symbols. A positive count opens `envelope_note` with `lower bound:`
 and sets `epistemics.lower_bound`. Both commands raise assessed risk one
-step for plausible unresolved callers. For Ruby methods, the check uses
+step for plausible unresolved callers. On a modified file with base symbols,
+`what-changed` compares the direct members of classes, modules and scripts.
+If membership is unchanged and the diff touches only member spans on each
+side, the enclosing declaration supplies no change, caller, process or risk
+evidence. Changes to its own lines (including mixins) or direct membership
+still count. Without a base extraction the file-level fallback still applies. For Ruby methods, the check uses
 Ruby sites, receiver and owner evidence, and keeps unknown value receivers.
+For TypeScript and JavaScript functions, an unresolved bare call or reference
+needs the same file or a binding through the import graph. A bare name cannot
+dispatch to a class method. Member calls and callback references use receiver
+evidence from typed fields, direct nominal parameter annotations visible in the
+stored signature and named imports. Unknown value receivers remain possible.
 Other symbols, including deleted definitions without a graph owner, use
 the same-name count for the risk step.
 
