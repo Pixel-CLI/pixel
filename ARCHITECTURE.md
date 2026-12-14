@@ -1456,6 +1456,15 @@ attached files above a `## My request:` heading; only the text under the first
 such heading (`user_request`) is the user's, for the continuation check and the
 typed text alike.
 
+On a strong prompt without an explicit path, `task_hook::start_brief`
+passes the canonical working directory relative to the discovered root.
+`execution_brief::chain` moves matching local code ahead of sibling matches
+in the primary text and symbol results before choosing a UID. The directory
+never filters results, removes ambiguity or changes the global retrieval caps.
+The root, explicit paths and prose keep their original chain ranking.
+When a `name-files` lead could put a sibling with the same filename ahead
+of the first block, the step prefers that block's file among its candidates.
+
 Unless `PIXEL_BRIEF_FRENCH=0`, a prompt that pixel-mvp's
 rule reads as French (`mvp_model::language`: two French function words or
 more, outnumbering its English ones) is searched, judged and gated on the

@@ -142,6 +142,42 @@ fn run_hook(
     serde_json::from_slice(&output.stdout).unwrap()
 }
 
+#[test]
+fn a_hook_should_prefer_the_payload_directory_even_when_launched_at_the_repo_root() {
+    let root = fixture("directory");
+    let local = "packages/ui/handleError.ts";
+    let other = "apps/web/handleError.ts";
+    std::fs::copy(root.join(local), root.join(other)).unwrap();
+    git(&root, &["add", other]);
+    git(&root, &["commit", "-qm", "add homonym"]);
+    for (stage, args) in [
+        (
+            "text",
+            &["search-content", "-F", "handleError", "-l", "--no-daemon"][..],
+        ),
+        ("graph", &["rebuild-graph"][..]),
+    ] {
+        let index = pixel_command().args(args).arg(&*root).output().unwrap();
+        assert!(index.status.success(), "{index:?}");
+        let payload = json!({
+            "session_id": stage,
+            "prompt": "Where is handleError defined?",
+            "cwd": root.join("packages/ui"),
+            "brief_only": true,
+        });
+        let reply = run_hook(&root, "pi", "prompt-submit", &payload, |cmd| {
+            cmd.env("PIXEL_DAEMON_AUTO_START", "0")
+                .env(BRIEF_WINDOW_ENV, BRIEF_WINDOW_MAX_MS.to_string());
+        });
+        let text = reply["context"].as_str().unwrap_or_default();
+        assert_eq!(text.contains("text fallback"), stage == "text", "{text}");
+        let first = text.find(local).unwrap_or_else(|| panic!("{text}"));
+        let second = text.find(other).unwrap_or_else(|| panic!("{text}"));
+        assert!(first < second, "{stage}: {text}");
+        assert!(!root.join("packages/ui/.pixel").exists());
+    }
+}
+
 fn context(output: &Value) -> &str {
     output["hookSpecificOutput"]["additionalContext"]
         .as_str()

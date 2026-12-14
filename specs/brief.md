@@ -10,7 +10,10 @@ silence it.
 ## Inputs and output
 
 - **In:** the prompt, a repository root, the number of hook-sized `parts` the
-  caller accepts, and, for a hook, the session (its id and `transcript_path`).
+  caller accepts, and, for a hook, the session (its id, `transcript_path`
+  and working directory). For a named symbol without a path, the hook prefers
+  literal matches in its subdirectory and keeps matches elsewhere available.
+  The index and graph remain repository-wide.
   Only the typed text steers: links are stripped, a pasted block never steers
   the search, and of a long untagged paste only the last paragraph counts. A
   prompt made only of a pasted block is judged on the head of its first
