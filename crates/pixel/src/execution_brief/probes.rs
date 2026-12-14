@@ -560,6 +560,38 @@ mod tests {
     use super::*;
     use serde_json::Value;
 
+    /// Local pipe to the benchmark driver. Only the driver emits shareable
+    /// aggregates. Keep the output fingerprint private to the paired run.
+    #[test]
+    #[ignore = "driven by scripts/bench/probe-deadlines.py"]
+    fn measure_step_deadline() {
+        use sha2::{Digest, Sha256};
+
+        let request: Value = serde_json::from_reader(std::io::stdin()).unwrap();
+        let step = steps::ALL
+            .iter()
+            .find(|step| request["step"] == step.name)
+            .unwrap();
+        let remaining = request["remaining_ms"]
+            .as_u64()
+            .unwrap()
+            .min(step.budget_ms);
+        let (output, run) = run_step(
+            step,
+            Path::new(request["root"].as_str().unwrap()),
+            request["prompt"].as_str().unwrap(),
+            None,
+            "",
+            Instant::now() + Duration::from_millis(remaining),
+        );
+        let digest = Sha256::digest(output.unwrap_or_default().as_bytes());
+        let sample = json!({
+            "ms": run.ms, "bytes": run.bytes, "outcome": run.outcome,
+            "digest": digest.as_slice(),
+        });
+        println!("PIXEL_SAMPLE={sample}");
+    }
+
     /// [`super::apply`] without the registered steps: these tests are about
     /// scripts and the merge, and a step that applies to every brief
     /// (`prune-noise`) would be a run of theirs.
