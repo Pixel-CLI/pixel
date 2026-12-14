@@ -2292,8 +2292,15 @@ impl Service {
         let mut envelope = None;
         if graph_available {
             let store = self.graph.as_ref().unwrap();
-            symbol_hits = graph_targets::symbol_hits(store, &probe_keywords, &query.exact_tokens)
-                .map_err(|e| e.to_string())?;
+            let index = self.index.read_or_recover();
+            symbol_hits = relevance::symbol_hits_via_index(
+                &index,
+                store,
+                &probe_keywords,
+                &query.exact_tokens,
+                all_paths.len(),
+            )?;
+            drop(index);
 
             // Graph expansion is seeded from the lexical pre-fuse so every
             // P1/P2 neighbor traces back to a lexical anchor.

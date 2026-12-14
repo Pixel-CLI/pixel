@@ -27,7 +27,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use pixel_graph::GraphStore;
-use pixel_graph::targets::{SymbolHit, symbol_hits};
+use pixel_graph::targets::{
+    SymbolHit, symbol_hits, symbol_hits_in_paths, symbol_word_files, symbol_word_files_in_paths,
+};
 use pixel_index::index::credential_path;
 use pixel_index::indexset::IndexSet;
 use pixel_proto::{CoFile, KeywordEvidence, Relevance};
@@ -198,20 +200,38 @@ fn path_words(path: &str) -> Vec<String> {
         .collect()
 }
 
+/// Case-insensitive ASCII substring test without allocating a lowercased copy
+/// of `haystack`. `needle` is already lowercase ASCII (from `word_stem`).
+fn contains_ascii_ci(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    haystack
+        .windows(needle.len())
+        .any(|window| window.eq_ignore_ascii_case(needle))
+}
+
 /// For each of `forms`, the paths with that word in a directory or file name.
 fn filename_files<'a>(all_paths: &'a [String], forms: &[&str]) -> Vec<BTreeSet<&'a str>> {
-    let stems: Vec<&str> = forms.iter().map(|form| word_stem(form)).collect();
+    let stems: Vec<&[u8]> = forms
+        .iter()
+        .map(|form| word_stem(form).as_bytes())
+        .collect();
     let mut found: Vec<BTreeSet<&'a str>> = vec![BTreeSet::new(); forms.len()];
+    let mut candidates: Vec<usize> = Vec::with_capacity(forms.len());
     for path in all_paths {
-        let lower = path.to_ascii_lowercase();
-        let candidates: Vec<usize> = (0..forms.len())
-            .filter(|&at| lower.contains(stems[at]))
-            .collect();
+        let bytes = path.as_bytes();
+        candidates.clear();
+        for (at, stem) in stems.iter().enumerate() {
+            if contains_ascii_ci(bytes, stem) {
+                candidates.push(at);
+            }
+        }
         if candidates.is_empty() {
             continue;
         }
         let words = path_words(path);
-        for at in candidates {
+        for &at in &candidates {
             if words.iter().any(|word| same_word(forms[at], word)) {
                 found[at].insert(path.as_str());
             }
@@ -258,11 +278,14 @@ fn visible<'a>(
         .collect()
 }
 
+/// Per-file symbol words used by relevance lookups.
+type SymbolWords = (String, BTreeSet<String>);
+
 /// Where each form occurs, looked up per form.
 struct Lookup<'a> {
     probes: &'a ContentProbes,
     /// Each file with a symbol hit, and the words of the symbol names there.
-    symbols: Vec<(&'a str, BTreeSet<String>)>,
+    symbols: Vec<(&'a str, &'a BTreeSet<String>)>,
     /// Form → the paths with that word in a directory or file name.
     filenames: BTreeMap<&'a str, BTreeSet<&'a str>>,
 }
@@ -270,20 +293,13 @@ struct Lookup<'a> {
 impl<'a> Lookup<'a> {
     fn new(
         probes: &'a ContentProbes,
-        symbol_hits: &'a [SymbolHit],
+        symbol_words: &'a [SymbolWords],
         all_paths: &'a [String],
         forms: &[&'a str],
     ) -> Self {
-        let symbols = symbol_hits
+        let symbols = symbol_words
             .iter()
-            .map(|hit| {
-                let words = hit
-                    .symbols
-                    .iter()
-                    .flat_map(|(symbol, _)| split_ident_words(&symbol.name))
-                    .collect();
-                (hit.path.as_str(), words)
-            })
+            .map(|(path, words)| (path.as_str(), words))
             .collect();
         let filenames = forms
             .iter()
@@ -372,10 +388,25 @@ struct Stage<'a> {
     rows: Vec<KeywordEvidence>,
 }
 
+#[cfg(test)]
+fn symbol_words_from_hits(symbol_hits: &[SymbolHit]) -> Vec<SymbolWords> {
+    symbol_hits
+        .iter()
+        .map(|hit| {
+            let words = hit
+                .symbols
+                .iter()
+                .flat_map(|(symbol, _)| split_ident_words(&symbol.name))
+                .collect();
+            (hit.path.clone(), words)
+        })
+        .collect()
+}
+
 fn stage<'a>(
     query: &'a TaskQuery,
     probes: &'a ContentProbes,
-    symbol_hits: Option<&'a [SymbolHit]>,
+    symbol_words: Option<&'a [SymbolWords]>,
     all_paths: &'a [String],
 ) -> Stage<'a> {
     let keywords: Vec<&str> = query.keywords.iter().map(String::as_str).collect();
@@ -394,7 +425,7 @@ fn stage<'a>(
             forms.push(synonym);
         }
     }
-    let lookup = Lookup::new(probes, symbol_hits.unwrap_or_default(), all_paths, &forms);
+    let lookup = Lookup::new(probes, symbol_words.unwrap_or_default(), all_paths, &forms);
 
     let standings: Vec<Standing> = keywords
         .iter()
@@ -459,17 +490,28 @@ fn stage<'a>(
 /// symbols than the graph scan keeps (five) can lose a keyword that only its
 /// later symbols carry; the keyword's content and filename counts still see
 /// the file.
+#[cfg(test)]
 pub(crate) fn relevance_from(
     query: &TaskQuery,
     probes: &ContentProbes,
     symbol_hits: Option<&[SymbolHit]>,
     all_paths: &[String],
 ) -> Relevance {
+    let owned = symbol_hits.map(symbol_words_from_hits);
+    relevance_from_words(query, probes, owned.as_deref(), all_paths)
+}
+
+fn relevance_from_words(
+    query: &TaskQuery,
+    probes: &ContentProbes,
+    symbol_words: Option<&[SymbolWords]>,
+    all_paths: &[String],
+) -> Relevance {
     let Stage {
         keywords,
         standings,
         rows,
-    } = stage(query, probes, symbol_hits, all_paths);
+    } = stage(query, probes, symbol_words, all_paths);
     let weights: Vec<f64> = rows
         .iter()
         .map(|row| row_weight(row, all_paths.len()))
@@ -593,7 +635,7 @@ pub(crate) fn relevance_from(
 
     Relevance {
         files_considered: all_paths.len(),
-        graph: symbol_hits.is_some(),
+        graph: symbol_words.is_some(),
         keywords: rows,
         cofiles,
         structural_files,
@@ -609,7 +651,7 @@ pub(crate) fn relevance_from(
 /// a pass over the paths only when the content probe found nothing.
 fn is_known(
     probes: &ContentProbes,
-    symbol_hits: Option<&[SymbolHit]>,
+    symbol_words: Option<&[SymbolWords]>,
     all_paths: &[String],
     keyword: &str,
 ) -> bool {
@@ -621,7 +663,7 @@ fn is_known(
     in_text
         || Lookup::new(
             probes,
-            symbol_hits.unwrap_or_default(),
+            symbol_words.unwrap_or_default(),
             all_paths,
             &[keyword],
         )
@@ -638,12 +680,53 @@ fn quoted(words: &[&str]) -> String {
         .join(", ")
 }
 
-/// What [`relevance_from`] needs, gathered from an index and a graph.
+/// What [`relevance_from_words`] needs, gathered from an index and a graph.
 struct Gathered {
     probes: ContentProbes,
-    hits: Option<Vec<SymbolHit>>,
+    symbol_words: Option<Vec<SymbolWords>>,
     /// Keywords whose synonyms the probe budget left unprobed.
     left_without: Vec<String>,
+}
+
+/// Narrow `symbol_hits` via `index`'s in-memory trigram posting lists when
+/// every keyword is gram-narrowable and the candidate file set is at most a
+/// quarter of the repository; otherwise fall back to the 2-phase covering-index
+/// scan over `store`.
+pub(crate) fn symbol_hits_via_index(
+    index: &IndexSet,
+    store: &GraphStore,
+    keywords: &[String],
+    exact_tokens: &[String],
+    total_files: usize,
+) -> Result<Vec<SymbolHit>, String> {
+    let all_words: Vec<String> = keywords
+        .iter()
+        .chain(exact_tokens.iter())
+        .cloned()
+        .collect();
+    if let Some(candidates) = index.candidate_paths_for_words(&all_words)
+        && candidates.len().saturating_mul(4) <= total_files.max(1)
+    {
+        return symbol_hits_in_paths(store, keywords, exact_tokens, &candidates)
+            .map_err(|e| e.to_string());
+    }
+    symbol_hits(store, keywords, exact_tokens).map_err(|e| e.to_string())
+}
+
+/// Covering-index-only symbol-word lookup for relevance scoring, narrowed via
+/// `index`'s trigram posting lists when selective.
+fn symbol_word_files_via_index(
+    index: &IndexSet,
+    store: &GraphStore,
+    keywords: &[String],
+    total_files: usize,
+) -> Result<Vec<SymbolWords>, String> {
+    if let Some(candidates) = index.candidate_paths_for_words(keywords)
+        && candidates.len().saturating_mul(4) <= total_files.max(1)
+    {
+        return symbol_word_files_in_paths(store, keywords, &candidates).map_err(|e| e.to_string());
+    }
+    symbol_word_files(store, keywords).map_err(|e| e.to_string())
 }
 
 /// Probe the task's keywords (reusing `shared`), scan the graph for their
@@ -667,10 +750,13 @@ fn gather(
         .collect();
     probes.absorb(probe_content(index, &unprobed));
 
-    let mut hits: Option<Vec<SymbolHit>> = match graph {
-        Some(store) => {
-            Some(symbol_hits(store, &spellings(&query.keywords), &[]).map_err(|e| e.to_string())?)
-        }
+    let mut symbol_words: Option<Vec<SymbolWords>> = match graph {
+        Some(store) => Some(symbol_word_files_via_index(
+            index,
+            store,
+            &spellings(&query.keywords),
+            all_paths.len(),
+        )?),
         None => None,
     };
 
@@ -679,7 +765,7 @@ fn gather(
     let mut left_without: Vec<String> = Vec::new();
     for keyword in &query.keywords {
         let synonyms = semantic_expand(keyword, query.language);
-        if synonyms.is_empty() || is_known(&probes, hits.as_deref(), all_paths, keyword) {
+        if synonyms.is_empty() || is_known(&probes, symbol_words.as_deref(), all_paths, keyword) {
             continue;
         }
         for synonym in synonyms {
@@ -708,12 +794,12 @@ fn gather(
     if let Some(store) = graph
         && !tried.is_empty()
     {
-        let more = symbol_hits(store, &spellings(&tried), &[]).map_err(|e| e.to_string())?;
-        hits.get_or_insert_with(Vec::new).extend(more);
+        let more = symbol_word_files_via_index(index, store, &spellings(&tried), all_paths.len())?;
+        symbol_words.get_or_insert_with(Vec::new).extend(more);
     }
     Ok(Gathered {
         probes,
-        hits,
+        symbol_words,
         left_without,
     })
 }
@@ -739,8 +825,12 @@ pub(crate) fn relevance_for(
     shared: Option<&ContentProbes>,
 ) -> Result<Relevance, String> {
     let gathered = gather(index, graph, query, all_paths, shared)?;
-    let mut relevance =
-        relevance_from(query, &gathered.probes, gathered.hits.as_deref(), all_paths);
+    let mut relevance = relevance_from_words(
+        query,
+        &gathered.probes,
+        gathered.symbol_words.as_deref(),
+        all_paths,
+    );
     if !gathered.left_without.is_empty() {
         let left_without: Vec<&str> = gathered.left_without.iter().map(String::as_str).collect();
         relevance.caps.push(format!(
@@ -2920,7 +3010,12 @@ mod tests {
                 continue;
             };
             let gathered = gather(&index, Some(&graph), &query, &all, None).unwrap();
-            let staged = stage(&query, &gathered.probes, gathered.hits.as_deref(), &all);
+            let staged = stage(
+                &query,
+                &gathered.probes,
+                gathered.symbol_words.as_deref(),
+                &all,
+            );
             let keywords: Vec<Value> = staged
                 .keywords
                 .iter()
@@ -2942,8 +3037,12 @@ mod tests {
                     })
                 })
                 .collect();
-            let production =
-                relevance_from(&query, &gathered.probes, gathered.hits.as_deref(), &all);
+            let production = relevance_from_words(
+                &query,
+                &gathered.probes,
+                gathered.symbol_words.as_deref(),
+                &all,
+            );
             prompts.push(json!({
                 "row": row,
                 "keywords": keywords,
@@ -2960,5 +3059,39 @@ mod tests {
             "prompts": prompts,
         });
         std::fs::write(var("PIXEL_WEIGHT_OUT"), serde_json::to_vec(&dump).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn symbol_hits_via_index_matches_full_scan_on_synthetic_repo() {
+        let scratch = tempfile::Builder::new()
+            .prefix("pixel-symbol-hits-via-index-")
+            .tempdir()
+            .unwrap();
+        let root = scratch.path();
+        for i in 0..32 {
+            let rel = format!("src/mod_{i:02}.rs");
+            std::fs::create_dir_all(root.join("src")).unwrap();
+            let body = if i == 7 || i == 23 {
+                format!("pub fn batch_reader_{i}() {{}}\n")
+            } else {
+                format!("pub fn unrelated_helper_{i}() {{}}\n")
+            };
+            std::fs::write(root.join(&rel), body).unwrap();
+        }
+        git(root, &["init", "-q"]);
+        git(root, &["add", "."]);
+        git(root, &["commit", "-qm", "init"]);
+
+        let index = IndexSet::open_or_build(root, Box::new(pixel_index::TrigramExtractor)).unwrap();
+        let db = root.join(".pixel").join("graph.v2.db");
+        pixel_graph::build::build_graph(root, &db).unwrap();
+        let store = GraphStore::open_read_only(&db).unwrap();
+        let kw = vec!["batch".to_string(), "batches".to_string()];
+        let via = symbol_hits_via_index(&index, &store, &kw, &[], index.paths().len()).unwrap();
+        let full = symbol_hits(&store, &kw, &[]).unwrap();
+        let via_paths: Vec<&str> = via.iter().map(|h| h.path.as_str()).collect();
+        let full_paths: Vec<&str> = full.iter().map(|h| h.path.as_str()).collect();
+        assert_eq!(via_paths, full_paths);
+        assert_eq!(via_paths, vec!["src/mod_07.rs", "src/mod_23.rs"]);
     }
 }

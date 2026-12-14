@@ -6,7 +6,7 @@
 //! deterministic order (strength desc, path asc) so fusion upstream is
 //! byte-stable across runs.
 
-use rustc_hash::FxHashSet as HashSet;
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use std::collections::{BTreeMap, BTreeSet};
 
 use rusqlite::params;
@@ -31,85 +31,84 @@ pub struct SymbolHit {
 
 const MAX_SYMBOLS_PER_FILE: usize = 5;
 
-/// One pass over the symbols table, matching `split_ident_words(name)` against
-/// the keyword set in Rust (LIKE '%kw%' can't use the name index anyway; a
-/// single scan is simpler, deterministic, and ms-scale at 100k symbols).
-/// Output sorted: exact hits first, then distinct-keyword count desc, then
-/// matched-symbol count desc, then path asc.
-pub fn symbol_hits(
-    store: &GraphStore,
-    keywords: &[String],
-    exact_tokens: &[String],
-) -> Result<Vec<SymbolHit>, StoreError> {
-    struct Acc {
-        symbols: Vec<(SymbolRow, String)>,
-        matched_words: BTreeSet<String>,
-        exact_name_hit: bool,
+struct HitAcc {
+    symbols: Vec<(SymbolRow, String)>,
+    matched_words: BTreeSet<String>,
+    exact_name_hit: bool,
+}
+
+fn contains_ascii_ci(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() {
+        return true;
     }
+    haystack
+        .windows(needle.len())
+        .any(|window| window.eq_ignore_ascii_case(needle))
+}
 
-    let kw: HashSet<&str> = keywords.iter().map(String::as_str).collect();
-    let exact: HashSet<&str> = exact_tokens.iter().map(String::as_str).collect();
-    if kw.is_empty() && exact.is_empty() {
-        return Ok(Vec::new());
+fn matched_name_words(
+    name: &str,
+    kw: &HashSet<&str>,
+    kw_bytes: &[&[u8]],
+    exact: &HashSet<&str>,
+) -> Option<(bool, Vec<String>)> {
+    let exact_name = exact.contains(name);
+    let bytes = name.as_bytes();
+    if !exact_name
+        && !kw_bytes
+            .iter()
+            .any(|needle| contains_ascii_ci(bytes, needle))
+    {
+        return None;
     }
-
-    let mut stmt = store.conn().prepare(
-        "SELECT s.id, s.uid, s.file_id, s.name, s.qualified, s.kind,
-                s.start_line, s.end_line, s.sig, f.path, s.module_decl
-         FROM symbols s JOIN files f ON f.id = s.file_id",
-    )?;
-    let rows = stmt.query_map([], |r| {
-        Ok((
-            SymbolRow {
-                id: r.get(0)?,
-                uid: r.get(1)?,
-                file_id: r.get(2)?,
-                name: r.get(3)?,
-                qualified: r.get(4)?,
-                kind: crate::store::SymbolKind::parse(&r.get::<_, String>(5)?),
-                start_line: r.get(6)?,
-                end_line: r.get(7)?,
-                sig: r.get(8)?,
-            },
-            r.get::<_, String>(9)?,
-            r.get::<_, bool>(10)?,
-        ))
-    })?;
-
-    let mut by_path: BTreeMap<String, Acc> = BTreeMap::new();
-
-    for row in rows {
-        let (sym, path, module_decl) = row?;
-        // An external module declaration (`mod foo;`) names a file rather
-        // than defining what is in it: an exact token matching it must not
-        // grant the declaring file the exact-name promotion. An inline
-        // `mod foo { … }` defines code here and keeps the promotion. Either
-        // form still counts as a plain keyword symbol hit below.
-        let is_exact = !module_decl && exact.contains(sym.name.as_str());
-        let words = split_ident_words(&sym.name);
-        let matched: Vec<&String> = words.iter().filter(|w| kw.contains(w.as_str())).collect();
-        if matched.is_empty() && !is_exact {
-            continue;
-        }
-        let acc = by_path.entry(path).or_insert_with(|| Acc {
-            symbols: Vec::new(),
-            matched_words: BTreeSet::new(),
-            exact_name_hit: false,
-        });
-        acc.exact_name_hit |= is_exact;
-        for w in &matched {
-            acc.matched_words.insert((*w).clone());
-        }
-        if acc.symbols.len() < MAX_SYMBOLS_PER_FILE {
-            let matched_kw = if is_exact {
-                sym.name.clone()
-            } else {
-                matched.first().map_or_default(|w| (*w).clone())
-            };
-            acc.symbols.push((sym, matched_kw));
-        }
+    let matched: Vec<String> = split_ident_words(name)
+        .into_iter()
+        .filter(|w| kw.contains(w.as_str()))
+        .collect();
+    if matched.is_empty() && !exact_name {
+        None
+    } else {
+        Some((exact_name, matched))
     }
+}
 
+fn record_symbol_hit(
+    by_path: &mut BTreeMap<String, HitAcc>,
+    path: String,
+    sym: SymbolRow,
+    module_decl: bool,
+    exact_name: bool,
+    matched: &[String],
+) {
+    // An external module declaration (`mod foo;`) names a file rather
+    // than defining what is in it: an exact token matching it must not
+    // grant the declaring file the exact-name promotion. An inline
+    // `mod foo { … }` defines code here and keeps the promotion. Either
+    // form still counts as a plain keyword symbol hit below.
+    let is_exact = !module_decl && exact_name;
+    if matched.is_empty() && !is_exact {
+        return;
+    }
+    let acc = by_path.entry(path).or_insert_with(|| HitAcc {
+        symbols: Vec::new(),
+        matched_words: BTreeSet::new(),
+        exact_name_hit: false,
+    });
+    acc.exact_name_hit |= is_exact;
+    for w in matched {
+        acc.matched_words.insert(w.clone());
+    }
+    if acc.symbols.len() < MAX_SYMBOLS_PER_FILE {
+        let matched_kw = if is_exact {
+            sym.name.clone()
+        } else {
+            matched.first().cloned().unwrap_or_default()
+        };
+        acc.symbols.push((sym, matched_kw));
+    }
+}
+
+fn finalize_symbol_hits(by_path: BTreeMap<String, HitAcc>) -> Vec<SymbolHit> {
     let mut out: Vec<SymbolHit> = by_path
         .into_iter()
         .map(|(path, acc)| SymbolHit {
@@ -126,6 +125,287 @@ pub fn symbol_hits(
             .then(b.symbols.len().cmp(&a.symbols.len()))
             .then(a.path.cmp(&b.path))
     });
+    out
+}
+
+/// Two-phase pass over the symbols table: first scan only `(id, name)` via the
+/// covering `idx_symbols_name` index, then fetch full symbol columns and file
+/// paths solely for rows whose `split_ident_words(name)` intersects `keywords`
+/// (or matches `exact_tokens`). Output sorted: exact hits first, then
+/// distinct-keyword count desc, then matched-symbol count desc, then path asc.
+pub fn symbol_hits(
+    store: &GraphStore,
+    keywords: &[String],
+    exact_tokens: &[String],
+) -> Result<Vec<SymbolHit>, StoreError> {
+    let kw: HashSet<&str> = keywords.iter().map(String::as_str).collect();
+    let kw_bytes: Vec<&[u8]> = kw.iter().map(|w| w.as_bytes()).collect();
+    let exact: HashSet<&str> = exact_tokens.iter().map(String::as_str).collect();
+    if kw.is_empty() && exact.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut matched_ids: Vec<(i64, bool, Vec<String>)> = Vec::new();
+    {
+        let mut scan = store.conn().prepare("SELECT id, name FROM symbols")?;
+        let mut rows = scan.query([])?;
+        while let Some(r) = rows.next()? {
+            let name = r.get_ref(1)?.as_str().map_err(rusqlite::Error::from)?;
+            if let Some((exact_name, words)) = matched_name_words(name, &kw, &kw_bytes, &exact) {
+                matched_ids.push((r.get(0)?, exact_name, words));
+            }
+        }
+    }
+    if matched_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    // Fetch in ascending rowid order so large match sets read B-tree leaves
+    // sequentially rather than seeking randomly across the symbols table.
+    matched_ids.sort_unstable_by_key(|(id, _, _)| *id);
+
+    let mut fetch = store.conn().prepare_cached(
+        "SELECT s.id, s.uid, s.file_id, s.name, s.qualified, s.kind,
+                s.start_line, s.end_line, s.sig, f.path, s.module_decl
+         FROM symbols s JOIN files f ON f.id = s.file_id
+         WHERE s.id = ?1",
+    )?;
+    let mut fetched: Vec<(String, SymbolRow, bool, bool, Vec<String>)> =
+        Vec::with_capacity(matched_ids.len());
+    for (id, exact_name, words) in matched_ids {
+        let mut rows = fetch.query(params![id])?;
+        if let Some(r) = rows.next()? {
+            let sym = SymbolRow {
+                id: r.get(0)?,
+                uid: r.get(1)?,
+                file_id: r.get(2)?,
+                name: r.get(3)?,
+                qualified: r.get(4)?,
+                kind: crate::store::SymbolKind::parse(&r.get::<_, String>(5)?),
+                start_line: r.get(6)?,
+                end_line: r.get(7)?,
+                sig: r.get(8)?,
+            };
+            let path: String = r.get(9)?;
+            let module_decl: bool = r.get(10)?;
+            fetched.push((path, sym, module_decl, exact_name, words));
+        }
+    }
+    fetched.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.id.cmp(&b.1.id)));
+
+    let mut by_path: BTreeMap<String, HitAcc> = BTreeMap::new();
+    for (path, sym, module_decl, exact_name, words) in fetched {
+        record_symbol_hit(&mut by_path, path, sym, module_decl, exact_name, &words);
+    }
+    Ok(finalize_symbol_hits(by_path))
+}
+
+/// [`symbol_hits`] restricted to `candidate_paths` (e.g. a sound trigram-index
+/// superset from `IndexSet::candidate_paths_for_words`). Probes each candidate
+/// file via `files(path)` + `idx_symbols_file` and fetches full symbol rows
+/// only for matching names.
+pub fn symbol_hits_in_paths(
+    store: &GraphStore,
+    keywords: &[String],
+    exact_tokens: &[String],
+    candidate_paths: &[String],
+) -> Result<Vec<SymbolHit>, StoreError> {
+    let kw: HashSet<&str> = keywords.iter().map(String::as_str).collect();
+    let kw_bytes: Vec<&[u8]> = kw.iter().map(|w| w.as_bytes()).collect();
+    let exact: HashSet<&str> = exact_tokens.iter().map(String::as_str).collect();
+    if (kw.is_empty() && exact.is_empty()) || candidate_paths.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut file_stmt = store
+        .conn()
+        .prepare_cached("SELECT id FROM files WHERE path = ?1")?;
+    let mut sym_scan = store
+        .conn()
+        .prepare_cached("SELECT id, name FROM symbols WHERE file_id = ?1 ORDER BY id")?;
+    let mut sym_fetch = store.conn().prepare_cached(
+        "SELECT id, uid, file_id, name, qualified, kind, start_line, end_line, sig, module_decl
+         FROM symbols WHERE id = ?1",
+    )?;
+
+    let mut seen_paths: HashSet<&str> = HashSet::default();
+    let mut by_path: BTreeMap<String, HitAcc> = BTreeMap::new();
+    for path in candidate_paths {
+        if !seen_paths.insert(path.as_str()) {
+            continue;
+        }
+        let mut file_rows = file_stmt.query(params![path])?;
+        let Some(file_row) = file_rows.next()? else {
+            continue;
+        };
+        let file_id: i64 = file_row.get(0)?;
+        drop(file_rows);
+
+        let mut matched_ids: Vec<(i64, bool, Vec<String>)> = Vec::new();
+        {
+            let mut rows = sym_scan.query(params![file_id])?;
+            while let Some(r) = rows.next()? {
+                let name = r.get_ref(1)?.as_str().map_err(rusqlite::Error::from)?;
+                if let Some((exact_name, words)) = matched_name_words(name, &kw, &kw_bytes, &exact)
+                {
+                    matched_ids.push((r.get(0)?, exact_name, words));
+                }
+            }
+        }
+        for (id, exact_name, words) in matched_ids {
+            let mut rows = sym_fetch.query(params![id])?;
+            if let Some(r) = rows.next()? {
+                let sym = SymbolRow {
+                    id: r.get(0)?,
+                    uid: r.get(1)?,
+                    file_id: r.get(2)?,
+                    name: r.get(3)?,
+                    qualified: r.get(4)?,
+                    kind: crate::store::SymbolKind::parse(&r.get::<_, String>(5)?),
+                    start_line: r.get(6)?,
+                    end_line: r.get(7)?,
+                    sig: r.get(8)?,
+                };
+                let module_decl: bool = r.get(9)?;
+                record_symbol_hit(
+                    &mut by_path,
+                    path.clone(),
+                    sym,
+                    module_decl,
+                    exact_name,
+                    &words,
+                );
+            }
+        }
+    }
+    Ok(finalize_symbol_hits(by_path))
+}
+
+/// Threshold above which [`symbol_word_files`] maps matched `file_id`s to
+/// paths via one sequential covering scan of `files(id, path)` instead of
+/// per-id primary-key lookups.
+const FILE_PATH_BULK_SCAN_THRESHOLD: usize = 2_000;
+
+/// Covering-index-only symbol-word lookup for relevance scoring: returns each
+/// file path and the matched lowercase words from its symbols' names without
+/// touching the `symbols` table heap.
+///
+/// Pass 1 scans `idx_symbols_name` `(id, name)` zero-copy to find matching
+/// symbol ids. Pass 2 scans `idx_symbols_file` `(id, file_id)` to map matched
+/// symbol ids to file ids. Pass 3 resolves only the matched file ids to paths.
+pub fn symbol_word_files(
+    store: &GraphStore,
+    keywords: &[String],
+) -> Result<Vec<(String, BTreeSet<String>)>, StoreError> {
+    let kw: HashSet<&str> = keywords.iter().map(String::as_str).collect();
+    if kw.is_empty() {
+        return Ok(Vec::new());
+    }
+    let kw_bytes: Vec<&[u8]> = kw.iter().map(|w| w.as_bytes()).collect();
+    let empty_exact: HashSet<&str> = HashSet::default();
+
+    let mut by_sym: HashMap<i64, Vec<String>> = HashMap::default();
+    {
+        let mut scan = store.conn().prepare("SELECT id, name FROM symbols")?;
+        let mut rows = scan.query([])?;
+        while let Some(r) = rows.next()? {
+            let name = r.get_ref(1)?.as_str().map_err(rusqlite::Error::from)?;
+            if let Some((_, words)) = matched_name_words(name, &kw, &kw_bytes, &empty_exact) {
+                by_sym.insert(r.get(0)?, words);
+            }
+        }
+    }
+    if by_sym.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut by_file: HashMap<i64, BTreeSet<String>> = HashMap::default();
+    {
+        let mut scan = store.conn().prepare("SELECT id, file_id FROM symbols")?;
+        let mut rows = scan.query([])?;
+        while let Some(r) = rows.next()? {
+            let id: i64 = r.get(0)?;
+            if let Some(words) = by_sym.get(&id) {
+                let file_id: i64 = r.get(1)?;
+                let entry = by_file.entry(file_id).or_default();
+                for word in words {
+                    entry.insert(word.clone());
+                }
+            }
+        }
+    }
+
+    let mut out: Vec<(String, BTreeSet<String>)> = Vec::with_capacity(by_file.len());
+    if by_file.len() <= FILE_PATH_BULK_SCAN_THRESHOLD {
+        let mut stmt = store
+            .conn()
+            .prepare_cached("SELECT path FROM files WHERE id = ?1")?;
+        for (file_id, words) in by_file {
+            let mut rows = stmt.query(params![file_id])?;
+            if let Some(row) = rows.next()? {
+                out.push((row.get(0)?, words));
+            }
+        }
+    } else {
+        let mut stmt = store.conn().prepare("SELECT id, path FROM files")?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let file_id: i64 = row.get(0)?;
+            if let Some(words) = by_file.remove(&file_id) {
+                out.push((row.get(1)?, words));
+            }
+        }
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(out)
+}
+
+/// [`symbol_word_files`] restricted to `candidate_paths` (a sound trigram
+/// superset from `IndexSet::candidate_paths_for_words`).
+pub fn symbol_word_files_in_paths(
+    store: &GraphStore,
+    keywords: &[String],
+    candidate_paths: &[String],
+) -> Result<Vec<(String, BTreeSet<String>)>, StoreError> {
+    let kw: HashSet<&str> = keywords.iter().map(String::as_str).collect();
+    if kw.is_empty() || candidate_paths.is_empty() {
+        return Ok(Vec::new());
+    }
+    let kw_bytes: Vec<&[u8]> = kw.iter().map(|w| w.as_bytes()).collect();
+    let empty_exact: HashSet<&str> = HashSet::default();
+
+    let mut file_stmt = store
+        .conn()
+        .prepare_cached("SELECT id FROM files WHERE path = ?1")?;
+    let mut sym_stmt = store
+        .conn()
+        .prepare_cached("SELECT name FROM symbols WHERE file_id = ?1")?;
+
+    let mut seen: HashSet<&str> = HashSet::default();
+    let mut out: Vec<(String, BTreeSet<String>)> = Vec::new();
+    for path in candidate_paths {
+        if !seen.insert(path.as_str()) {
+            continue;
+        }
+        let mut file_rows = file_stmt.query(params![path])?;
+        let Some(file_row) = file_rows.next()? else {
+            continue;
+        };
+        let file_id: i64 = file_row.get(0)?;
+        drop(file_rows);
+
+        let mut words: BTreeSet<String> = BTreeSet::new();
+        let mut sym_rows = sym_stmt.query(params![file_id])?;
+        while let Some(r) = sym_rows.next()? {
+            let name = r.get_ref(0)?.as_str().map_err(rusqlite::Error::from)?;
+            if let Some((_, matched)) = matched_name_words(name, &kw, &kw_bytes, &empty_exact) {
+                words.extend(matched);
+            }
+        }
+        if !words.is_empty() {
+            out.push((path.clone(), words));
+        }
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(out)
 }
 
@@ -510,6 +790,65 @@ mod tests {
         let env = envelope_for_names(&store, &["nope"]).unwrap();
         assert!(!env.lower_bound);
         assert_eq!(env.unresolved_same_name, 0);
+    }
+
+    #[test]
+    fn symbol_hits_in_paths_matches_full_scan_on_candidate_superset() {
+        let mut store = GraphStore::open_in_memory().unwrap();
+        let mut candidates = Vec::new();
+        for i in 0..40 {
+            let path = format!("pkg/mod_{i:02}.rs");
+            let fid = store.replace_file(&path, "oid", "rust").unwrap();
+            let name = if i % 10 == 0 {
+                candidates.push(path.clone());
+                format!("batchReader{i}")
+            } else {
+                format!("otherWorker{i}")
+            };
+            store
+                .insert_symbol(
+                    fid,
+                    &format!("{path}#{name}#function"),
+                    &name,
+                    &name,
+                    SymbolKind::Function,
+                    1,
+                    5,
+                    &format!("fn {name}()"),
+                )
+                .unwrap();
+        }
+        // Include a decoy candidate and duplicate path to verify dedup & filtering.
+        candidates.push("pkg/mod_01.rs".to_string());
+        candidates.push("pkg/mod_00.rs".to_string());
+        candidates.push("pkg/missing.rs".to_string());
+
+        let kw = vec!["batch".to_string()];
+        let exact = vec!["batchReader20".to_string()];
+        let full = symbol_hits(&store, &kw, &exact).unwrap();
+        let narrowed = symbol_hits_in_paths(&store, &kw, &exact, &candidates).unwrap();
+        let summary = |hits: &[SymbolHit]| -> Vec<(String, bool, usize, Vec<String>)> {
+            hits.iter()
+                .map(|h| {
+                    (
+                        h.path.clone(),
+                        h.exact_name_hit,
+                        h.distinct_keywords,
+                        h.symbols.iter().map(|(s, _)| s.name.clone()).collect(),
+                    )
+                })
+                .collect()
+        };
+        assert_eq!(summary(&narrowed), summary(&full));
+        assert_eq!(narrowed.len(), 4);
+        assert_eq!(narrowed[0].path, "pkg/mod_20.rs");
+        assert!(narrowed[0].exact_name_hit);
+
+        let wf_full = symbol_word_files(&store, &kw).unwrap();
+        let wf_narrow = symbol_word_files_in_paths(&store, &kw, &candidates).unwrap();
+        assert_eq!(wf_narrow, wf_full);
+        assert_eq!(wf_full.len(), 4);
+        assert!(wf_full.iter().all(|(_, words)| words.contains("batch")));
     }
 }
 

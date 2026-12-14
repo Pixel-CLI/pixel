@@ -101,51 +101,80 @@ fn read_tops(store: &GraphStore, query: &str) -> Result<Vec<TopSymbol>, String> 
     rows.map(|row| row.map_err(sql)).collect()
 }
 
+fn contains_ascii_ci(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    haystack
+        .windows(needle.len())
+        .any(|window| window.eq_ignore_ascii_case(needle))
+}
+
 /// Functions and methods whose name contains any of `terms` (in any case),
-/// at most `limit`, in path order.
+/// at most `limit`, in path order. Scans only `(id, name)` through the
+/// covering `idx_symbols_name` index first and fetches full rows only for
+/// matching ids.
 pub(crate) fn read_symbols_like(
     store: &GraphStore,
     terms: &[String],
     limit: usize,
 ) -> Result<Vec<SymbolHit>, String> {
-    let words: Vec<&String> = terms.iter().filter(|term| !term.is_empty()).collect();
-    if words.is_empty() {
+    let words: Vec<&[u8]> = terms
+        .iter()
+        .filter(|term| !term.is_empty())
+        .map(String::as_bytes)
+        .collect();
+    if words.is_empty() || limit == 0 {
         return Ok(Vec::new());
     }
-    let likes: Vec<String> = (1..=words.len())
-        .map(|n| format!("s.name LIKE ?{n} ESCAPE '\\'"))
-        .collect();
-    let query = format!(
-        "SELECT s.uid, s.name, s.kind, f.path, s.start_line, s.end_line
-         FROM symbols s JOIN files f ON f.id = s.file_id
-         WHERE s.kind IN ('function','method') AND ({})
-         ORDER BY f.path, s.start_line LIMIT {limit}",
-        likes.join(" OR ")
-    );
-    let patterns: Vec<String> = words
-        .iter()
-        .map(|term| {
-            let escaped = term
-                .replace('\\', "\\\\")
-                .replace('%', "\\%")
-                .replace('_', "\\_");
-            format!("%{escaped}%")
-        })
-        .collect();
-    let mut statement = store.conn().prepare(&query).map_err(sql)?;
-    let rows = statement
-        .query_map(rusqlite::params_from_iter(patterns.iter()), |row| {
-            Ok(SymbolHit {
-                uid: row.get(0)?,
-                name: row.get(1)?,
-                kind: row.get(2)?,
-                path: row.get(3)?,
-                start_line: row.get::<_, i64>(4)?.max(0) as u64,
-                end_line: row.get::<_, i64>(5)?.max(0) as u64,
-            })
-        })
+    let mut matched_ids: Vec<i64> = Vec::new();
+    {
+        let mut scan = store
+            .conn()
+            .prepare("SELECT id, name FROM symbols")
+            .map_err(sql)?;
+        let mut rows = scan.query([]).map_err(sql)?;
+        while let Some(row) = rows.next().map_err(sql)? {
+            let name = row
+                .get_ref(1)
+                .map_err(sql)?
+                .as_str()
+                .map_err(|e| sql(rusqlite::Error::from(e)))?;
+            let bytes = name.as_bytes();
+            if words.iter().any(|word| contains_ascii_ci(bytes, word)) {
+                matched_ids.push(row.get(0).map_err(sql)?);
+            }
+        }
+    }
+    if matched_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    matched_ids.sort_unstable();
+    let mut fetch = store
+        .conn()
+        .prepare_cached(
+            "SELECT s.uid, s.name, s.kind, f.path, s.start_line, s.end_line
+             FROM symbols s JOIN files f ON f.id = s.file_id
+             WHERE s.id = ?1 AND s.kind IN ('function','method')",
+        )
         .map_err(sql)?;
-    rows.map(|row| row.map_err(sql)).collect()
+    let mut out: Vec<SymbolHit> = Vec::new();
+    for id in matched_ids {
+        let mut rows = fetch.query([id]).map_err(sql)?;
+        if let Some(row) = rows.next().map_err(sql)? {
+            out.push(SymbolHit {
+                uid: row.get(0).map_err(sql)?,
+                name: row.get(1).map_err(sql)?,
+                kind: row.get(2).map_err(sql)?,
+                path: row.get(3).map_err(sql)?,
+                start_line: row.get::<_, i64>(4).map_err(sql)?.max(0) as u64,
+                end_line: row.get::<_, i64>(5).map_err(sql)?.max(0) as u64,
+            });
+        }
+    }
+    out.sort_by(|a, b| a.path.cmp(&b.path).then(a.start_line.cmp(&b.start_line)));
+    out.truncate(limit);
+    Ok(out)
 }
 
 /// The declaration `uid` names, or the only one called that (a qualified
