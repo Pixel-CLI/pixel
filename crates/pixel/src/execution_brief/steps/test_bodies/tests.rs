@@ -3,8 +3,10 @@
 
 //! The cases of `probes/test-bodies/tests/test_probe.py`, run on the step.
 
+use super::super::graph::testing::FakeGraph;
 use super::super::testing::{headers, repo, run};
 use super::*;
+use serde_json::json;
 
 const PY_TESTS: &str = "import pytest
 
@@ -520,9 +522,6 @@ fn a_python_case_ends_where_the_indent_returns() {
 
 #[test]
 fn carrying_prefers_warm_daemon_search_over_reading_every_test_file() {
-    use super::super::graph::testing::FakeGraph;
-    use serde_json::json;
-
     let dir = repo(&[
         (
             "tests/test_batch.py",
@@ -539,7 +538,8 @@ fn carrying_prefers_warm_daemon_search_over_reading_every_test_file() {
         json!({
             "matches": [
                 {"path": "tests/test_batch.py", "line": 2, "text": "    assert flush_batch(8) == 8"}
-            ]
+            ],
+            "truncated": false
         })
     });
     let out = run(
@@ -550,4 +550,142 @@ fn carrying_prefers_warm_daemon_search_over_reading_every_test_file() {
     );
     assert!(out.contains("test_batch_flush"), "{out}");
     assert_eq!(daemon.requests().len(), 1);
+}
+
+#[test]
+fn test_search_globs_cover_every_branch_of_is_test_path() {
+    let globs: Vec<String> = TEST_SEARCH_GLOBS
+        .iter()
+        .map(|glob| (*glob).to_owned())
+        .collect();
+    let filter = pixel_index::path_filter::PathFilter::new(&globs, &[])
+        .unwrap()
+        .expect("globs construct a PathFilter");
+    let recognized = [
+        "e2e/browser.ts",
+        "E2E/nested/browser.ts",
+        "app/e2e/browser.ts",
+        "app/E2e/browser.ts",
+        "app/TESTS/browser.ts",
+        "tests/control.ts",
+        "test/control.py",
+        "TEST/sub/control.py",
+        "src/__tests__/ui.tsx",
+        "src/__TeStS__/ui.tsx",
+        "test.rs",
+        "TESTS.rs",
+        "src/test.rs",
+        "src/tests.rs",
+        "src/app.test.ts",
+        "src/app.TeSt.ts",
+        "src/app.spec.js",
+        "src/app.SPEC.js",
+        "spec/model_spec.rb",
+        "app/model_SPEC.rb",
+        "test_client.py",
+        "pkg/TEST_client.py",
+        "pkg/client_test.go",
+        "pkg/client_TEST.rs",
+    ];
+    for path in recognized {
+        assert!(
+            pixel_proto::query::is_test_path(path),
+            "expected is_test_path({path:?}) to be true"
+        );
+        assert!(
+            filter.keeps(path),
+            "TEST_SEARCH_GLOBS PathFilter missed recognized test path {path:?}"
+        );
+    }
+    for prod in ["src/main.rs", "lib/app.ts", "src/router.go", "pkg/model.py"] {
+        assert!(!pixel_proto::query::is_test_path(prod), "{prod}");
+        assert!(!filter.keeps(prod), "unexpected match for {prod}");
+    }
+}
+
+#[test]
+fn test_bodies_finds_body_only_subject_in_e2e_and_uppercase_tests_dirs_across_pages() {
+    let dir = repo(&[
+        (
+            "e2e/browser.ts",
+            "it('opens checkout', () => {\n  verifyCouponRedemption();\n});\n",
+        ),
+        (
+            "app/TESTS/browser.ts",
+            "it('submits form', () => {\n  applyCouponDiscount();\n  assertCouponRedemption();\n});\n",
+        ),
+        (
+            "tests/control.ts",
+            "it('unrelated smoke', () => {\n  ping();\n});\n",
+        ),
+    ]);
+    let daemon = FakeGraph::serve(dir.path(), |request| {
+        assert_eq!(request["op"], "search");
+        let sent_globs: Vec<String> = request["globs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|g| g.as_str().unwrap().to_owned())
+            .collect();
+        let filter = pixel_index::path_filter::PathFilter::new(&sent_globs, &[])
+            .unwrap()
+            .unwrap();
+        let all = [
+            (
+                "e2e/browser.ts",
+                2,
+                "  verifyCouponRedemption();",
+            ),
+            (
+                "app/TESTS/browser.ts",
+                2,
+                "  applyCouponDiscount();",
+            ),
+            (
+                "app/TESTS/browser.ts",
+                3,
+                "  assertCouponRedemption();",
+            ),
+        ];
+        let kept: Vec<_> = all
+            .into_iter()
+            .filter(|(path, _, _)| filter.keeps(path))
+            .collect();
+        let offset = request
+            .get("offset")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0) as usize;
+        if offset == 0 {
+            let first = &kept[..1.min(kept.len())];
+            let truncated = kept.len() > first.len();
+            json!({
+                "matches": first.iter().map(|(p, l, t)| json!({"path": p, "line": l, "text": t})).collect::<Vec<_>>(),
+                "truncated": truncated,
+                "next_offset": truncated.then_some(first.len())
+            })
+        } else {
+            let rest = &kept[offset.min(kept.len())..];
+            json!({
+                "matches": rest.iter().map(|(p, l, t)| json!({"path": p, "line": l, "text": t})).collect::<Vec<_>>(),
+                "truncated": false,
+                "next_offset": null
+            })
+        }
+    });
+    let out = run(
+        &STEP,
+        dir.path(),
+        "which tests cover coupon redemption?",
+        "[PIXEL:BRIEF]\n",
+    );
+    assert_eq!(
+        headers(&out),
+        [
+            "### app/TESTS/browser.ts:1-4 — test submits form",
+            "### e2e/browser.ts:1-3 — test opens checkout",
+        ],
+        "{out}"
+    );
+    assert_eq!(daemon.requests().len(), 2);
+    assert_eq!(daemon.requests()[1]["offset"], json!(1));
 }

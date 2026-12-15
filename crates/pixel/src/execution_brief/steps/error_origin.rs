@@ -61,6 +61,8 @@ const MAX_DIAGNOSTIC_LISTING_BYTES: usize = 512_000;
 const MAX_SEARCHED_FILE_BYTES: u64 = 1_048_576;
 /// `--max-count 8` of the same search.
 const MAX_HITS_PER_FILE: usize = 8;
+/// Page size when `error_emission` queries the warm daemon for diagnostic emitters.
+const DAEMON_EMITTER_PAGE: usize = 200;
 pub(super) const MIN_SHARED: usize = 2;
 const SEED_WORDS: usize = 4;
 const SEED_HITS: usize = 300;
@@ -677,15 +679,30 @@ fn error_emission(
     if salient.len() < 2 {
         return None;
     }
+    let allowed: HashSet<&str> = paths.iter().map(String::as_str).collect();
+    if allowed.is_empty() {
+        return None;
+    }
     let mut best: Option<RankedEmitter> = None;
     let globs: Vec<String> = SRC.iter().map(|ext| format!("*{ext}")).collect();
-    let daemon_hits: Option<Vec<(String, Vec<usize>)>> = ctx
-        .search_matches(EMITTER.as_str(), &globs, 200)
-        .map(|rows| {
-            let mut per_path: Vec<(String, Vec<usize>)> = Vec::new();
-            let mut index: HashMap<String, usize> = HashMap::new();
-            for (path, line, _) in rows {
-                if is_test_path(&path) {
+    let daemon_hits: Option<Vec<(String, Vec<usize>)>> = {
+        let mut per_path: Vec<(String, Vec<usize>)> = Vec::new();
+        let mut index: HashMap<String, usize> = HashMap::new();
+        let mut offset = 0;
+        let mut complete = false;
+        loop {
+            if ctx.timed_out() {
+                return None;
+            }
+            let Some(page) = ctx.search_page(EMITTER.as_str(), &globs, DAEMON_EMITTER_PAGE, offset)
+            else {
+                if ctx.timed_out() {
+                    return None;
+                }
+                break;
+            };
+            for (path, line, _) in page.matches {
+                if !allowed.contains(path.as_str()) || is_test_path(&path) {
                     continue;
                 }
                 let slot = *index.entry(path.clone()).or_insert_with(|| {
@@ -697,8 +714,20 @@ fn error_emission(
                     list.push(line);
                 }
             }
-            per_path
-        });
+            if !page.truncated {
+                complete = true;
+                break;
+            }
+            if ctx.timed_out() {
+                return None;
+            }
+            let Some(next) = page.next_offset.filter(|&next| next > offset) else {
+                break;
+            };
+            offset = next;
+        }
+        complete.then_some(per_path)
+    };
     let candidates: Vec<(String, Vec<usize>)> = match daemon_hits {
         Some(hits) => hits,
         None => {

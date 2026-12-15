@@ -30,6 +30,7 @@ use std::path::Path;
 use std::sync::LazyLock;
 
 use ignore::WalkBuilder;
+use ignore::gitignore::GitignoreBuilder;
 use ignore::overrides::OverrideBuilder;
 use pixel_plugin::ProbeMode;
 use regex::Regex;
@@ -119,6 +120,10 @@ const LARGE_TREE_FILES: usize = 10_000;
 const DAEMON_DEF_HITS: usize = 200;
 
 fn run(ctx: &Ctx) -> String {
+    run_with_threshold(ctx, LARGE_TREE_FILES)
+}
+
+fn run_with_threshold(ctx: &Ctx, large_tree_files: usize) -> String {
     let prompt = ctx.prompt;
     let pairs = compounds(prompt);
     // Without git the script still searched the tree; it only lacked the index.
@@ -127,34 +132,40 @@ fn run(ctx: &Ctx) -> String {
     let safe = Safe::new(ctx.root());
     let candidates = module_paths(&safe, &rows, prompt);
     let mut misses: HashSet<&str> = HashSet::new();
-    let daemon_defs = definitions_via_daemon(ctx, &pairs);
-    let (listing, defs) = match daemon_defs {
-        Some(defs) => (tracked_sources(files), defs),
-        None if pairs.is_empty() && files.len() > LARGE_TREE_FILES => {
-            (tracked_sources(files), BTreeMap::new())
+    let (listing, defs) = if pairs.is_empty() {
+        let Some(listing) = near_source_files(ctx, files, prompt, large_tree_files) else {
+            return String::new();
+        };
+        (listing, BTreeMap::new())
+    } else if let Some(defs) = definitions_via_daemon(ctx, &pairs) {
+        let Some(listing) = near_source_files(ctx, files, prompt, large_tree_files) else {
+            return String::new();
+        };
+        (listing, defs)
+    } else {
+        if ctx.timed_out() {
+            return String::new();
         }
-        None => {
-            let Some(listing) = source_files(ctx) else {
-                return String::new();
-            };
-            let defs = definitions(ctx, &listing, &pairs, &candidates, &mut misses);
-            let misses_owned: HashSet<String> = misses.into_iter().map(str::to_owned).collect();
-            let mut found: Vec<String> = Vec::new();
-            for (index, pair) in pairs.iter().enumerate() {
-                for (path, line) in defs.get(&index).into_iter().flatten().take(2) {
-                    found.push(format!(
-                        "### {}:{line} — {} definition (named by the prompt: '{}')",
-                        path.trim_start_matches(['.', '/']),
-                        pair.camel,
-                        pair.kebab.replace('-', " ")
-                    ));
-                    found.extend(body(ctx, path, line.saturating_sub(3).max(1), DEFINITION_LINES));
-                }
+        let Some(listing) = source_files(ctx) else {
+            return String::new();
+        };
+        let defs = definitions(ctx, &listing, &pairs, &candidates, &mut misses);
+        let misses_owned: HashSet<String> = misses.into_iter().map(str::to_owned).collect();
+        let mut found: Vec<String> = Vec::new();
+        for (index, pair) in pairs.iter().enumerate() {
+            for (path, line) in defs.get(&index).into_iter().flatten().take(2) {
+                found.push(format!(
+                    "### {}:{line} — {} definition (named by the prompt: '{}')",
+                    path.trim_start_matches(['.', '/']),
+                    pair.camel,
+                    pair.kebab.replace('-', " ")
+                ));
+                found.extend(body(ctx, path, line.saturating_sub(3).max(1), DEFINITION_LINES));
             }
-            let miss_refs: HashSet<&str> = misses_owned.iter().map(String::as_str).collect();
-            found.extend(module_evidence(ctx, &safe, &rows, &candidates, &miss_refs));
-            return finish_run(ctx, prompt, &listing, found);
         }
+        let miss_refs: HashSet<&str> = misses_owned.iter().map(String::as_str).collect();
+        found.extend(module_evidence(ctx, &safe, &rows, &candidates, &miss_refs));
+        return finish_run(ctx, prompt, &listing, found);
     };
     let mut found: Vec<String> = Vec::new();
     for (index, pair) in pairs.iter().enumerate() {
@@ -172,6 +183,18 @@ fn run(ctx: &Ctx) -> String {
     finish_run(ctx, prompt, &listing, found)
 }
 
+/// The paths cited in `### <path>...` headers of `brief`.
+fn near_paths(brief: &str) -> Vec<&str> {
+    BRIEF_HEADER
+        .captures_iter(brief)
+        .map(|caps| {
+            let head = caps.get(1).map_or("", |m| m.as_str());
+            let head = head.split(':').next().unwrap_or("");
+            head.split(' ').next().unwrap_or("")
+        })
+        .collect()
+}
+
 fn finish_run(ctx: &Ctx, prompt: &str, listing: &[String], mut found: Vec<String>) -> String {
     if ctx.timed_out() {
         return String::new();
@@ -179,20 +202,14 @@ fn finish_run(ctx: &Ctx, prompt: &str, listing: &[String], mut found: Vec<String
 
     // A whole word only: `model` inside `ask_model_to_relay` names no file.
     let stems = prompt_stems(prompt);
-    let near: Vec<&str> = BRIEF_HEADER
-        .captures_iter(ctx.brief)
-        .map(|caps| {
-            let head = caps.get(1).map_or("", |m| m.as_str());
-            let head = head.split(':').next().unwrap_or("");
-            head.split(' ').next().unwrap_or("")
-        })
-        .collect();
+    let near = near_paths(ctx.brief);
     let mut candidates: Vec<(Reverse<usize>, String)> = Vec::new();
     let mut names: Vec<&str> = listing
         .iter()
         .map(|file| file.trim_start_matches(['.', '/']))
         .collect();
     names.sort_unstable();
+    names.dedup();
     for name in names {
         let stem = file_stem(name);
         if !stems.contains(&stem.to_lowercase()) || name.to_lowercase().contains("test") {
@@ -396,22 +413,218 @@ fn text_part(text: &str) -> &str {
     text.split('\0').next().unwrap_or("")
 }
 
-/// Source files filtered from the already-listed tracked paths (no filesystem walk).
-fn tracked_sources(files: &[String]) -> Vec<String> {
-    files
-        .iter()
-        .filter(|path| is_source(path))
-        .cloned()
-        .collect()
+/// Directory segments of a relative path (excluding its filename); empty for
+/// root-level or absolute paths, which can never share directories with a
+/// repo-relative candidate under [`common_dirs`].
+fn relative_dir_parts(path: &str) -> Vec<&str> {
+    if path.starts_with('/') {
+        return Vec::new();
+    }
+    let mut parts: Vec<&str> = path
+        .split('/')
+        .filter(|part| !part.is_empty() && *part != ".")
+        .collect();
+    parts.pop();
+    parts
 }
 
-/// Search compound definitions through the warm daemon's trigram index.
-/// Returns `None` when no daemon listens or it did not answer within the
-/// step's deadline, so the caller falls back to the local filesystem walk.
+/// Whether any path component starts with `.` (hidden directory or file,
+/// including `.pixel` and `.git`).
+fn has_hidden_component(rel: &str) -> bool {
+    rel.split('/').any(|part| part.starts_with('.'))
+}
+
+/// Whether `rel` is ignored by any `.rgignore` or `.gitignore` along its
+/// ancestor chain from `root` (deepest directory first, `.rgignore` before
+/// `.gitignore`).
+fn is_ignored_path(root: &Path, rel: &str) -> bool {
+    let mut dirs = vec![root.to_path_buf()];
+    let mut current = root.to_path_buf();
+    for part in relative_dir_parts(rel) {
+        current.push(part);
+        dirs.push(current.clone());
+    }
+    let abs = root.join(rel);
+    for dir in dirs.into_iter().rev() {
+        for ignore_name in [".rgignore", ".gitignore"] {
+            let ignore_file = dir.join(ignore_name);
+            if !ignore_file.is_file() {
+                continue;
+            }
+            let mut builder = GitignoreBuilder::new(&dir);
+            let _ = builder.add(&ignore_file);
+            if let Ok(matcher) = builder.build() {
+                let verdict = matcher.matched_path_or_any_parents(&abs, false);
+                if verdict.is_whitelist() {
+                    return false;
+                }
+                if verdict.is_ignore() {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Eligible working-tree source files in directories shared with `ctx.brief`'s
+/// headers, avoiding a full-tree walk while still finding untracked files and
+/// enforcing hidden / `.gitignore` / `.rgignore` / `!.pixel` / `SRC` rules.
+fn near_source_files(
+    ctx: &Ctx,
+    files: &[String],
+    prompt: &str,
+    large_tree_files: usize,
+) -> Option<Vec<String>> {
+    let stems = prompt_stems(prompt);
+    if stems.is_empty() {
+        return Some(Vec::new());
+    }
+    let near = near_paths(ctx.brief);
+    let mut top_dirs: HashSet<String> = HashSet::new();
+    let mut ancestor_dirs: HashSet<String> = HashSet::new();
+    for path in near {
+        let parts = relative_dir_parts(path);
+        let Some((&first, _)) = parts.split_first() else {
+            continue;
+        };
+        if first.starts_with('.') || parts.contains(&"..") {
+            continue;
+        }
+        top_dirs.insert(first.to_owned());
+        let mut prefix = String::new();
+        for part in parts {
+            if !prefix.is_empty() {
+                prefix.push('/');
+            }
+            prefix.push_str(part);
+            ancestor_dirs.insert(prefix.clone());
+        }
+    }
+    if top_dirs.is_empty() {
+        return Some(Vec::new());
+    }
+    let root = ctx.root();
+    let mut globs = OverrideBuilder::new(root);
+    globs.add("!.pixel").ok()?;
+    for glob in SRC {
+        globs.add(glob).ok()?;
+    }
+    let large_tree = files.len() > large_tree_files;
+    let root_owned = root.to_path_buf();
+    let top_dirs_filter = top_dirs.clone();
+    let ancestor_dirs_filter = ancestor_dirs;
+    let mut walk = WalkBuilder::new(root);
+    walk.overrides(globs.build().ok()?)
+        .sort_by_file_path(Path::cmp)
+        .add_custom_ignore_filename(".rgignore")
+        .filter_entry(move |entry| {
+            if entry.depth() == 0 {
+                return true;
+            }
+            let is_dir = entry.file_type().is_some_and(|kind| kind.is_dir());
+            if entry.depth() == 1 {
+                return is_dir
+                    && entry
+                        .file_name()
+                        .to_str()
+                        .is_some_and(|name| top_dirs_filter.contains(name));
+            }
+            if !large_tree {
+                return true;
+            }
+            if !is_dir {
+                return true;
+            }
+            entry
+                .path()
+                .strip_prefix(&root_owned)
+                .ok()
+                .and_then(Path::to_str)
+                .is_some_and(|rel| ancestor_dirs_filter.contains(rel))
+        });
+    let mut out: BTreeSet<String> = BTreeSet::new();
+    for entry in walk.build() {
+        if ctx.timed_out() {
+            return None;
+        }
+        let Ok(entry) = entry else {
+            continue;
+        };
+        if !entry.file_type().is_some_and(|kind| kind.is_file()) {
+            continue;
+        }
+        if let Some(rel) = entry.path().strip_prefix(root).ok().and_then(Path::to_str) {
+            out.insert(rel.to_owned());
+        }
+    }
+    if large_tree {
+        for rel in files {
+            if ctx.timed_out() {
+                return None;
+            }
+            if !is_source(rel) || has_hidden_component(rel) {
+                continue;
+            }
+            let stem = file_stem(rel);
+            if !stems.contains(&stem.to_lowercase()) || rel.to_lowercase().contains("test") {
+                continue;
+            }
+            let Some(first) = relative_dir_parts(rel).first().copied() else {
+                continue;
+            };
+            if !top_dirs.contains(first) {
+                continue;
+            }
+            if !std::fs::symlink_metadata(root.join(rel))
+                .is_ok_and(|meta| meta.file_type().is_file())
+            {
+                continue;
+            }
+            if is_ignored_path(root, rel) {
+                continue;
+            }
+            out.insert(rel.clone());
+        }
+    }
+    Some(out.into_iter().collect())
+}
+
+/// Attribute a page of definition matches to compound pair indices, preferring
+/// the longest matching spelling on a line and deduplicating `(path, line)`.
+fn collect_definition_rows(
+    rows: Vec<(String, usize, String)>,
+    spellings: &[(usize, &str)],
+    ordered: &[&str],
+    word_rxs: &[Option<Regex>],
+    found: &mut BTreeMap<usize, Vec<(String, usize)>>,
+) {
+    for (path, line_number, line) in rows {
+        let carried = ordered
+            .iter()
+            .zip(word_rxs)
+            .find(|(_, rx)| rx.as_ref().is_some_and(|rx| rx.is_match(&line)));
+        if let Some((word, _)) = carried {
+            for (index, _) in spellings.iter().filter(|(_, spelling)| spelling == word) {
+                let hits = found.entry(*index).or_default();
+                let entry = (path.clone(), line_number);
+                if !hits.contains(&entry) {
+                    hits.push(entry);
+                }
+            }
+        }
+    }
+}
+
+/// Search compound definitions through the warm daemon's trigram index,
+/// paginating truncated pages so later eligible definitions are never dropped.
+/// Returns `None` when no daemon listens, time runs out, or pagination stalls,
+/// so the caller falls back to the local filesystem walk (unless timed out).
 fn definitions_via_daemon(
     ctx: &Ctx,
     pairs: &[Pair],
 ) -> Option<BTreeMap<usize, Vec<(String, usize)>>> {
+    const DEF_PREFIX: &str = r"(struct|class|fn|def|const|enum|interface|type)\s+";
     let spellings: Vec<(usize, &str)> = pairs
         .iter()
         .enumerate()
@@ -428,26 +641,66 @@ fn definitions_via_daemon(
         .collect();
     ordered.sort_by_key(|word| Reverse(word.len()));
     let alternatives: Vec<String> = ordered.iter().map(|word| regex::escape(word)).collect();
-    let pattern = format!(
-        r"(struct|class|fn|def|const|enum|interface|type)\s+({})\b",
-        alternatives.join("|")
-    );
+    let pattern = format!("{DEF_PREFIX}({})\\b", alternatives.join("|"));
     let globs: Vec<String> = SRC.iter().map(|glob| (*glob).to_owned()).collect();
-    let rows = ctx.search_matches(&pattern, &globs, DAEMON_DEF_HITS)?;
     let word_rxs: Vec<Option<Regex>> = alternatives
         .iter()
         .map(|word| Regex::new(&format!(r"\b{word}\b")).ok())
         .collect();
     let mut found: BTreeMap<usize, Vec<(String, usize)>> = BTreeMap::new();
-    for (path, line_number, line) in rows {
-        let carried = ordered
-            .iter()
-            .zip(&word_rxs)
-            .find(|(_, rx)| rx.as_ref().is_some_and(|rx| rx.is_match(&line)));
-        if let Some((word, _)) = carried {
-            for (index, _) in spellings.iter().filter(|(_, spelling)| spelling == word) {
-                found.entry(*index).or_default().push((path.clone(), line_number));
+    let unsatisfied = |found: &BTreeMap<usize, Vec<(String, usize)>>| -> Vec<usize> {
+        (0..pairs.len())
+            .filter(|index| found.get(index).map_or(0, Vec::len) < 2)
+            .collect()
+    };
+
+    let mut offset = 0;
+    let remaining: Vec<usize> = loop {
+        if ctx.timed_out() {
+            return None;
+        }
+        let page = ctx.search_page(&pattern, &globs, DAEMON_DEF_HITS, offset)?;
+        collect_definition_rows(page.matches, &spellings, &ordered, &word_rxs, &mut found);
+        let missing = unsatisfied(&found);
+        if !page.truncated || missing.is_empty() {
+            return Some(found);
+        }
+        // Once at least one pair already has 2 hits, narrow subsequent queries
+        // to only the unsatisfied pairs so a common compound cannot crowd out
+        // a rarer one across hundreds of pages.
+        if missing.len() < pairs.len() {
+            break missing;
+        }
+        if ctx.timed_out() {
+            return None;
+        }
+        offset = page.next_offset.filter(|&next| next > offset)?;
+    };
+
+    for index in remaining {
+        let pair = &pairs[index];
+        let mut pair_alts: Vec<String> = [pair.camel.as_str(), pair.snake.as_str()]
+            .into_iter()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .map(regex::escape)
+            .collect();
+        pair_alts.sort_by_key(|word| Reverse(word.len()));
+        let pair_pattern = format!("{DEF_PREFIX}({})\\b", pair_alts.join("|"));
+        let mut pair_offset = 0;
+        loop {
+            if ctx.timed_out() {
+                return None;
             }
+            let page = ctx.search_page(&pair_pattern, &globs, DAEMON_DEF_HITS, pair_offset)?;
+            collect_definition_rows(page.matches, &spellings, &ordered, &word_rxs, &mut found);
+            if !page.truncated || found.get(&index).map_or(0, Vec::len) >= 2 {
+                break;
+            }
+            if ctx.timed_out() {
+                return None;
+            }
+            pair_offset = page.next_offset.filter(|&next| next > pair_offset)?;
         }
     }
     Some(found)
