@@ -373,9 +373,10 @@ describes its generation, or the generation moved. A `targets_facts`, `search`, 
 latency: `Busy::reader_may_take` sends it to a reader while a batch is queued
 or running too (`plane::replica_may_answer`; write-plane ops stay `Plane::Write`
 everywhere else), and the replica answers from the generation before the
-batch. On a replica `targets_facts` compares the index with the HEAD of the
-published snapshot and takes the graph's stored signature
-(`published_signature`) instead of walking the tree. When `Busy::behind`
+batch. On both a replica and an idle writer, `stale_ok` reuses the compact
+`PublishedSnapshot` for the current generation without spawning git,
+`targets_facts` takes the graph's stored signature (`published_signature`)
+instead of walking the tree, and `resolve` skips git-log churn enrichment. When `Busy::behind`
 reports an unfinished batch once the answer is computed, `stamp_stale` sets
 `epistemics.staleness_ms` to how long the oldest one has been queued (the
 debounce before it is not counted) and adds a `STALE_GENERATION` warning
@@ -441,14 +442,16 @@ watch walks and watches every ignored directory too (15 825 watches where
 in later is added to the watch by the loop, and the files already inside it
 join the pending batch. A write to `.git/HEAD`, its reflog, `packed-refs` or a
 branch ref reaches `Corpus::git_moved`, which drops the `Service`'s cached
-HEAD and branch; while the watch covers `.git` those live up to
-`WATCHED_REF_TTL` (60 s) instead of `SNAPSHOT_CACHE_TTL` (1 s), and a watcher
-batch drops only the cached dirty list. `status` reports the watch under
+HEAD and branch; while the watch is live, the cached dirty list (and HEAD and
+the branch when the watch covers `.git`) live up to `WATCHED_REF_TTL` (60 s)
+instead of `SNAPSHOT_CACHE_TTL` (1 s), and a watcher batch drops only the
+cached dirty list while skipping graph updates when no changed path is a
+graph candidate (`is_graph_candidate`). `status` reports the watch under
 `watcher` (`ready`, `watched_dirs`, `recursive`, `registration_ms`,
-`git_dir`). Once it is live, `Corpus::watch_ready` re-reads every path `git status`
-lists, every path the index overlay held (an edit discarded meanwhile leaves
-`git status` clean) and every path a HEAD move since the open changed, since
-edits made meanwhile raised no event. The daemon exits after
+`git_dir`). Once it is live, `Corpus::watch_ready` runs one `git status`
+pass through the git-state cache, re-reads every dirty or overlay path and
+every path a HEAD move since the open changed, and publishes the initial
+snapshot for replicas. The daemon exits after
 thirty minutes idle; the brief's hooks start it again when they find none
 (see "Agent integration").
 

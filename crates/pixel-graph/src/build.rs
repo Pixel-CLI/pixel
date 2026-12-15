@@ -468,7 +468,7 @@ pub fn indexability(root: &Path, rel: &str) -> Indexability {
 /// re-resolves every Ruby import. A `tsconfig*.json` and a `package.json`
 /// are hashed the same way for the TS/JS imports their `paths`, `baseUrl`,
 /// `name`, `exports` and dependencies bind.
-fn is_graph_candidate(rel: &str) -> bool {
+pub fn is_graph_candidate(rel: &str) -> bool {
     lang_of(rel).is_some()
         || is_binstub_candidate(rel)
         || is_lockfile(rel)
@@ -1309,6 +1309,53 @@ pub struct TreeHashCache {
     pub rehashed: u64,
 }
 
+impl TreeHashCache {
+    /// True when the memo holds no entries yet (a freshly started daemon).
+    pub fn is_empty(&self) -> bool {
+        self.seen.is_empty()
+    }
+
+    /// Populate an empty memo from `db_path`'s `snapshot_files` table when the
+    /// database was written by the current extractor. Avoids re-reading and
+    /// hashing every unchanged source file on a freshly started daemon's first
+    /// freshness check or incremental update. Returns the number of entries
+    /// loaded (0 when already populated or when no current snapshot exists).
+    pub fn seed_from_db(&mut self, db_path: &Path) -> usize {
+        if !self.seen.is_empty() {
+            return 0;
+        }
+        let Ok(store) = GraphStore::open_read_only(db_path) else {
+            return 0;
+        };
+        if !extractor_is_current(&store).unwrap_or(false) {
+            return 0;
+        }
+        let Ok(mut stmt) = store
+            .conn()
+            .prepare("SELECT path, hash, size, mtime_ns FROM snapshot_files")
+        else {
+            return 0;
+        };
+        let Ok(rows) = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)? as u64,
+                row.get::<_, i64>(2)? as u64,
+                row.get::<_, i64>(3)?,
+            ))
+        }) else {
+            return 0;
+        };
+        for row in rows.flatten() {
+            let (path, hash, size, mtime_ns) = row;
+            let mtime_sec = mtime_ns.div_euclid(1_000_000_000);
+            let mtime_nsec = mtime_ns.rem_euclid(1_000_000_000);
+            self.seen.insert(path, (mtime_sec, mtime_nsec, size, hash));
+        }
+        self.seen.len()
+    }
+}
+
 /// One walked file: repo-relative path, content hash, `(mtime, mtime_nsec,
 /// size)` stat, and whether the hash came from the stat memo.
 type HashedFile = (String, u64, (i64, i64, u64), bool);
@@ -1491,9 +1538,8 @@ fn tree_delta_with(
     }
     let current = hashes(root);
     let signature = signature_of(&current);
-    let indexed_files = store.files()?.len();
-    let known = known_hashes(&store)?;
     if stored == signature {
+        let indexed_files = store.file_count()? as usize;
         return Ok(Some(TreeDelta {
             fresh: true,
             changed: Vec::new(),
@@ -1502,6 +1548,8 @@ fn tree_delta_with(
             signature,
         }));
     }
+    let known = known_hashes(&store)?;
+    let indexed_files = store.file_count()? as usize;
     let present: HashSet<&str> = current.iter().map(|(rel, _)| rel.as_str()).collect();
     let changed: Vec<(String, u64)> = current
         .iter()
@@ -5832,5 +5880,43 @@ mod tests {
             )
             .unwrap();
         assert_eq!(fresh, 1);
+    }
+
+    #[test]
+    fn tree_hash_cache_seed_from_db_avoids_rehashing_unchanged_files() {
+        let root_dir = tmpdir("seed-from-db");
+        let root = root_dir.path();
+        std::fs::write(root.join("a.ts"), "export function alpha() { return 1 }\n").unwrap();
+        std::fs::write(root.join("b.ts"), "export function beta() { return 1 }\n").unwrap();
+        std::fs::write(root.join("c.ts"), "export function gamma() { return 1 }\n").unwrap();
+        let db = root.join(".pixel").join("graph.db");
+        build_graph(root, &db).unwrap();
+
+        let mut cache = TreeHashCache::default();
+        assert!(cache.is_empty());
+        assert_eq!(cache.seed_from_db(&db), 3);
+        assert!(!cache.is_empty());
+        // Already populated: seeding again is a no-op.
+        assert_eq!(cache.seed_from_db(&db), 0);
+
+        let delta = tree_delta_cached(root, &db, &mut cache)
+            .unwrap()
+            .expect("signed db");
+        assert!(delta.fresh);
+        assert_eq!(delta.indexed_files, 3);
+        assert_eq!(cache.rehashed, 0, "seeded cache reuses stored hashes");
+        assert_eq!(cache.stat_hits, 3);
+
+        // Editing one file re-hashes only that file.
+        std::fs::write(root.join("b.ts"), "export function beta() { return 2 }\n").unwrap();
+        let edited = tree_delta_cached(root, &db, &mut cache)
+            .unwrap()
+            .expect("signed db");
+        assert!(!edited.fresh);
+        assert_eq!(edited.changed.len(), 1);
+        assert_eq!(edited.changed[0].0, "b.ts");
+        assert_eq!(cache.rehashed, 1);
+        assert_eq!(cache.stat_hits, 2);
+        let _ = std::fs::remove_dir_all(root);
     }
 }

@@ -1504,6 +1504,12 @@ impl GraphStore {
             .optional()?)
     }
 
+    pub fn file_count(&self) -> Result<u64> {
+        Ok(self.conn.query_row("SELECT COUNT(*) FROM files", [], |r| {
+            r.get::<_, i64>(0).map(|v| v as u64)
+        })?)
+    }
+
     pub fn files(&self) -> Result<Vec<FileRow>> {
         let mut stmt = self
             .conn
