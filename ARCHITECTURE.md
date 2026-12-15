@@ -718,9 +718,10 @@ envelope talks to the daemon socket directly.
   shards to changes since, and an overlay covers the dirty working tree.
   `pixel status` reports whether each layer is fresh. A watcher batch
   decides which paths the overlay admits from the walk policy's verdict
-  kept on `IndexSet`: the first batch and any batch that touches an
+  kept on `IndexSet`: the first multi-path batch and any batch that touches an
   ignore-control file (`.gitignore`, `.ignore`, `.git/info/exclude`) run the
-  full `policy_walk`; any other batch judges a new path by a walk from its
+  full `policy_walk`. Ignore changes check file eligibility in parallel.
+  A single edit can start with an empty cache and judge the path from its
   nearest admitted ancestor (`index::policy_admits_from`).
   The set also keeps the HEAD its content covers (`IndexSet::covered_head`):
   the HEAD at open (base ∪ delta answer for it), moved by

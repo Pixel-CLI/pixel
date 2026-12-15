@@ -141,14 +141,13 @@ pub struct IndexSet {
     /// [`IndexSet::note_caught_up`] once the caller has refreshed every path
     /// a HEAD move touched.
     covered: Option<String>,
-    /// The walk policy's verdict between watcher batches, built by the
-    /// first batch's full walk and rebuilt only when a batch touches an
-    /// ignore-control file: a batch of one edit does not walk the tree.
+    /// Walk policy verdicts, populated on demand until the first bulk
+    /// refresh and rebuilt when ignore rules change.
     /// Behind its own lock because [`IndexSet::stage_refresh`] updates it
     /// while readers share the set; no query reads it.
     admitted: Mutex<Option<Admitted>>,
     /// Full policy walks the watcher batches ran, for the tests that pin
-    /// them to the first batch and the ignore-control edits.
+    /// them to the first bulk batch and the ignore-control edits.
     #[cfg(test)]
     full_walks: std::sync::atomic::AtomicUsize,
 }
@@ -194,7 +193,11 @@ impl StagedRefresh {
 
 /// Files the walk policy admits, and the directories that hold them, as of
 /// the last full walk plus the paths admitted one by one since.
+#[derive(Default)]
 struct Admitted {
+    /// Once the first bulk walk has seeded the cache, unknown paths can
+    /// still arrive via individual events.
+    seeded: bool,
     files: HashSet<String>,
     /// `""` for the root, then every parent of an admitted file: a walk
     /// started from one of them sees the same ignore rules as the full walk.
@@ -204,6 +207,7 @@ struct Admitted {
 impl Admitted {
     fn new(files: HashSet<String>) -> Self {
         let mut admitted = Self {
+            seeded: true,
             files: HashSet::new(),
             dirs: HashSet::from([String::new()]),
         };
@@ -1048,12 +1052,17 @@ impl IndexSet {
         let mut changes = BTreeMap::new();
         let mut cache = self.admitted.lock().unwrap_or_else(PoisonError::into_inner);
         if !policy_changed {
-            let admitted = cache.get_or_insert_with(|| {
+            // Startup catch-up often has just one dirty path. Follow its
+            // ancestors from the root, retaining the verdict for later edits.
+            // Seed from a single walk before handling a multi-path batch so
+            // a rescan never repeats a root walk for every file.
+            let admitted = cache.get_or_insert_default();
+            if !admitted.seeded && files.len() > 1 {
                 #[cfg(test)]
                 self.full_walks
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                Admitted::new(index::policy_file_paths(&self.root))
-            });
+                *admitted = Admitted::new(index::policy_file_paths(&self.root));
+            }
             for &(path, removed) in files {
                 if removed {
                     admitted.files.remove(path);
@@ -3134,8 +3143,8 @@ mod tests {
         );
     }
 
-    /// The editing rhythm: one walk for the first batch, then batches of
-    /// one edit judge the path alone, until an ignore-control file moves.
+    /// A single dirty file at watcher startup must not hold up the first
+    /// search with a full walk. Ignore edits must still evict unseen files.
     #[test]
     fn a_one_file_batch_should_not_walk_the_tree_again() {
         let _cache = IsolatedCache::new("a_one_file_batch_should_not_walk_the_tree_again");
@@ -3145,20 +3154,20 @@ mod tests {
 
         std::fs::write(dir.join("src/a.rs"), "fn alpha_edited() {}\n").unwrap();
         assert_eq!(set.refresh_file("src/a.rs"), RefreshOutcome::Indexed);
-        assert_eq!(set.full_walks(), 1, "the first batch builds the verdict");
+        assert_eq!(set.full_walks(), 0, "a cold edit walked the whole tree");
         std::fs::write(dir.join("src/c.rs"), "fn gamma_added() {}\n").unwrap();
         assert_eq!(set.refresh_file("src/c.rs"), RefreshOutcome::Indexed);
         std::fs::write(dir.join("src/a.rs"), "fn alpha_again() {}\n").unwrap();
         assert_eq!(set.refresh_file("src/a.rs"), RefreshOutcome::Indexed);
-        assert_eq!(set.full_walks(), 1, "an edit batch walked the whole tree");
+        assert_eq!(set.full_walks(), 0, "an edit batch walked the whole tree");
         assert_eq!(set.search("gamma_added", None).unwrap().0.len(), 1);
         assert_eq!(set.search("alpha_again", None).unwrap().0.len(), 1);
 
-        std::fs::write(dir.join(".gitignore"), "logs/\nsrc/c.rs\n").unwrap();
+        std::fs::write(dir.join(".gitignore"), "logs/\nsrc/c.rs\nsrc/sub/b.rs\n").unwrap();
         let outcomes = set.refresh_files(&[(".gitignore", false)]);
         assert_eq!(
             set.full_walks(),
-            2,
+            1,
             "an ignore-control edit rebuilds the verdict"
         );
         assert!(
@@ -3168,7 +3177,8 @@ mod tests {
         assert!(set.search("gamma_added", None).unwrap().0.is_empty());
         std::fs::write(dir.join("src/c.rs"), "fn gamma_edited() {}\n").unwrap();
         assert_eq!(set.refresh_file("src/c.rs"), RefreshOutcome::Excluded);
-        assert_eq!(set.full_walks(), 2);
+        assert_eq!(set.full_walks(), 1);
+        assert!(set.search("beta_known", None).unwrap().0.is_empty());
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -3205,7 +3215,13 @@ mod tests {
                 "{path}: the full walk disagrees"
             );
         }
-        assert_eq!(set.full_walks(), 1);
+        assert_eq!(set.full_walks(), 0);
+        // A broad rescan after a single edit must not walk once per file.
+        let batch = [("src/a.rs", false), ("src/sub/b.rs", false)];
+        for _ in 0..2 {
+            set.refresh_files(&batch);
+            assert_eq!(set.full_walks(), 1);
+        }
         std::fs::remove_dir_all(&dir).ok();
     }
 
