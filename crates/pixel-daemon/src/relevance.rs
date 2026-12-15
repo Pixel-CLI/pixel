@@ -5,8 +5,8 @@
 //! repository. The deterministic inputs a later gate uses to decide whether a
 //! prompt is about the repository at all.
 //!
-//! [`relevance_from`] is the pure core: probe results and symbol hits in, a
-//! [`Relevance`] out. [`relevance_for`] gathers those inputs from an index and
+//! `relevance_from_words` combines probe results and per-file symbol words into a
+//! [`Relevance`] block. [`relevance_for`] gathers those inputs from an index and
 //! a graph, reusing the content probes a `targets` run already made;
 //! [`relevance_on`] does the same in process for a reader that has no daemon.
 //! Both routes return the same block for the same repository state.
@@ -28,7 +28,8 @@ use std::path::Path;
 
 use pixel_graph::GraphStore;
 use pixel_graph::targets::{
-    SymbolHit, symbol_hits, symbol_hits_in_paths, symbol_word_files, symbol_word_files_in_paths,
+    ReadSnapshot, SymbolHit, symbol_hits, symbol_hits_in_paths, symbol_word_files,
+    symbol_word_files_in_paths,
 };
 use pixel_index::index::credential_path;
 use pixel_index::indexset::IndexSet;
@@ -726,7 +727,12 @@ fn path_matches_symbol_query(
     exact_set: &BTreeSet<&str>,
     all_ascii_words: bool,
 ) -> bool {
-    let is_ruby = pixel_graph::extract::lang_of(path) == Some("ruby");
+    // Only the Ruby extractor synthesizes names from the file path.
+    if pixel_graph::extract::lang_of(path) != Some("ruby")
+        && !pixel_graph::extract::is_binstub_candidate(path)
+    {
+        return false;
+    }
     if path.is_ascii() && all_ascii_words {
         let bytes = path.as_bytes();
         if keywords
@@ -736,7 +742,7 @@ fn path_matches_symbol_query(
         {
             return true;
         }
-        return is_ruby && keywords.iter().any(|w| rspec_escaped_path_matches(path, w));
+        return keywords.iter().any(|w| rspec_escaped_path_matches(path, w));
     }
     if exact_set.contains(path) {
         return true;
@@ -755,29 +761,25 @@ fn path_matches_symbol_query(
     {
         return true;
     }
-    is_ruby && keywords.iter().any(|w| rspec_escaped_path_matches(path, w))
+    keywords.iter().any(|w| rspec_escaped_path_matches(path, w))
 }
 
-/// Resolve a sound candidate-path superset for symbol lookups from `index`'s
-/// shard and overlay trigram posting lists (no source-file reads), unioned
-/// with every path in `all_paths` that may match through a path-derived
-/// synthetic symbol.
-///
-/// Returns `None` when any query word cannot be narrowed soundly or when the
-/// union exceeds a quarter of `all_paths`, signalling the caller to fall back
-/// to the full covering-index scan.
-fn narrowed_symbol_candidates(
+/// Plan content probes for literal words and generated Ruby identifiers.
+/// A generated RSpec group also embeds its line number between colons.
+/// That number need not occur in either the file or its path.
+fn trigram_candidates(
     index: &IndexSet,
     keywords: &[String],
     exact_tokens: &[String],
     all_paths: &[String],
 ) -> Option<Vec<String>> {
-    // Words containing synthetic-block punctuation (`RSpec[...]`, `setup block`,
-    // percent escapes, quotes) cannot be narrowed from raw source trigrams.
     if keywords
         .iter()
-        .chain(exact_tokens.iter())
-        .any(|w| w.contains(['[', ']', '%', '"']) || w.chars().any(char::is_whitespace))
+        .any(|w| w.bytes().all(|b| b.is_ascii_digit()))
+        || keywords
+            .iter()
+            .chain(exact_tokens.iter())
+            .any(|w| w.contains(['[', ']', '%', '"']) || w.chars().any(char::is_whitespace))
     {
         return None;
     }
@@ -821,7 +823,27 @@ fn narrowed_symbol_candidates(
         }
     }
 
-    let mut candidates = index.candidate_paths_for_words(&trigram_words)?;
+    index.candidate_paths_for_words(&trigram_words)
+}
+
+/// Merge the graph's covering path index with the sorted text-index paths.
+/// A checked-out submodule or empty Ruby script can have graph symbols but
+/// no postings. Always probe those files, even for a nonempty trigram result.
+/// The caller holds the same read snapshot through the symbol lookup.
+fn narrowed_symbol_candidates(
+    index: &IndexSet,
+    store: &GraphStore,
+    keywords: &[String],
+    exact_tokens: &[String],
+    all_paths: &[String],
+) -> rusqlite::Result<Option<Vec<String>>> {
+    let Some(mut candidates) = trigram_candidates(index, keywords, exact_tokens, all_paths) else {
+        return Ok(None);
+    };
+    let limit = all_paths.len() / 4;
+    if candidates.len() > limit {
+        return Ok(None);
+    }
     let all_ascii_words = keywords
         .iter()
         .chain(exact_tokens.iter())
@@ -829,36 +851,46 @@ fn narrowed_symbol_candidates(
     let kw_set: BTreeSet<&str> = keywords.iter().map(String::as_str).collect();
     let exact_set: BTreeSet<&str> = exact_tokens.iter().map(String::as_str).collect();
 
-    let mut extra: Vec<String> = Vec::new();
-    for path in all_paths {
-        if path_matches_symbol_query(
-            path,
-            keywords,
-            exact_tokens,
-            &kw_set,
-            &exact_set,
-            all_ascii_words,
-        ) && candidates.binary_search(path).is_err()
+    let mut indexed = all_paths.iter().map(String::as_str).peekable();
+    let mut stmt = store
+        .conn()
+        .prepare_cached("SELECT path FROM files ORDER BY path")?;
+    let mut rows = stmt.query([])?;
+    let mut extra = Vec::new();
+    while let Some(row) = rows.next()? {
+        let path = row.get_ref(0)?.as_str()?;
+        while indexed.next_if(|p| *p < path).is_some() {}
+        if indexed.peek().copied() == Some(path)
+            && !path_matches_symbol_query(
+                path,
+                keywords,
+                exact_tokens,
+                &kw_set,
+                &exact_set,
+                all_ascii_words,
+            )
         {
-            extra.push(path.clone());
+            continue;
+        }
+        if candidates
+            .binary_search_by(|p| p.as_str().cmp(path))
+            .is_err()
+        {
+            if candidates.len() + extra.len() >= limit {
+                return Ok(None);
+            }
+            extra.push(path.to_owned());
         }
     }
     if !extra.is_empty() {
         candidates.extend(extra);
-        candidates.sort();
-        candidates.dedup();
+        candidates.sort_unstable();
     }
-    if candidates.len().saturating_mul(4) <= all_paths.len().max(1) {
-        Some(candidates)
-    } else {
-        None
-    }
+    Ok(Some(candidates))
 }
 
-/// Narrow `symbol_hits` via `index`'s shard/overlay trigram posting lists (no
-/// source-file reads) plus path-matched files from `all_paths` when the
-/// candidate set is at most a quarter of the repository; otherwise fall back
-/// to the 2-phase covering-index scan over `store`.
+/// Narrow target hits to content candidates, path-derived matches and
+/// graph-only files when the union covers at most a quarter of the index.
 pub(crate) fn symbol_hits_via_index(
     index: &IndexSet,
     store: &GraphStore,
@@ -866,25 +898,29 @@ pub(crate) fn symbol_hits_via_index(
     exact_tokens: &[String],
     all_paths: &[String],
 ) -> Result<Vec<SymbolHit>, String> {
-    if let Some(candidates) = narrowed_symbol_candidates(index, keywords, exact_tokens, all_paths) {
+    let _snapshot = ReadSnapshot::begin(store).map_err(|e| e.to_string())?;
+    if let Some(candidates) =
+        narrowed_symbol_candidates(index, store, keywords, exact_tokens, all_paths)
+            .map_err(|e| e.to_string())?
+    {
         return symbol_hits_in_paths(store, keywords, exact_tokens, &candidates)
             .map_err(|e| e.to_string());
     }
     symbol_hits(store, keywords, exact_tokens).map_err(|e| e.to_string())
 }
 
-/// Symbol-word lookup for relevance scoring: narrowed via `index`'s
-/// shard/overlay trigram posting lists (no source-file reads) plus path-matched
-/// files from `all_paths` when selective (visiting `symbols` only for candidate
-/// files), otherwise falling back to the covering-index-only
-/// [`symbol_word_files`] scan.
+/// Use the same candidate rules for relevance, falling back to the
+/// covering-index-only [`symbol_word_files`] scan on broad queries.
 fn symbol_word_files_via_index(
     index: &IndexSet,
     store: &GraphStore,
     keywords: &[String],
     all_paths: &[String],
 ) -> Result<Vec<SymbolWords>, String> {
-    if let Some(candidates) = narrowed_symbol_candidates(index, keywords, &[], all_paths) {
+    let _snapshot = ReadSnapshot::begin(store).map_err(|e| e.to_string())?;
+    if let Some(candidates) = narrowed_symbol_candidates(index, store, keywords, &[], all_paths)
+        .map_err(|e| e.to_string())?
+    {
         return symbol_word_files_in_paths(store, keywords, &candidates).map_err(|e| e.to_string());
     }
     symbol_word_files(store, keywords).map_err(|e| e.to_string())
@@ -3317,7 +3353,9 @@ mod tests {
             Some(vec!["src/ledger_note.rs".to_string()])
         );
         // Prove the narrowed route still runs (2 candidates * 4 <= 33 files).
-        let narrowed = narrowed_symbol_candidates(&index, &kw, &[], &all_paths).unwrap();
+        let narrowed = narrowed_symbol_candidates(&index, &store, &kw, &[], &all_paths)
+            .unwrap()
+            .unwrap();
         assert_eq!(
             narrowed,
             vec![
@@ -3468,5 +3506,114 @@ mod tests {
             kernel_via.iter().any(|h| h.path == unicode_path),
             "expected Unicode Ruby script path in hits: {kernel_via:?}"
         );
+    }
+
+    #[test]
+    fn coverage_should_count_graph_only_files_toward_the_narrowing_limit() {
+        let (_scratch, root) = repo(
+            "coverage-limit",
+            &[
+                ("src/decoy.rs", "// billing"),
+                ("src/unrelated.rs", "fn helper() {}"),
+            ],
+        );
+        let index = IndexSet::open_or_build(&root, Box::new(TrigramExtractor)).unwrap();
+        let paths = index.paths();
+        let mut store = GraphStore::open_in_memory().unwrap();
+        store
+            .replace_file("src/unrelated.rs", "oid", "rust")
+            .unwrap();
+        // 42 indexed files including the 40 text fixtures. One posting
+        // plus nine graph-only paths fits, one more requires a full scan.
+        assert_eq!(paths.len(), 42);
+        let mut expected = Vec::new();
+        for i in 0..9 {
+            let path = format!("nested/{i}.rs");
+            store.replace_file(&path, "oid", "rust").unwrap();
+            expected.push(path);
+        }
+        expected.push("src/decoy.rs".to_owned());
+        let candidates = |store: &GraphStore| {
+            narrowed_symbol_candidates(&index, store, &["billing".into()], &[], &paths).unwrap()
+        };
+        assert_eq!(candidates(&store), Some(expected));
+        store.replace_file("tail.rs", "oid", "rust").unwrap();
+        assert_eq!(candidates(&store), None);
+    }
+
+    fn assert_graph_coverage(path: &str, body: &str, task: &str, nested: bool) {
+        let decoy = format!("// {task}\n");
+        let (_scratch, root) = repo("graph-coverage", &[("src/decoy.rs", &decoy)]);
+        std::fs::create_dir_all(root.join(path).parent().unwrap()).unwrap();
+        std::fs::write(root.join(path), body).unwrap();
+        if nested {
+            let child = root.join("nested");
+            git(&child, &["init", "-q"]);
+            git(&child, &["add", "."]);
+            git(&child, &["commit", "-qm", "inner"]);
+            std::fs::write(
+                root.join(".gitmodules"),
+                "[submodule \"nested\"]\npath = nested\nurl = ./nested.git\n",
+            )
+            .unwrap();
+        }
+        git(&root, &["add", "."]);
+        git(&root, &["commit", "-qm", "fixture"]);
+        let (index, store) = open(&root);
+        let all_paths = index.paths();
+        let k = vec![task.to_string()];
+        // The text index yields a nonempty candidate set but misses the only
+        // graph hit. Falling back only on zero candidates would lose it.
+        assert_eq!(
+            index.candidate_paths_for_words(&k).unwrap(),
+            ["src/decoy.rs"]
+        );
+        let full = symbol_hits(&store, &k, &[]).unwrap();
+        assert_eq!(full.len(), 1);
+        assert_eq!(full[0].path, path);
+        assert_eq!(symbol_word_files(&store, &k).unwrap()[0].0, path);
+        let via = symbol_hits_via_index(&index, &store, &k, &[], &all_paths).unwrap();
+        let relevance = relevance_on(&index, Some(&store), task).unwrap();
+        let mut service = Service::open(&root).unwrap();
+        let counts = [false, true].map(|relevance_only| {
+            let answer = service.handle(Request::TargetsFacts {
+                task: task.into(),
+                limit: Some(8),
+                relevance_only,
+                stale_ok: false,
+            });
+            assert!(answer.ok, "{answer:?}");
+            let data = answer.data();
+            assert_eq!(data["status"], "available", "{data}");
+            data["facts"]["relevance"]["keywords"][0]["symbol_files"]
+                .as_u64()
+                .unwrap()
+        });
+        assert_eq!(
+            via.iter().map(|hit| hit.path.as_str()).collect::<Vec<_>>(),
+            [path]
+        );
+        assert_eq!((relevance.keywords[0].symbol_files, counts), (1, [1, 1]));
+    }
+
+    #[test]
+    fn coverage_should_keep_submodule_functions() {
+        assert_graph_coverage(
+            "nested/src/file.rs",
+            "pub fn billing_report() {}\n",
+            "billing",
+            true,
+        );
+    }
+
+    #[test]
+    fn coverage_should_keep_empty_ruby_script() {
+        assert_graph_coverage("app/payout_ledger.rb", "", "ledger", false);
+    }
+
+    #[test]
+    fn coverage_should_keep_rspec_group_line() {
+        let source = "\n".repeat(122) + "describe Order do\nend\n";
+        assert_graph_coverage("spec/order_spec.rb", &source, "123", false);
     }
 }

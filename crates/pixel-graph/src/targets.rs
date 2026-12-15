@@ -45,13 +45,19 @@ struct HitAcc {
 /// via `ROLLBACK` on drop. When the caller already holds a transaction (e.g. a
 /// daemon read replica), reuses it without issuing a nested `BEGIN` or
 /// premature `ROLLBACK`.
-struct ReadSnapshot<'a> {
+#[must_use = "hold the snapshot until the final graph read"]
+pub struct ReadSnapshot<'a> {
     conn: &'a rusqlite::Connection,
     owns_tx: bool,
 }
 
 impl<'a> ReadSnapshot<'a> {
-    fn begin(conn: &'a rusqlite::Connection) -> Result<Self, StoreError> {
+    /// Keep candidate selection and all subsequent symbol lookups on the same graph.
+    ///
+    /// # Errors
+    /// Returns the SQLite error if the read transaction cannot be started.
+    pub fn begin(store: &'a GraphStore) -> Result<Self, StoreError> {
+        let conn = store.conn();
         let owns_tx = conn.is_autocommit();
         if owns_tx {
             conn.execute_batch("BEGIN")?;
@@ -193,7 +199,7 @@ fn symbol_hits_with_hook<F: FnOnce()>(
         return Ok(Vec::new());
     }
 
-    let _snapshot = ReadSnapshot::begin(store.conn())?;
+    let _snapshot = ReadSnapshot::begin(store)?;
 
     let mut matched_ids: Vec<(i64, bool, Vec<String>)> = Vec::new();
     {
@@ -275,7 +281,7 @@ fn symbol_hits_in_paths_with_hook<F: FnMut()>(
         return Ok(Vec::new());
     }
 
-    let _snapshot = ReadSnapshot::begin(store.conn())?;
+    let _snapshot = ReadSnapshot::begin(store)?;
 
     let mut file_stmt = store
         .conn()
@@ -377,7 +383,7 @@ fn symbol_word_files_with_hook<F: FnOnce()>(
     let all_ascii_kw = kw_bytes.iter().all(|b| b.is_ascii());
     let empty_exact: HashSet<&str> = HashSet::default();
 
-    let _snapshot = ReadSnapshot::begin(store.conn())?;
+    let _snapshot = ReadSnapshot::begin(store)?;
 
     let mut by_sym: HashMap<i64, Vec<String>> = HashMap::default();
     {
@@ -465,7 +471,7 @@ fn symbol_word_files_in_paths_with_hook<F: FnMut()>(
     let all_ascii_kw = kw_bytes.iter().all(|b| b.is_ascii());
     let empty_exact: HashSet<&str> = HashSet::default();
 
-    let _snapshot = ReadSnapshot::begin(store.conn())?;
+    let _snapshot = ReadSnapshot::begin(store)?;
 
     let mut file_stmt = store
         .conn()
