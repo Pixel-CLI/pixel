@@ -1186,12 +1186,9 @@ impl IndexSet {
         self.search_page_in(pattern, offset, limit, None)
     }
 
-    /// `search_page` restricted to repo-relative path prefixes (component-wise,
-    /// so `src/foo` never matches `src/foobar`). `None`/empty = whole repo.
-    /// Filtering happens before verification and before the row limit, so
-    /// pagination stays correct within the requested subtrees.
     /// Candidate file paths that may contain any of `words` (case-insensitively),
-    /// resolved purely from the in-memory gram posting lists (no disk reads).
+    /// resolved from the shard and overlay gram posting lists (no source-file
+    /// reads).
     ///
     /// Returns `None` when any word cannot be narrowed by grams (e.g. shorter
     /// than the minimum gram length), signalling the caller to fall back to an
@@ -1255,6 +1252,10 @@ impl IndexSet {
         Some(paths.into_iter().collect())
     }
 
+    /// `search_page` restricted to repo-relative path prefixes (component-wise,
+    /// so `src/foo` never matches `src/foobar`). `None`/empty = whole repo.
+    /// Filtering happens before verification and before the row limit, so
+    /// pagination stays correct within the requested subtrees.
     pub fn search_page_in(
         &self,
         pattern: &str,
