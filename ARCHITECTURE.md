@@ -1569,7 +1569,9 @@ unless `PIXEL_BRIEF_BM25=0|false|off` (`execution_brief/words.rs`, ADR-0030
 and ADR-0031 of pixel-mvp, moved under its ADR-0036): BM25 (k1 1.2, b 0.75)
 over each graph file's path and its symbols' names and signatures, split and
 stemmed by the imported `mvp_model::terms`, a test file at half its score, and
-none unless the best file holds two of the prompt's terms. The corpus is read
+none unless the best file holds two of the prompt's terms. In definition
+questions the fallback strips a leading “which/what file(s) define(s)” before
+stemming so those words only match if the subject repeats them. The corpus is read
 from the graph on each call, read-only; the leads never reach the gate, the
 excerpts or the kind's seed, and a brief whose `meaning` op answered is
 unchanged.
