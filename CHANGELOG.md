@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.7] - 2026-12-15
+
+Pixel spends less time scanning files at daemon startup and when you ask which files import a module. Briefs also keep more room for relevant source locations.
+
+### Highlights
+
+- When one source file has changed, the first search can check that file’s ignore rules without walking the whole repository.
+- Questions such as “Which files define the payment gateway adapter?” now focus on the subject and avoid unrelated names like `user_defined`.
+- With `PIXEL_BRIEF_COMPACT=1`, Pixel can fit more complete file and line references into the same 2,048-byte budget.
+
+### Fixed
+- **index:** A single dirty file at daemon startup no longer triggers a full text-index policy walk before the first search. Ignore changes check file eligibility in parallel. ([#1662](https://github.com/Pixel-CLI/pixel/pull/1662))
+- **brief:** Compact mode drops direct caller names when that makes room for more complete source locations within the 2,048-byte limit. ([#1665](https://github.com/Pixel-CLI/pixel/pull/1665))
+- **brief:** On a sorted Git listing, `name-files` stops reading source files once it has found the eight distinct module importers it can show. ([#1663](https://github.com/Pixel-CLI/pixel/pull/1663))
+- **brief:** Plain-word lookups for “Which files define …?” no longer suggest files solely because their names contain `file` or `defined`. ([#1664](https://github.com/Pixel-CLI/pixel/pull/1664))
+
 ## [0.12.6] - 2026-12-15
 
 Pixel spends less time scanning files when you submit a prompt or ask which files a task touches.
