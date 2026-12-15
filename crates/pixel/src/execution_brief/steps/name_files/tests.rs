@@ -640,3 +640,54 @@ fn shared_top_directory_should_keep_untracked_siblings_on_large_trees() {
         ["### src/domain/model.rs:1-1 — file named 'model' (a word of the prompt)"]
     );
 }
+
+#[test]
+fn enough_distinct_imports_should_spare_later_directories_only_in_path_order() {
+    let dir = repo(&[
+        ("0.rs", "// exit_codes\nuse crate::exit_codes;\n"),
+        (
+            "1.rs",
+            "use crate::exit_codes;\nuse crate::exit_codes::A;\n",
+        ),
+        ("2.rs", "use crate::exit_codes;"),
+        ("3.rs", "use crate::exit_codes;"),
+        ("4.rs", "use crate::exit_codes;"),
+        ("5.rs", "use crate::exit_codes;"),
+        ("6.rs", "use crate::exit_codes;"),
+        ("7.rs", "use crate::exit_codes;"),
+        ("tail/end.rs", "use crate::exit_codes;"),
+    ]);
+    let ctx = Ctx::new(
+        dir.path(),
+        EXIT_PROMPT,
+        "",
+        Instant::now() + Duration::from_secs(5),
+    );
+    let mut rows = [
+        "0.rs",
+        "1.rs",
+        "2.rs",
+        "3.rs",
+        "4.rs",
+        "5.rs",
+        "6.rs",
+        "7.rs",
+        "tail/end.rs",
+    ];
+    for sorted in [true, false] {
+        let safe = Safe::new(dir.path());
+        let refs = module_references(&ctx, &safe, &rows, &["exit_codes"], &HashSet::new());
+        assert_eq!(
+            refs,
+            (0..8)
+                .map(|i| (
+                    format!("{i}.rs"),
+                    if i == 0 { 2 } else { 1 },
+                    "exit_codes".to_owned()
+                ))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(safe.real_dirs.borrow().contains_key("tail"), !sorted);
+        rows.reverse();
+    }
+}

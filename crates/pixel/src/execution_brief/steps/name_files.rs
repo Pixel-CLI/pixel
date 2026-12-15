@@ -917,22 +917,29 @@ fn module_references(
     modules: &[&str],
     misses: &HashSet<&str>,
 ) -> Vec<(String, usize, String)> {
-    let sources: Vec<&str> = rows
+    let mut sources = rows
         .iter()
         .copied()
         .filter(|rel| is_source(rel) && safe.regular(rel))
-        .collect();
+        .peekable();
     // `rg` names no file when it is given exactly one.
-    if modules.is_empty() || sources.len() < 2 {
+    let Some(first) = sources.next() else {
+        return Vec::new();
+    };
+    if modules.is_empty() || sources.peek().is_none() {
         return Vec::new();
     }
+    // Git normally lists paths in order. Only then is a full prefix final.
+    let ordered = rows.is_sorted();
     // `rg -F -m 2 -M 1200 --no-max-columns-preview` over the sources, one
     // thread: two matching lines per file, a long one printed as a marker.
     // The script reads the first `MODULE_SCAN_BYTES` bytes of its output and
     // keeps the rows that end inside them, at most `MODULE_SCAN_ROWS`.
-    let mut hits: Vec<(String, usize, String)> = Vec::new();
+    let mut hits = 0;
+    let mut refs = Vec::new();
+    let mut seen = BTreeSet::new();
     let mut bytes = 0;
-    'files: for rel in sources {
+    'files: for rel in std::iter::once(first).chain(sources) {
         if ctx.timed_out() {
             return Vec::new();
         }
@@ -955,26 +962,28 @@ fn module_references(
             };
             let row = rel.len() + 1 + (number + 1).to_string().len() + 1 + shown.len();
             bytes += row + 1;
-            if bytes > MODULE_SCAN_BYTES || hits.len() >= MODULE_SCAN_ROWS {
+            if bytes > MODULE_SCAN_BYTES || hits >= MODULE_SCAN_ROWS {
                 break 'files;
             }
             // A path with a colon splits wrong in the script and is no hit.
             if row <= MAX_ROW_BYTES && !rel.contains(':') {
-                hits.push((rel.to_owned(), number + 1, shown.to_owned()));
+                // The input caps count even rows that supply no reference.
+                hits += 1;
+                if let Some(module) = modules.iter().find(|module| shown.contains(**module))
+                    && !pixel_proto::query::is_test_or_support_path(rel)
+                    && MODULE_REFERENCE.is_match(shown)
+                    && safe.regular(rel)
+                    && seen.insert(rel)
+                {
+                    refs.push((rel.to_owned(), number + 1, (*module).to_owned()));
+                    if ordered && refs.len() == MAX_MODULE_REFS {
+                        return refs;
+                    }
+                }
             }
         }
     }
-    let mut refs: Vec<(String, usize, String)> = hits
-        .into_iter()
-        .filter_map(|(rel, number, text)| {
-            let module = modules.iter().find(|module| text.contains(**module))?;
-            (!pixel_proto::query::is_test_or_support_path(&rel) && MODULE_REFERENCE.is_match(&text) && safe.regular(&rel))
-                .then(|| (rel, number, (*module).to_owned()))
-        })
-        .collect();
     refs.sort_by(|a, b| (&a.0, a.1).cmp(&(&b.0, b.1)));
-    let mut seen = BTreeSet::new();
-    refs.retain(|(rel, _, _)| seen.insert(rel.clone()));
     refs.truncate(MAX_MODULE_REFS);
     refs
 }
