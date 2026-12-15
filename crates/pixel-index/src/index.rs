@@ -199,7 +199,7 @@ pub fn policy_indexable_paths(root: &Path) -> HashSet<String> {
 /// The admitted `files` whose bytes are eligible for the text index.
 pub fn indexable_subset(root: &Path, files: &HashSet<String>) -> HashSet<String> {
     files
-        .iter()
+        .par_iter()
         .filter(|relative| {
             read_regular_bounded(&root.join(relative), MAX_FILE_BYTES)
                 .is_ok_and(|content| !content[..content.len().min(8192)].contains(&0))
@@ -597,6 +597,21 @@ mod tests {
     /// private git config holds this lock, and the `ignore` crate only reads
     /// the variable while that test's walk runs.
     static GIT_CONFIG_GLOBAL_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn policy_refresh_keeps_only_regular_text_in_the_supplied_set() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("other"), "outside the set").unwrap();
+        std::fs::write(root.join("plain"), "ok").unwrap();
+        std::fs::write(root.join("binary"), [0; 10]).unwrap();
+        std::os::unix::fs::symlink("plain", root.join("alias")).unwrap();
+        let files = ["plain", "missing", "binary", "alias"].map(String::from);
+        assert_eq!(
+            indexable_subset(root, &files.into()),
+            HashSet::from(["plain".to_owned()])
+        );
+    }
 
     #[test]
     fn end_to_end_build_and_search() {
