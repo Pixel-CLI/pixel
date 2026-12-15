@@ -1419,6 +1419,8 @@ for every file in a small map and for the paths selected by the renderer in
 larger maps. Removing a stale path triggers verification of any replacements.
 Built-in probes share one tracked Git listing. On large trees, `name-files`
 also asks Git for untracked files under the cited top-level directories.
+For sorted Git listings, the module reference scan stops after eight distinct
+eligible importers. Unsorted listings need the full bounded scan before sorting.
 Search probes follow page offsets within their deadline. A clipped line
 preview triggers a local fallback because the match can lie beyond the cut.
 
