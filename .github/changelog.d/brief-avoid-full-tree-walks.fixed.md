@@ -1,0 +1,1 @@
+**brief:** Speed up prompt submission with a warm daemon by sharing the tracked file list and searching the index. Check displayed overview declarations for stale files, keep untracked sibling files eligible, and preserve matches across clipped lines and paginated results.

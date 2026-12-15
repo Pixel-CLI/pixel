@@ -26,13 +26,14 @@
 use std::io::{Read, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use pixel_plugin::{Config, Host, Place, Probe, ProbeMode};
 use regex::Regex;
 use serde_json::json;
 
-use super::steps::{self, Ctx, Step};
+use super::steps::{self, Ctx, SharedTracked, Step};
 
 /// Environment opt-out: `0`, `false` or `off` runs no probe.
 pub(crate) const PROBES_ENV: &str = "PIXEL_BRIEF_PROBES";
@@ -171,6 +172,7 @@ fn apply_staged<'a>(
     })
     .to_string();
     let exe = std::env::current_exe().unwrap_or_default();
+    let tracked: SharedTracked = Arc::new(OnceLock::new());
     let results: Vec<(String, ProbeMode, (Option<String>, ProbeRun))> =
         std::thread::scope(|scope| {
             let scripts: Vec<_> = due
@@ -183,13 +185,14 @@ fn apply_staged<'a>(
                 .iter()
                 .map(|step| {
                     scope.spawn(|| {
-                        run_step(
+                        run_step_with(
                             step,
                             stage.root,
                             stage.prompt,
                             stage.kind,
                             &input,
                             stage.deadline,
+                            &tracked,
                         )
                     })
                 })
@@ -217,13 +220,14 @@ fn apply_staged<'a>(
     // The post stage: each step reads what the stages before it made.
     for step in due_post {
         let current = merged.as_deref().unwrap_or(&input);
-        let (out, run) = run_step(
+        let (out, run) = run_step_with(
             step,
             stage.root,
             stage.prompt,
             stage.kind,
             current,
             stage.deadline,
+            &tracked,
         );
         runs.push(run);
         if let Some(out) = out {
@@ -324,6 +328,7 @@ fn run_one(
 /// Run one step inside `min(budget, what is left of the window)`. It shares
 /// the process, so it cannot be killed at the limit: it stops itself there
 /// ([`Ctx::timed_out`]), and an answer that comes later is dropped.
+#[cfg(test)]
 fn run_step(
     step: &Step,
     root: &Path,
@@ -332,6 +337,26 @@ fn run_step(
     brief: &str,
     deadline: Instant,
 ) -> (Option<String>, ProbeRun) {
+    run_step_with(
+        step,
+        root,
+        prompt,
+        kind,
+        brief,
+        deadline,
+        &Arc::new(OnceLock::new()),
+    )
+}
+
+fn run_step_with(
+    step: &Step,
+    root: &Path,
+    prompt: &str,
+    kind: Option<&str>,
+    brief: &str,
+    deadline: Instant,
+    tracked: &SharedTracked,
+) -> (Option<String>, ProbeRun) {
     let started = Instant::now();
     let run =
         |outcome: &'static str, bytes: usize| ProbeRun::since(step.name, started, outcome, bytes);
@@ -339,7 +364,11 @@ fn run_step(
     if started >= limit {
         return (None, run("skipped", 0));
     }
-    let text = (step.run)(&Ctx::new(root, prompt, brief, limit).with_kind(kind));
+    let text = (step.run)(
+        &Ctx::new(root, prompt, brief, limit)
+            .with_kind(kind)
+            .with_tracked(Arc::clone(tracked)),
+    );
     if past(Instant::now(), limit) {
         return (None, run("timeout", 0));
     }

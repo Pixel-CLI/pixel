@@ -414,11 +414,74 @@ fn pool(ctx: &Ctx, tracked: &[String], words: &[String]) -> Vec<String> {
     pool
 }
 
+/// Globs restricting daemon search to test paths before file verification so
+/// non-test files neither cost reads nor consume `DAEMON_TEST_HITS`.
+/// Must stay a superset of [`pixel_proto::query::is_test_path`], whose checks
+/// are ASCII case-insensitive across directory and filename segments.
+const TEST_SEARCH_GLOBS: &[&str] = &[
+    "*[tT][eE][sS][tT]*",
+    "*[sS][pP][eE][cC]*",
+    "[eE]2[eE]",
+];
+
+/// Maximum daemon search hits fetched per page when narrowing candidate test files.
+const DAEMON_TEST_HITS: usize = 1_000;
+
 /// Test files whose text carries the most subject-word lines, most first;
 /// none when time runs out, so a late answer is never a partial ranking.
 fn carrying(ctx: &Ctx, tests: &BTreeSet<&str>, words: &[&str]) -> Vec<String> {
     if tests.is_empty() || words.is_empty() {
         return Vec::new();
+    }
+    let pattern = format!(
+        "(?i)({})",
+        words
+            .iter()
+            .map(|word| regex::escape(word))
+            .collect::<Vec<_>>()
+            .join("|")
+    );
+    let globs: Vec<String> = TEST_SEARCH_GLOBS
+        .iter()
+        .map(|glob| (*glob).to_owned())
+        .collect();
+    let mut by_path: BTreeMap<String, usize> = BTreeMap::new();
+    let mut offset = 0;
+    let mut daemon_complete = false;
+    loop {
+        if ctx.timed_out() {
+            return Vec::new();
+        }
+        let Some(page) = ctx.search_page(&pattern, &globs, DAEMON_TEST_HITS, offset) else {
+            if ctx.timed_out() {
+                return Vec::new();
+            }
+            break;
+        };
+        for (path, _, _) in page.matches {
+            if tests.contains(path.as_str()) {
+                *by_path.entry(path).or_default() += 1;
+            }
+        }
+        if !page.truncated {
+            daemon_complete = true;
+            break;
+        }
+        if ctx.timed_out() {
+            return Vec::new();
+        }
+        let Some(next) = page.next_offset.filter(|&next| next > offset) else {
+            break;
+        };
+        offset = next;
+    }
+    if daemon_complete {
+        let mut counts: Vec<(usize, String)> = by_path
+            .into_iter()
+            .map(|(path, count)| (count, path))
+            .collect();
+        counts.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        return counts.into_iter().map(|(_, path)| path).collect();
     }
     let mut counts: Vec<(usize, &str)> = Vec::new();
     for path in tests {

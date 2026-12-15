@@ -1391,6 +1391,15 @@ Fresh responses add no notice, and later fresh reads cannot erase an earlier
 stale response's warning. Local graph readers retain their freshness checks;
 `status` and read-only `history` keep their existing writer route.
 
+On the daemon route, direct graph reads check the published extractor and
+freshness metadata. The overview checks file contents against graph blob IDs
+for every file in a small map and for the paths selected by the renderer in
+larger maps. Removing a stale path triggers verification of any replacements.
+Built-in probes share one tracked Git listing. On large trees, `name-files`
+also asks Git for untracked files under the cited top-level directories.
+Search probes follow page offsets within their deadline. A clipped line
+preview triggers a local fallback because the match can lie beyond the cut.
+
 The brief (`execution_brief/chain.rs`, `evidence.rs`, `relevance.rs`,
 `decision_log.rs`, `routes.rs`) is built on every prompt-submit event of a
 host that has a prompt hook: Claude Code, Codex and Devin through

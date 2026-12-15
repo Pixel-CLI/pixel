@@ -49,6 +49,10 @@ pub(crate) struct Answer {
 }
 
 impl Query {
+    pub(super) fn file(&self) -> &str {
+        &self.file
+    }
+
     pub(super) fn parse(prompt: &str) -> Option<Self> {
         let mut scopes = SCOPED.captures_iter(prompt);
         let caps = scopes.next()?;

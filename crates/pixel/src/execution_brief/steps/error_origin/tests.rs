@@ -6,8 +6,10 @@
 //! on the same files and question (the Python suite's cases, one per test),
 //! then the helpers on their own.
 
+use super::super::graph::testing::FakeGraph;
 use super::*;
 use crate::execution_brief::steps::testing::{git, repo, run};
+use serde_json::json;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -1094,6 +1096,91 @@ fn an_untracked_file_and_a_tracked_symlink_are_not_read_for_an_emitter() {
 }
 
 #[test]
+fn an_untracked_file_and_a_tracked_symlink_are_not_read_for_an_emitter_via_daemon() {
+    let dir = repo(&[("src/main.rs", "fn main() {}\n")]);
+    let source = EMITTER_BEATS_HELP.files[0].1;
+    std::fs::write(dir.path().join("src/untracked.rs"), source).unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::write(outside.path().join("outside.rs"), source).unwrap();
+    std::os::unix::fs::symlink(
+        outside.path().join("outside.rs"),
+        dir.path().join("src/external.rs"),
+    )
+    .unwrap();
+    git(dir.path(), &["add", "src/external.rs"]);
+    let daemon = FakeGraph::serve(dir.path(), |_| {
+        json!({
+            "matches": [
+                {"path": "src/untracked.rs", "line": 5, "text": "        print_error!("},
+                {"path": "src/external.rs", "line": 5, "text": "        print_error!("}
+            ],
+            "truncated": false
+        })
+    });
+    with_ctx(dir.path(), DIAGNOSTIC_PROMPT, |ctx| {
+        let paths = tracked_source_paths(ctx);
+        assert_eq!(paths, ["src/main.rs"]);
+        assert!(error_emission(ctx, &mut Walk::new(ctx), DIAGNOSTIC_PROMPT, &paths).is_none());
+        // An empty allowed list returns immediately without querying the daemon.
+        assert!(error_emission(ctx, &mut Walk::new(ctx), DIAGNOSTIC_PROMPT, &[]).is_none());
+    });
+    assert_eq!(daemon.requests().len(), 1);
+}
+
+#[test]
+fn locate_paginates_past_test_hits_to_find_a_production_match() {
+    let mut test_src = String::new();
+    for i in 0..16 {
+        test_src.push_str(&format!(
+            "fn t_{i}() {{ assert_eq!(err, \"invalid invoice amount\"); }}\n"
+        ));
+    }
+    let prod_src = "pub fn charge() {\n    bail!(\"invalid invoice amount\");\n}\n";
+    let dir = repo(&[("a_test.rs", &test_src), ("z.rs", prod_src)]);
+    let daemon = FakeGraph::serve(dir.path(), |request| {
+        assert_eq!(request["op"], "search");
+        let offset = request
+            .get("offset")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        match offset {
+            0 => {
+                let rows: Vec<_> = (1..=16)
+                    .map(|line| {
+                        json!({
+                            "path": "a_test.rs",
+                            "line": line,
+                            "text": format!("fn t_{}() {{ assert_eq!(err, \"invalid invoice amount\"); }}", line - 1)
+                        })
+                    })
+                    .collect();
+                json!({
+                    "matches": rows,
+                    "truncated": true,
+                    "next_offset": 16
+                })
+            }
+            16 => json!({
+                "matches": [
+                    {"path": "z.rs", "line": 2, "text": "    bail!(\"invalid invoice amount\");"}
+                ],
+                "truncated": false,
+                "next_offset": null
+            }),
+            other => panic!("unexpected offset {other}"),
+        }
+    });
+    let found = with_ctx(dir.path(), r#"where is "invalid invoice amount" emitted"#, |ctx| {
+        locate(&mut Walk::new(ctx), "invalid invoice amount")
+            .unwrap()
+            .unwrap()
+    });
+    assert_eq!(found, ("z.rs".to_owned(), 2));
+    assert_eq!(daemon.requests().len(), 2);
+    assert_eq!(daemon.requests()[1]["offset"], json!(16));
+}
+
+#[test]
 fn an_emitter_needs_two_salient_terms_of_the_question() {
     let dir = repo(EMITTER_BEATS_HELP.files);
     with_ctx(dir.path(), "where is the error printed", |ctx| {
@@ -1194,4 +1281,23 @@ const MESSAGE_FIXTURE_FILES: &[(&str, &str)] = DESCRIBED_BEATS_MANUAL.files;
 
 fn run_ctx(ctx: &Ctx) -> String {
     (STEP.run)(ctx)
+}
+
+#[test]
+fn locate_should_keep_a_match_beyond_the_daemon_line_preview() {
+    let prefix = format!("let msg = \"{}", "x".repeat(4300));
+    let dir = repo(&[(
+        "src/wide.rs",
+        &format!("fn f() {{\n{prefix} missing invoice payment\";\n}}\n"),
+    )]);
+    let _daemon = FakeGraph::serve(
+        dir.path(),
+        move |_| json!({"matches":[{"path":"src/wide.rs", "line":2, "text":format!("{}…[truncated]", &prefix[..4096])}], "truncated":false}),
+    );
+    with_ctx(dir.path(), "", |ctx| {
+        assert_eq!(
+            locate(&mut Walk::new(ctx), "missing invoice payment"),
+            Some(Some(("src/wide.rs".to_owned(), 2)))
+        );
+    });
 }

@@ -238,7 +238,9 @@ pub(super) struct Handler {
 /// the question's words (`meaningful`, two at least).
 pub(super) fn handlers(walk: &mut Walk, meaningful: &HashSet<String>) -> Option<Option<Handler>> {
     let mut best: Option<((usize, String, usize), Handler)> = None;
-    let files = walk.files_matching(&[".py"], 80, &|row| EXCEPT_OR_RAISE.is_match(row))?;
+    let files = walk.files_matching_regex(&[".py"], 80, EXCEPT_OR_RAISE.as_str(), &|row| {
+        EXCEPT_OR_RAISE.is_match(row)
+    })?;
     for path in files {
         if is_test_path(&path) {
             continue;

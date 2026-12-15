@@ -61,6 +61,8 @@ const MAX_DIAGNOSTIC_LISTING_BYTES: usize = 512_000;
 const MAX_SEARCHED_FILE_BYTES: u64 = 1_048_576;
 /// `--max-count 8` of the same search.
 const MAX_HITS_PER_FILE: usize = 8;
+/// Page size when `error_emission` queries the warm daemon for diagnostic emitters.
+const DAEMON_EMITTER_PAGE: usize = 200;
 pub(super) const MIN_SHARED: usize = 2;
 const SEED_WORDS: usize = 4;
 const SEED_HITS: usize = 300;
@@ -339,7 +341,7 @@ fn locate(walk: &mut Walk, message: &str) -> Option<Option<(String, usize)>> {
         if fragment.split_whitespace().count() < MIN_WORDS {
             break;
         }
-        let hits = walk.grep(SRC, 1, &|path, line| {
+        let hits = walk.grep_regex(SRC, 1, &regex::escape(fragment), &|path, line| {
             line.contains(fragment) && !is_test_path(path) && in_string(line, fragment)
         })?;
         if let Some(hit) = hits.first() {
@@ -471,9 +473,12 @@ fn described(walk: &mut Walk, prompt: &str) -> Option<Option<Described>> {
         return Some(None);
     };
     let name = name.as_str();
-    let hits = walk.grep(SRC, 1, &|hit_path, row| {
-        !is_test_path(hit_path) && names_word(row, name)
-    })?;
+    let hits = walk.grep_regex(
+        SRC,
+        1,
+        &format!(r"\b{}\b", regex::escape(name)),
+        &|hit_path, row| !is_test_path(hit_path) && names_word(row, name),
+    )?;
     Some(hits.first().map(|hit| Described {
         path: hit.path.clone(),
         line: hit.line,
@@ -538,7 +543,8 @@ fn callers(
         return Some(());
     }
     let defined = definition(name)?;
-    let definitions = walk.files_matching(SRC, 2, &|line| defined.is_match(line))?;
+    let definitions =
+        walk.files_matching_regex(SRC, 2, defined.as_str(), &|line| defined.is_match(line))?;
     let near: Option<String> = (definitions.len() > 1).then(|| {
         defined_in
             .rsplit_once('/')
@@ -546,7 +552,7 @@ fn callers(
     });
     let call = Regex::new(&format!(r"\b{}\s*\(", regex::escape(name))).ok()?;
     let mut frontier: Vec<(String, String)> = Vec::new();
-    for hit in walk.grep(SRC, 40, &|_, line| call.is_match(line))? {
+    for hit in walk.grep_regex(SRC, 40, call.as_str(), &|_, line| call.is_match(line))? {
         if defined.is_match(&hit.text) {
             continue;
         }
@@ -673,25 +679,89 @@ fn error_emission(
     if salient.len() < 2 {
         return None;
     }
+    let allowed: HashSet<&str> = paths.iter().map(String::as_str).collect();
+    if allowed.is_empty() {
+        return None;
+    }
     let mut best: Option<RankedEmitter> = None;
-    for path in paths {
+    let globs: Vec<String> = SRC.iter().map(|ext| format!("*{ext}")).collect();
+    let daemon_hits: Option<Vec<(String, Vec<usize>)>> = {
+        let mut per_path: Vec<(String, Vec<usize>)> = Vec::new();
+        let mut index: HashMap<String, usize> = HashMap::new();
+        let mut offset = 0;
+        let mut complete = false;
+        loop {
+            if ctx.timed_out() {
+                return None;
+            }
+            let Some(page) = ctx.search_page(EMITTER.as_str(), &globs, DAEMON_EMITTER_PAGE, offset)
+            else {
+                if ctx.timed_out() {
+                    return None;
+                }
+                break;
+            };
+            for (path, line, _) in page.matches {
+                if !allowed.contains(path.as_str()) || is_test_path(&path) {
+                    continue;
+                }
+                let slot = *index.entry(path.clone()).or_insert_with(|| {
+                    per_path.push((path, Vec::new()));
+                    per_path.len() - 1
+                });
+                let list = &mut per_path[slot].1;
+                if list.len() < MAX_HITS_PER_FILE && !list.contains(&line) {
+                    list.push(line);
+                }
+            }
+            if !page.truncated {
+                complete = true;
+                break;
+            }
+            if ctx.timed_out() {
+                return None;
+            }
+            let Some(next) = page.next_offset.filter(|&next| next > offset) else {
+                break;
+            };
+            offset = next;
+        }
+        complete.then_some(per_path)
+    };
+    let candidates: Vec<(String, Vec<usize>)> = match daemon_hits {
+        Some(hits) => hits,
+        None => {
+            let mut scanned = Vec::new();
+            for path in paths {
+                if ctx.timed_out() {
+                    return None;
+                }
+                if is_test_path(path) {
+                    continue;
+                }
+                let Some(text) = ctx.read(path, MAX_SEARCHED_FILE_BYTES) else {
+                    continue;
+                };
+                let rows: Vec<&str> = text.split('\n').collect();
+                let hits: Vec<usize> = rows
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, row)| EMITTER.is_match(row.strip_suffix('\r').unwrap_or(row)))
+                    .map(|(i, _)| i + 1)
+                    .take(MAX_HITS_PER_FILE)
+                    .collect();
+                if !hits.is_empty() {
+                    scanned.push((path.clone(), hits));
+                }
+            }
+            scanned
+        }
+    };
+    for (path, hits) in &candidates {
         if ctx.timed_out() {
             return None;
         }
-        if is_test_path(path) {
-            continue;
-        }
-        let Some(text) = ctx.read(path, MAX_SEARCHED_FILE_BYTES) else {
-            continue;
-        };
-        let rows: Vec<&str> = text.split('\n').collect();
-        let hits = rows
-            .iter()
-            .enumerate()
-            .filter(|(_, row)| EMITTER.is_match(row.strip_suffix('\r').unwrap_or(row)))
-            .map(|(i, _)| i + 1)
-            .take(MAX_HITS_PER_FILE);
-        for line in hits {
+        for &line in hits {
             let lines = walk.lines(path);
             if lines.is_empty() || line > lines.len() {
                 continue;
@@ -869,7 +939,7 @@ fn quote_origin(walk: &mut Walk, origin: &Origin, out: &mut Vec<String>) -> Opti
     let home = parts[..parts.len() - 1].iter().take(2).copied().collect::<Vec<_>>().join("/");
     callers(walk, &name, &mut seen, LEVELS, out, &home, path)?;
     let call = Regex::new(&format!(r"\b{}\s*\(", regex::escape(&name))).ok()?;
-    for hit in walk.grep(SRC, usize::MAX, &|_, row| call.is_match(row))? {
+    for hit in walk.grep_regex(SRC, usize::MAX, call.as_str(), &|_, row| call.is_match(row))? {
         let rows = walk.lines(&hit.path);
         if in_test(&hit.path, &rows, hit.line - 1) {
             let (test, test_start) = enclosing(&rows, hit.line - 1, false);
