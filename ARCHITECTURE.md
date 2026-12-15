@@ -373,9 +373,19 @@ describes its generation, or the generation moved. A `targets_facts`, `search`, 
 latency: `Busy::reader_may_take` sends it to a reader while a batch is queued
 or running too (`plane::replica_may_answer`; write-plane ops stay `Plane::Write`
 everywhere else), and the replica answers from the generation before the
-batch. On a replica `targets_facts` compares the index with the HEAD of the
-published snapshot and takes the graph's stored signature
-(`published_signature`) instead of walking the tree. When `Busy::behind`
+batch. On a replica, and on a watched idle writer while the snapshot sample is
+within its effective dirty TTL, `stale_ok` reuses the compact
+`PublishedSnapshot` for the current generation without spawning git. Only the
+writer publishes snapshots, so a replica cannot extend a dirty sample's TTL.
+On a cold writer handle, `stale_ok` reads for `evaluate` and `resolve` open a
+request-local read-only graph transaction (`BEGIN`/`ROLLBACK`) and require a
+compatible non-withheld `published_signature` without walking the tree or
+retaining the unchecked handle on `Service`. `resolve` skips git-log churn
+enrichment. Because `targets_facts` combines the index and graph, both writer
+and replica compare the signature in their read transaction with the one the
+writer verified and published for the generation. After a restart, stale
+facts return `graph_stale` until a strict graph check, build or signed watcher
+update establishes that signature. When `Busy::behind`
 reports an unfinished batch once the answer is computed, `stamp_stale` sets
 `epistemics.staleness_ms` to how long the oldest one has been queued (the
 debounce before it is not counted) and adds a `STALE_GENERATION` warning
@@ -441,14 +451,25 @@ watch walks and watches every ignored directory too (15 825 watches where
 in later is added to the watch by the loop, and the files already inside it
 join the pending batch. A write to `.git/HEAD`, its reflog, `packed-refs` or a
 branch ref reaches `Corpus::git_moved`, which drops the `Service`'s cached
-HEAD and branch; while the watch covers `.git` those live up to
-`WATCHED_REF_TTL` (60 s) instead of `SNAPSHOT_CACHE_TTL` (1 s), and a watcher
-batch drops only the cached dirty list. `status` reports the watch under
+HEAD and branch; while the watch is live, retrieval ops reuse the cached dirty
+list (and HEAD and the branch when the watch covers `.git`) up to
+`WATCHED_REF_TTL` (60 s) instead of `SNAPSHOT_CACHE_TTL` (1 s), while explicit
+state-reporting ops (`status`, `inspect`, `review`, `diff`, `changes`) keep
+`SNAPSHOT_CACHE_TTL` (1 s) for the dirty list so edits to tracked files under
+watcher-skipped directories (`vendor/`, `build/`) surface within a second. A
+watcher batch drops only the cached dirty list, expands removed directories to
+any indexed descendants before filtering, and skips graph updates when no
+changed path is a graph candidate (`is_graph_candidate`). `status` caches graph
+counts on a dedicated read-only SQLite connection. It compares
+`PRAGMA data_version` on that connection, samples the version and counts in
+one read transaction on a miss, and reopens when the database device or inode
+changes. This avoids closing raw database or shared-memory file descriptors
+that could release another reader's POSIX locks. `status` reports the watch under
 `watcher` (`ready`, `watched_dirs`, `recursive`, `registration_ms`,
-`git_dir`). Once it is live, `Corpus::watch_ready` re-reads every path `git status`
-lists, every path the index overlay held (an edit discarded meanwhile leaves
-`git status` clean) and every path a HEAD move since the open changed, since
-edits made meanwhile raised no event. The daemon exits after
+`git_dir`). Once it is live, `Corpus::watch_ready` runs one `git status`
+pass through the git-state cache, re-reads every dirty or overlay path and
+every path a HEAD move since the open changed, and publishes the initial
+snapshot for replicas. The daemon exits after
 thirty minutes idle; the brief's hooks start it again when they find none
 (see "Agent integration").
 

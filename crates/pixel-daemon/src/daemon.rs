@@ -738,22 +738,7 @@ impl Corpus for Service {
     /// it is gone from disk, as for a watcher event.
     fn watch_ready(&mut self, report: &WatchReport) {
         self.note_watch_ready(*report);
-        let root = Service::root(self).to_path_buf();
-        let (_opened_head, mut paths) = self.index_catch_up();
-        paths.extend(
-            pixel_index::gitsync::status_porcelain(&root)
-                .into_iter()
-                .map(|(_xy, path)| path),
-        );
-        let changes: Vec<(PathBuf, bool)> = paths
-            .into_iter()
-            .map(|path| {
-                let abs = root.join(path);
-                let removed = !abs.exists();
-                (abs, removed)
-            })
-            .collect();
-        self.apply_changes(&changes);
+        self.catch_up_dirty_on_watch_ready();
         // A HEAD move made meanwhile (a repository with no commit at open is
         // diffed from the empty tree).
         self.catch_up_head();

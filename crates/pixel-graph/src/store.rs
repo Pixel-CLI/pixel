@@ -1504,6 +1504,31 @@ impl GraphStore {
             .optional()?)
     }
 
+    pub fn file_count(&self) -> Result<u64> {
+        Ok(self.conn.query_row("SELECT COUNT(*) FROM files", [], |r| {
+            r.get::<_, i64>(0).map(|v| v as u64)
+        })?)
+    }
+
+    /// Every path stored in `files` or `walked_files` under directory `dir`
+    /// (`<dir>/...`), via B-tree range scans on both tables' path indexes.
+    pub fn paths_under_dir(&self, dir: &str) -> Result<Vec<String>> {
+        let dir = dir.trim_end_matches('/');
+        if dir.is_empty() {
+            return Ok(Vec::new());
+        }
+        let lo = format!("{dir}/");
+        let hi = format!("{dir}0");
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT path FROM files WHERE path >= ?1 AND path < ?2
+             UNION
+             SELECT path FROM walked_files WHERE path >= ?1 AND path < ?2
+             ORDER BY path",
+        )?;
+        let rows = stmt.query_map(params![lo, hi], |r| r.get::<_, String>(0))?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
     pub fn files(&self) -> Result<Vec<FileRow>> {
         let mut stmt = self
             .conn
@@ -3016,5 +3041,31 @@ mod tests {
             store.symbol_by_id(2).is_err(),
             "an unreadable row is an error, not an absent symbol"
         );
+    }
+
+    #[test]
+    fn paths_under_dir_matches_only_strict_descendants_across_files_and_walked() {
+        let mut store = GraphStore::open_in_memory().unwrap();
+        store.replace_file("folder/a.rs", "h1", "rust").unwrap();
+        store.replace_file("folder/sub/b.rs", "h2", "rust").unwrap();
+        store.replace_file("folder2/c.rs", "h3", "rust").unwrap();
+        store.replace_file("folder-bak/d.rs", "h4", "rust").unwrap();
+        store.replace_file("folder.rs", "h5", "rust").unwrap();
+        store.record_walked_file("folder/dropped.ts", "h6").unwrap();
+        store.record_walked_file("folder0/other.ts", "h7").unwrap();
+
+        let expected = vec![
+            "folder/a.rs".to_string(),
+            "folder/dropped.ts".to_string(),
+            "folder/sub/b.rs".to_string(),
+        ];
+        assert_eq!(store.paths_under_dir("folder").unwrap(), expected);
+        assert_eq!(store.paths_under_dir("folder/").unwrap(), expected);
+        assert_eq!(
+            store.paths_under_dir("folder/sub").unwrap(),
+            vec!["folder/sub/b.rs".to_string()]
+        );
+        assert!(store.paths_under_dir("README.md").unwrap().is_empty());
+        assert!(store.paths_under_dir("").unwrap().is_empty());
     }
 }

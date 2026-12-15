@@ -230,41 +230,31 @@ pub fn score_signals(
         *combined.entry(p.clone()).or_default() += w;
     }
 
-    // PLAN.md and SignalBundle's own doc comment require activity/session to
-    // be "normalized over the candidate set" — the max used as the 1.0
-    // denominator must come from a candidate, not from some unrelated file
-    // that happens to have high raw churn/session weight (e.g. a hot file
-    // outside the current tier/candidate set from the 90-day git scan or a
-    // stale session event on a path nobody is looking at). Without this
-    // filter, `normalize` divides by that unrelated file's value and every
-    // real candidate's normalized signal collapses toward 0, silently
-    // neutering the reranker.
-    let candidate_set: HashSet<&str> = candidates.iter().map(String::as_str).collect();
-    let activity: HashMap<String, f64> = activity
-        .into_iter()
-        .filter(|(p, _)| candidate_set.contains(p.as_str()))
-        .collect();
-    let combined: HashMap<String, f64> = combined
-        .into_iter()
-        .filter(|(p, _)| candidate_set.contains(p.as_str()))
-        .collect();
-
-    // Fan-in (in-degree): restrict to the candidate set, then normalize by
-    // the max so the top candidate is 1.0 — same shape as `activity`.
-    //
-    // Restricting to `candidate_set` (same filter as `activity`/`combined`
-    // above) is what keeps fan-in a RERANKER and not a candidate channel:
-    // a high-in-degree file that is NOT a candidate never dilutes the
-    // 1.0 denominator, so no unseen file's structural weight can silently
-    // bend the ranking toward or against a candidate — the candidate set is
-    // fixed here and the structural signal only reorders within it. The
-    // closed-world claim (\"restrict reads/edits to the listed files\") therefore
-    // holds: fan-in introduces no new fileand promotes no path across tiers.
-    let fan_in: HashMap<String, f64> = fan_in_raw
-        .iter()
-        .filter(|(p, _)| candidate_set.contains(p.as_str()))
-        .map(|(p, v)| (p.clone(), *v as f64))
-        .collect();
+    // Restrict each channel to `candidates` so high-churn or high-fan-in
+    // files outside the candidate set never dilute the 1.0 normalization
+    // denominator. Skip building a candidate HashSet when all three channels
+    // are empty (e.g. when activity was unavailable and no dirty/session/
+    // fan-in signal exists).
+    let (activity, combined, fan_in) =
+        if activity.is_empty() && combined.is_empty() && fan_in_raw.is_empty() {
+            (HashMap::default(), HashMap::default(), HashMap::default())
+        } else {
+            let candidate_set: HashSet<&str> = candidates.iter().map(String::as_str).collect();
+            let activity: HashMap<String, f64> = activity
+                .into_iter()
+                .filter(|(p, _)| candidate_set.contains(p.as_str()))
+                .collect();
+            let combined: HashMap<String, f64> = combined
+                .into_iter()
+                .filter(|(p, _)| candidate_set.contains(p.as_str()))
+                .collect();
+            let fan_in: HashMap<String, f64> = fan_in_raw
+                .iter()
+                .filter(|(p, _)| candidate_set.contains(p.as_str()))
+                .map(|(p, v)| (p.clone(), *v as f64))
+                .collect();
+            (activity, combined, fan_in)
+        };
 
     SignalBundle {
         activity: normalize(&activity),
