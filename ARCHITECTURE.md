@@ -373,10 +373,14 @@ describes its generation, or the generation moved. A `targets_facts`, `search`, 
 latency: `Busy::reader_may_take` sends it to a reader while a batch is queued
 or running too (`plane::replica_may_answer`; write-plane ops stay `Plane::Write`
 everywhere else), and the replica answers from the generation before the
-batch. On both a replica and an idle writer, `stale_ok` reuses the compact
-`PublishedSnapshot` for the current generation without spawning git,
-`targets_facts` takes the graph's stored signature (`published_signature`)
-instead of walking the tree, and `resolve` skips git-log churn enrichment. When `Busy::behind`
+batch. On a replica, and on a watched idle writer while the snapshot sample is
+within its effective dirty TTL, `stale_ok` reuses the compact
+`PublishedSnapshot` for the current generation without spawning git; on a cold
+writer handle, `stale_ok` reads (`targets_facts`, `evaluate`, `resolve`) open a
+request-local read-only graph transaction (`BEGIN`/`ROLLBACK`), require a
+compatible non-withheld `published_signature` without walking the tree or
+retaining the unchecked handle on `Service`, and `resolve` skips git-log churn
+enrichment. When `Busy::behind`
 reports an unfinished batch once the answer is computed, `stamp_stale` sets
 `epistemics.staleness_ms` to how long the oldest one has been queued (the
 debounce before it is not counted) and adds a `STALE_GENERATION` warning
@@ -442,11 +446,15 @@ watch walks and watches every ignored directory too (15 825 watches where
 in later is added to the watch by the loop, and the files already inside it
 join the pending batch. A write to `.git/HEAD`, its reflog, `packed-refs` or a
 branch ref reaches `Corpus::git_moved`, which drops the `Service`'s cached
-HEAD and branch; while the watch is live, the cached dirty list (and HEAD and
-the branch when the watch covers `.git`) live up to `WATCHED_REF_TTL` (60 s)
-instead of `SNAPSHOT_CACHE_TTL` (1 s), and a watcher batch drops only the
-cached dirty list while skipping graph updates when no changed path is a
-graph candidate (`is_graph_candidate`). `status` reports the watch under
+HEAD and branch; while the watch is live, retrieval ops reuse the cached dirty
+list (and HEAD and the branch when the watch covers `.git`) up to
+`WATCHED_REF_TTL` (60 s) instead of `SNAPSHOT_CACHE_TTL` (1 s), while explicit
+state-reporting ops (`status`, `inspect`, `review`, `diff`, `changes`) keep
+`SNAPSHOT_CACHE_TTL` (1 s) for the dirty list so edits to tracked files under
+watcher-skipped directories (`vendor/`, `build/`) surface within a second. A
+watcher batch drops only the cached dirty list, expands removed directories to
+any indexed descendants before filtering, and skips graph updates when no
+changed path is a graph candidate (`is_graph_candidate`). `status` reports the watch under
 `watcher` (`ready`, `watched_dirs`, `recursive`, `registration_ms`,
 `git_dir`). Once it is live, `Corpus::watch_ready` runs one `git status`
 pass through the git-state cache, re-reads every dirty or overlay path and

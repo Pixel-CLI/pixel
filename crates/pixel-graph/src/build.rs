@@ -1285,21 +1285,30 @@ fn hash_candidates(candidates: Vec<(String, std::path::PathBuf)>) -> Vec<(String
     entries
 }
 
+/// Cached stat and content hash for one walked source file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CachedStat {
+    mtime_sec: i64,
+    mtime_nsec: i64,
+    size: u64,
+    ino: u64,
+    hash: u64,
+}
+
 /// In-process memo of the last `tree_hashes` walk: `rel path → (mtime_sec,
-/// mtime_nsec, len, xxh3)`. A daemon that re-walks after a watcher batch
+/// mtime_nsec, len, ino, xxh3)`. A daemon that re-walks after a watcher batch
 /// stats every file but only re-reads and re-hashes the ones whose
-/// `(mtime, len)` moved — unchanged files reuse their content hash, so the
+/// `(mtime, len, ino)` moved — unchanged files reuse their content hash, so the
 /// resulting signature is byte-identical to a full re-hash.
 ///
-/// Held per `Service` (daemon lifetime), never persisted: the on-disk
-/// signature format is unchanged. Accepted trade, documented by
-/// `freshness_signature`: a same-size edit that also restores mtime
-/// (`touch -t`) is invisible to the stat check inside this process — the
-/// same edit to a file the watcher reported is still caught, because the
-/// watcher's batch is what invalidated the graph handle in the first place.
+/// Held per `Service` (daemon lifetime), never persisted by default: the
+/// on-disk signature format is unchanged. Including `ino` catches atomic
+/// same-size mtime-preserving renames; [`Self::invalidate`] evicts notified
+/// paths before a watcher-triggered re-walk so in-place rewrites with restored
+/// mtime are still re-hashed.
 #[derive(Debug, Default)]
 pub struct TreeHashCache {
-    seen: HashMap<String, (i64, i64, u64, u64)>,
+    seen: HashMap<String, CachedStat>,
     /// Files whose cached stat matched on the last walk — hash reused, no
     /// read. Diagnostic; lets tests prove the stat-only path ran.
     #[doc(hidden)]
@@ -1315,11 +1324,25 @@ impl TreeHashCache {
         self.seen.is_empty()
     }
 
-    /// Populate an empty memo from `db_path`'s `snapshot_files` table when the
-    /// database was written by the current extractor. Avoids re-reading and
-    /// hashing every unchanged source file on a freshly started daemon's first
-    /// freshness check or incremental update. Returns the number of entries
-    /// loaded (0 when already populated or when no current snapshot exists).
+    /// Evict notified paths so the next walk re-reads and re-hashes them even
+    /// if their `(mtime, len, ino)` did not change (e.g. an in-place rewrite
+    /// that restored mtime).
+    pub fn invalidate<'a>(&mut self, paths: impl IntoIterator<Item = &'a str>) {
+        for path in paths {
+            self.seen.remove(path);
+        }
+    }
+
+    /// Populate an empty memo from `db_path`'s `snapshot_files` table (including
+    /// inode) when the database was written by the current extractor.
+    ///
+    /// Like [`freshness_signature_trusting_stat`], this trusts persisted stat
+    /// tuples across process boundaries: an offline in-place rewrite with
+    /// restored mtime keeps `(mtime, len, ino)` identical and would be invisible
+    /// to a seeded entry. Only use this for explicitly stat-trusting callers,
+    /// never for strict first-use freshness decisions. Returns the number of
+    /// entries loaded (0 when already populated or when no current snapshot
+    /// exists).
     pub fn seed_from_db(&mut self, db_path: &Path) -> usize {
         if !self.seen.is_empty() {
             return 0;
@@ -1332,7 +1355,7 @@ impl TreeHashCache {
         }
         let Ok(mut stmt) = store
             .conn()
-            .prepare("SELECT path, hash, size, mtime_ns FROM snapshot_files")
+            .prepare("SELECT path, hash, size, mtime_ns, ino FROM snapshot_files")
         else {
             return 0;
         };
@@ -1342,26 +1365,36 @@ impl TreeHashCache {
                 row.get::<_, i64>(1)? as u64,
                 row.get::<_, i64>(2)? as u64,
                 row.get::<_, i64>(3)?,
+                row.get::<_, i64>(4)? as u64,
             ))
         }) else {
             return 0;
         };
         for row in rows.flatten() {
-            let (path, hash, size, mtime_ns) = row;
+            let (path, hash, size, mtime_ns, ino) = row;
             let mtime_sec = mtime_ns.div_euclid(1_000_000_000);
             let mtime_nsec = mtime_ns.rem_euclid(1_000_000_000);
-            self.seen.insert(path, (mtime_sec, mtime_nsec, size, hash));
+            self.seen.insert(
+                path,
+                CachedStat {
+                    mtime_sec,
+                    mtime_nsec,
+                    size,
+                    ino,
+                    hash,
+                },
+            );
         }
         self.seen.len()
     }
 }
 
 /// One walked file: repo-relative path, content hash, `(mtime, mtime_nsec,
-/// size)` stat, and whether the hash came from the stat memo.
-type HashedFile = (String, u64, (i64, i64, u64), bool);
+/// size, ino)` stat, and whether the hash came from the stat memo.
+type HashedFile = (String, u64, (i64, i64, u64, u64), bool);
 
 /// [`tree_hashes`] driven by `cache`: stat-only for files whose
-/// `(mtime, len)` is unchanged since the last walk, read + hash for the
+/// `(mtime, len, ino)` is unchanged since the last walk, read + hash for the
 /// rest. The returned entries are identical to `tree_hashes`'s whenever
 /// file content follows file stat — which is the invariant this cache
 /// exists to exploit. Entries for vanished/binary/oversized files are
@@ -1374,11 +1407,11 @@ fn tree_hashes_cached(root: &Path, cache: &mut TreeHashCache) -> Vec<(String, u6
         .into_par_iter()
         .filter_map(|(rel, path)| {
             let meta = std::fs::metadata(&path).ok()?;
-            let stat = (meta.mtime(), meta.mtime_nsec(), meta.size());
-            if let Some(&(mtime, nsec, len, hash)) = previous.get(rel.as_str())
-                && (mtime, nsec, len) == stat
+            let stat = (meta.mtime(), meta.mtime_nsec(), meta.size(), meta.ino());
+            if let Some(entry) = previous.get(rel.as_str())
+                && (entry.mtime_sec, entry.mtime_nsec, entry.size, entry.ino) == stat
             {
-                return Some((rel, hash, stat, true));
+                return Some((rel, entry.hash, stat, true));
             }
             let content = read_source_file(&path)?;
             if is_binary(&content) {
@@ -1395,7 +1428,18 @@ fn tree_hashes_cached(root: &Path, cache: &mut TreeHashCache) -> Vec<(String, u6
     // later walk cannot hit a stale entry for a file that no longer hashes.
     cache.seen = hashed
         .iter()
-        .map(|(rel, hash, (m, n, l), _)| (rel.clone(), (*m, *n, *l, *hash)))
+        .map(|(rel, hash, (mtime_sec, mtime_nsec, size, ino), _)| {
+            (
+                rel.clone(),
+                CachedStat {
+                    mtime_sec: *mtime_sec,
+                    mtime_nsec: *mtime_nsec,
+                    size: *size,
+                    ino: *ino,
+                    hash: *hash,
+                },
+            )
+        })
         .collect();
     let mut entries: Vec<(String, u64)> = hashed
         .into_iter()
@@ -5917,6 +5961,71 @@ mod tests {
         assert_eq!(edited.changed[0].0, "b.ts");
         assert_eq!(cache.rehashed, 1);
         assert_eq!(cache.stat_hits, 2);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn tree_hash_cache_catches_atomic_same_size_rename_and_notified_in_place_rewrite() {
+        let root_dir = tmpdir("hash-cache-ino-and-invalidate");
+        let root = root_dir.path();
+        let a = root.join("a.ts");
+        std::fs::write(&a, "export function alpha() { return 1 }\n").unwrap();
+        std::fs::write(root.join("b.ts"), "export function beta() { return 1 }\n").unwrap();
+        let db = root.join(".pixel").join("graph.db");
+        build_graph(root, &db).unwrap();
+
+        // 1. Atomic same-size rename preserving mtime: inode changes, caught on
+        //    both a seeded cache and a warm cache.
+        let mut seeded = TreeHashCache::default();
+        assert_eq!(seeded.seed_from_db(&db), 2);
+        let original_mtime = std::fs::metadata(&a).unwrap().modified().unwrap();
+        let temp = root.join("a.ts.tmp");
+        std::fs::write(&temp, "export function gamma() { return 1 }\n").unwrap();
+        std::fs::File::open(&temp)
+            .unwrap()
+            .set_modified(original_mtime)
+            .unwrap();
+        std::fs::rename(&temp, &a).unwrap();
+
+        let delta = tree_delta_cached(root, &db, &mut seeded)
+            .unwrap()
+            .expect("signed db");
+        assert!(!delta.fresh, "atomic rename changes inode and must rehash");
+        assert_eq!(delta.changed.len(), 1);
+        assert_eq!(delta.changed[0].0, "a.ts");
+        assert_eq!(seeded.rehashed, 1);
+        assert_eq!(seeded.stat_hits, 1);
+
+        // Apply that delta so `a.ts` has `gamma` in both DB and warm `seeded` cache.
+        apply_tree_delta(root, &db, &delta).unwrap();
+        assert!(
+            tree_delta_cached(root, &db, &mut seeded)
+                .unwrap()
+                .expect("signed db")
+                .fresh
+        );
+
+        // 2. In-place same-size rewrite restoring mtime (same inode, size, mtime):
+        //    `invalidate` evicts the notified path so the next walk re-hashes it.
+        let mtime_before = std::fs::metadata(&a).unwrap().modified().unwrap();
+        std::fs::write(&a, "export function delta() { return 1 }\n").unwrap();
+        std::fs::File::open(&a)
+            .unwrap()
+            .set_modified(mtime_before)
+            .unwrap();
+        seeded.invalidate(["a.ts"]);
+
+        let in_place = tree_delta_cached(root, &db, &mut seeded)
+            .unwrap()
+            .expect("signed db");
+        assert!(
+            !in_place.fresh,
+            "invalidating notified path must catch in-place mtime-restored rewrite"
+        );
+        assert_eq!(in_place.changed.len(), 1);
+        assert_eq!(in_place.changed[0].0, "a.ts");
+        assert_eq!(seeded.rehashed, 1);
+        assert_eq!(seeded.stat_hits, 1);
         let _ = std::fs::remove_dir_all(root);
     }
 }

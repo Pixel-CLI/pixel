@@ -9,7 +9,7 @@
 
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
@@ -423,20 +423,56 @@ impl OpenFacts {
     }
 }
 
+/// Request-local read-only graph handle held inside one SQLite read
+/// transaction (`BEGIN`..`ROLLBACK`), so a `stale_ok` request on a cold
+/// writer reads a coherent snapshot without populating `self.graph`.
+struct LocalReadGraph {
+    store: GraphStore,
+}
+
+impl LocalReadGraph {
+    fn open(db: &Path) -> Option<Self> {
+        let store = GraphStore::open_read_only(db).ok()?;
+        store.conn().execute_batch("BEGIN").ok()?;
+        Some(Self { store })
+    }
+
+    fn store(&self) -> &GraphStore {
+        &self.store
+    }
+}
+
+impl Drop for LocalReadGraph {
+    fn drop(&mut self) {
+        let _ = self.store.conn().execute_batch("ROLLBACK");
+    }
+}
+
+/// Mode for [`Service::op_targets_mode`]: either a regular ranked `targets`
+/// request or a deterministic `targets_facts` packet, optionally pinned to a
+/// request-local read-only graph transaction.
+enum TargetsMode<'a> {
+    Ranked { regions: bool },
+    Facts { store: Option<&'a GraphStore> },
+}
+
 /// Cached outcome of the 90-day `git log` activity scan.
 type CachedActivity = Result<rustc_hash::FxHashMap<String, f64>, String>;
 
-/// Cached row counts of `graph.v2.db` paired with the db and WAL file stamp
-/// they were counted at, so `status` avoids re-scanning multi-million-row
-/// tables while neither file moved or grew.
+/// Cached row counts of `graph.v2.db` paired with the db, WAL and SHM file
+/// stamp they were counted at, so `status` avoids re-scanning multi-million-row
+/// tables while no write or WAL commit has occurred.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct GraphFileStamp {
     dev: u64,
     ino: u64,
     len: u64,
     mtime_ns: i64,
+    db_change_counter: [u8; 4],
+    wal_ino: u64,
     wal_len: u64,
     wal_mtime_ns: i64,
+    shm_header: [u8; 48],
 }
 
 fn graph_file_stamp(db: &Path) -> Option<GraphFileStamp> {
@@ -446,23 +482,40 @@ fn graph_file_stamp(db: &Path) -> Option<GraphFileStamp> {
         .mtime()
         .saturating_mul(1_000_000_000)
         .saturating_add(meta.mtime_nsec());
+    let mut db_change_counter = [0u8; 4];
+    if let Ok(mut file) = std::fs::File::open(db)
+        && file.seek(SeekFrom::Start(24)).is_ok()
+    {
+        let _ = file.read_exact(&mut db_change_counter);
+    }
     let mut wal = db.as_os_str().to_os_string();
     wal.push("-wal");
-    let (wal_len, wal_mtime_ns) = std::fs::metadata(Path::new(&wal)).map_or((0, 0), |w| {
-        (
-            w.len(),
-            w.mtime()
-                .saturating_mul(1_000_000_000)
-                .saturating_add(w.mtime_nsec()),
-        )
-    });
+    let (wal_ino, wal_len, wal_mtime_ns) =
+        std::fs::metadata(Path::new(&wal)).map_or((0, 0, 0), |w| {
+            (
+                w.ino(),
+                w.len(),
+                w.mtime()
+                    .saturating_mul(1_000_000_000)
+                    .saturating_add(w.mtime_nsec()),
+            )
+        });
+    let mut shm = db.as_os_str().to_os_string();
+    shm.push("-shm");
+    let mut shm_header = [0u8; 48];
+    if let Ok(mut file) = std::fs::File::open(Path::new(&shm)) {
+        let _ = file.read_exact(&mut shm_header);
+    }
     Some(GraphFileStamp {
         dev: meta.dev(),
         ino: meta.ino(),
         len: meta.len(),
         mtime_ns,
+        db_change_counter,
+        wal_ino,
         wal_len,
         wal_mtime_ns,
+        shm_header,
     })
 }
 
@@ -552,8 +605,16 @@ pub struct Service {
     /// permanently capped scan reports `activity_unavailable` without
     /// re-spawning git on every `find-code` call.
     activity_cache: Option<(Instant, CachedActivity)>,
+    /// `git log` activity scans actually spawned, for tests that verify cache
+    /// hits on both successes and failures.
+    #[cfg(test)]
+    activity_scans: usize,
     /// Cached `GraphStore::counts()` for `status`, keyed by the db + WAL stamp.
     graph_counts_cache: Option<(GraphFileStamp, (u64, u64, u64, u64))>,
+    /// `GraphStore::counts()` queries actually run by `status`, for tests that
+    /// verify cache hits and external WAL invalidation.
+    #[cfg(test)]
+    graph_count_scans: usize,
     /// Per-file stat→hash memo for `tree_delta`: after a watcher batch
     /// drops the graph handle, the re-walk hashes only files whose
     /// (mtime, len) changed instead of the whole tree.
@@ -662,6 +723,10 @@ impl GitStateCache {
 
     fn dirty(&mut self, root: &Path) -> Vec<String> {
         let ttl = self.effective_dirty_ttl();
+        self.dirty_within(root, ttl)
+    }
+
+    fn dirty_within(&mut self, root: &Path, ttl: Duration) -> Vec<String> {
         self.lookup(
             |cache| &mut cache.dirty,
             ttl,
@@ -672,6 +737,10 @@ impl GitStateCache {
                     .collect()
             },
         )
+    }
+
+    fn dirty_sampled_at(&self) -> Option<Instant> {
+        self.dirty.as_ref().map(|(at, _)| *at)
     }
 
     /// Dirty paths read now, refreshing the cache for subsequent snapshots in
@@ -709,12 +778,14 @@ impl GitStateCache {
 const ACTIVITY_CACHE_TTL: Duration = Duration::from_secs(60);
 
 /// A compact `SnapshotInfo` the writer computed while the published
-/// generation was `generation`: what a replica answering from that
-/// generation attaches.
+/// generation was `generation`, along with when its dirty list was sampled:
+/// what a replica answering from that generation attaches, and what a watched
+/// idle writer may reuse within its effective dirty TTL.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct PublishedSnapshot {
     pub generation: u64,
     pub snapshot: SnapshotInfo,
+    pub sampled_at: Instant,
 }
 
 /// Version of a coherently published index/graph pair, not a filesystem snapshot.
@@ -857,7 +928,11 @@ impl Service {
             fan_in_queries: 0,
             git_state: GitStateCache::new(),
             activity_cache: None,
+            #[cfg(test)]
+            activity_scans: 0,
             graph_counts_cache: None,
+            #[cfg(test)]
+            graph_count_scans: 0,
             hash_cache: pixel_graph::build::TreeHashCache::default(),
             meaning,
             published_snapshot: Arc::new(RwLock::new(None)),
@@ -911,7 +986,11 @@ impl Service {
             fan_in_queries: 0,
             git_state: GitStateCache::new(),
             activity_cache: None,
+            #[cfg(test)]
+            activity_scans: 0,
             graph_counts_cache: None,
+            #[cfg(test)]
+            graph_count_scans: 0,
             hash_cache: pixel_graph::build::TreeHashCache::default(),
             meaning: Arc::clone(&self.meaning),
             published_snapshot: Arc::clone(&self.published_snapshot),
@@ -1143,14 +1222,55 @@ impl Service {
         // lock. Every batch publishes it so a subsequent batch can serve
         // replicas without an intervening writer request to warm a snapshot.
         let snapshot = self.repo_snapshot().compact();
+        let sampled_at = self
+            .git_state
+            .dirty_sampled_at()
+            .unwrap_or_else(Instant::now);
         let staged = self.index.read_or_recover().stage_refresh(files);
-        let graph_files: Vec<(String, bool)> = staged
-            .outcomes()
-            .into_iter()
-            .filter(|(path, _)| pixel_graph::build::is_graph_candidate(path))
-            .map(|(path, outcome)| (path, outcome == RefreshOutcome::Excluded))
-            .collect();
-        let graph_files: Vec<(&str, bool)> = graph_files
+        let db = self.graph_db_path();
+        let outcomes = staged.outcomes();
+        let mut graph_files_owned: Vec<(String, bool)> = Vec::new();
+        let mut seen_graph_paths: HashSet<String> = HashSet::default();
+        let mut removed_paths: Vec<&str> = Vec::new();
+        for (path, outcome) in &outcomes {
+            let excluded = *outcome == RefreshOutcome::Excluded;
+            if excluded {
+                removed_paths.push(path.as_str());
+            }
+            if pixel_graph::build::is_graph_candidate(path) {
+                seen_graph_paths.insert(path.clone());
+                graph_files_owned.push((path.clone(), excluded));
+            }
+        }
+        // A directory removal or rename (`("folder", true)`) is not itself a
+        // graph candidate; expand any indexed descendants under `folder/` via
+        // the `files`/`walked_files` B-tree indexes so vanished subtrees are
+        // dropped while ordinary non-source files stay on the fast path.
+        if !removed_paths.is_empty() && db.exists() {
+            let local_store = if self.graph.is_none() {
+                GraphStore::open_read_only(&db).ok()
+            } else {
+                None
+            };
+            if let Some(store) = self.graph.as_ref().or(local_store.as_ref()) {
+                for dir in removed_paths {
+                    if let Ok(descendants) = store.paths_under_dir(dir) {
+                        for desc in descendants {
+                            if seen_graph_paths.insert(desc.clone()) {
+                                graph_files_owned.push((desc, true));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.hash_cache.invalidate(
+            files
+                .iter()
+                .map(|(path, _)| *path)
+                .chain(graph_files_owned.iter().map(|(path, _)| path.as_str())),
+        );
+        let graph_files: Vec<(&str, bool)> = graph_files_owned
             .iter()
             .map(|(path, removed)| (path.as_str(), *removed))
             .collect();
@@ -1164,7 +1284,7 @@ impl Service {
         };
         #[cfg(test)]
         let mut before_swap = self.before_swap.take();
-        let db = self.graph_db_path();
+        let mut signed_fresh_graph = false;
         if !graph_files.is_empty() && db.exists() {
             let lock = GraphLock::try_acquire(&db);
             if lock.is_none() {
@@ -1172,47 +1292,66 @@ impl Service {
                 // the file): leave it to the next graph op, which sees the drift.
                 self.graph = None;
             } else {
-                self.hash_cache.seed_from_db(&db);
-                let updated = bridge::update_files_gated(
-                    &self.root,
-                    &db,
-                    &graph_files,
-                    &mut self.hash_cache,
-                    &mut || {
-                        #[cfg(test)]
-                        if let Some(hold) = before_swap.as_mut() {
-                            hold();
+                // Never incrementally sign or retain a graph written by an
+                // older extractor or mismatched source switch: leave it on the
+                // rebuild path so `ensure_graph` / `graph --if-stale` rebuilds.
+                let incompatible = GraphStore::open_read_only(&db)
+                    .ok()
+                    .and_then(|store| pixel_graph::build::extractor_is_current(&store).ok())
+                    == Some(false);
+                if incompatible {
+                    self.graph = None;
+                } else {
+                    let updated = bridge::update_files_gated(
+                        &self.root,
+                        &db,
+                        &graph_files,
+                        &mut self.hash_cache,
+                        &mut || {
+                            #[cfg(test)]
+                            if let Some(hold) = before_swap.as_mut() {
+                                hold();
+                            }
+                            swap.open();
+                        },
+                    );
+                    self.graph_counts_cache = None;
+                    match updated {
+                        Ok(pixel_graph::build::Publication::Signed) => {
+                            let store = GraphStore::open(&db).ok().filter(|store| {
+                                pixel_graph::build::extractor_is_current(store).unwrap_or(false)
+                            });
+                            signed_fresh_graph = store.is_some();
+                            self.graph = store;
                         }
-                        swap.open();
-                    },
-                );
-                self.graph_counts_cache = None;
-                match updated {
-                    Ok(pixel_graph::build::Publication::Signed) => {
-                        self.graph = GraphStore::open(&db).ok();
-                    }
-                    Ok(pixel_graph::build::Publication::Withheld) => {
-                        self.graph = None;
-                    }
-                    Err(error) => {
-                        self.graph = None;
-                        self.note_graph_update_failure(
-                            &format!("batch of {} file(s) from {}", files.len(), files[0].0),
-                            &error,
-                        );
-                        let state = swap.open();
-                        state.publish_after_failure();
-                        self.meaning.nudge(state.generation);
-                        return;
+                        Ok(pixel_graph::build::Publication::Withheld) => {
+                            self.graph = None;
+                        }
+                        Err(error) => {
+                            self.graph = None;
+                            self.note_graph_update_failure(
+                                &format!("batch of {} file(s) from {}", files.len(), files[0].0),
+                                &error,
+                            );
+                            let state = swap.open();
+                            state.publish_after_failure();
+                            self.meaning.nudge(state.generation);
+                            return;
+                        }
                     }
                 }
             }
         }
         let state = swap.open();
-        state.publish();
+        if signed_fresh_graph {
+            state.publish_fresh_graph();
+        } else {
+            state.publish();
+        }
         *self.published_snapshot.write_or_recover() = Some(PublishedSnapshot {
             generation: state.generation,
             snapshot,
+            sampled_at,
         });
         self.meaning.nudge(state.generation);
     }
@@ -1359,7 +1498,6 @@ impl Service {
         if !db.exists() {
             built = Some(self.full_rebuild_info("missing")?);
         } else {
-            self.hash_cache.seed_from_db(&db);
             // One walk answers both "fresh?" and "which files drifted?".
             // The stat→hash memo keeps files unchanged since the last walk
             // from being re-read and re-hashed (the post-edit hot path).
@@ -1674,10 +1812,11 @@ impl Service {
         // covers the git-state ops AND every retrieval-class op: a retrieval
         // answer is only meaningful relative to the repo state it was
         // computed against.
-        let attach_snapshot = matches!(
+        let explicit_state_op = matches!(
             op_name,
             "inspect" | "review" | "diff" | "status" | "changes"
-        ) || is_retrieval_op(op_name);
+        );
+        let attach_snapshot = explicit_state_op || is_retrieval_op(op_name);
         // Only the ops whose job is to report the working tree carry the
         // dirty path list. Everything else gets `dirty_count`: a retrieval
         // answer needs to say WHICH tree state it was computed against, not
@@ -1708,13 +1847,21 @@ impl Service {
                 }
                 let mut env = Envelope::success(op_name, v);
                 if attach_snapshot {
-                    let snapshot = if stale_ok && !mutates_repo && !full_dirty_list {
-                        self.reusable_published_snapshot()
-                            .unwrap_or_else(|| self.repo_snapshot())
+                    let dirty_ttl = if explicit_state_op {
+                        self.git_state.ttl
                     } else {
-                        self.repo_snapshot()
+                        self.git_state.effective_dirty_ttl()
                     };
-                    if !mutates_repo {
+                    let (snapshot, reused) =
+                        if stale_ok && !mutates_repo && !full_dirty_list && !explicit_state_op {
+                            match self.reusable_published_snapshot() {
+                                Some(snapshot) => (snapshot, true),
+                                None => (self.repo_snapshot_with_dirty_ttl(dirty_ttl), false),
+                            }
+                        } else {
+                            (self.repo_snapshot_with_dirty_ttl(dirty_ttl), false)
+                        };
+                    if !mutates_repo && !reused {
                         self.publish_snapshot(&snapshot);
                     }
                     env = env.with_snapshot(if full_dirty_list {
@@ -1749,6 +1896,11 @@ impl Service {
     /// staged / untracked) repo-relative paths. `token` is left `None`
     /// here — pixel-ops computes the validated snapshot token separately.
     fn repo_snapshot(&mut self) -> SnapshotInfo {
+        let ttl = self.git_state.effective_dirty_ttl();
+        self.repo_snapshot_with_dirty_ttl(ttl)
+    }
+
+    fn repo_snapshot_with_dirty_ttl(&mut self, dirty_ttl: Duration) -> SnapshotInfo {
         // A replica never runs git: it attaches what the writer published
         // for the generation it reads ([`Service::read_answer`]).
         if self.read_only {
@@ -1758,7 +1910,7 @@ impl Service {
             token: None,
             head: self.git_state.head(&self.root),
             branch: self.git_state.branch(&self.root),
-            dirty: self.git_state.dirty(&self.root),
+            dirty: self.git_state.dirty_within(&self.root, dirty_ttl),
             dirty_count: None,
         }
     }
@@ -1766,21 +1918,34 @@ impl Service {
     /// Publish `snapshot`, compact, for the current generation (writer only).
     fn publish_snapshot(&self, snapshot: &SnapshotInfo) {
         let generation = self.publication_generation();
+        let sampled_at = self
+            .git_state
+            .dirty_sampled_at()
+            .unwrap_or_else(Instant::now);
         *self.published_snapshot.write_or_recover() = Some(PublishedSnapshot {
             generation,
             snapshot: snapshot.clone().compact(),
+            sampled_at,
         });
     }
 
     /// Return the compact snapshot already published for the current
-    /// generation, so a `stale_ok` read on an idle writer avoids spawning git
-    /// just as a read replica does.
+    /// generation while the filesystem watch is live and the sample is younger
+    /// than the effective dirty TTL, so a `stale_ok` read on an idle writer
+    /// avoids spawning git without bypassing the fallback TTL after a watcher
+    /// error.
     fn reusable_published_snapshot(&self) -> Option<SnapshotInfo> {
+        if !self.git_state.watched {
+            return None;
+        }
         let generation = self.publication_generation();
+        let ttl = self.git_state.effective_dirty_ttl();
         self.published_snapshot
             .read_or_recover()
             .as_ref()
-            .filter(|published| published.generation == generation)
+            .filter(|published| {
+                published.generation == generation && published.sampled_at.elapsed() < ttl
+            })
             .map(|published| published.snapshot.clone())
     }
 
@@ -2279,7 +2444,13 @@ impl Service {
         precision: bool,
         regions: bool,
     ) -> Result<Value, String> {
-        self.op_targets_mode(task, limit, max_tier, precision, false, regions)
+        self.op_targets_mode(
+            task,
+            limit,
+            max_tier,
+            precision,
+            TargetsMode::Ranked { regions },
+        )
     }
 
     /// Serve deterministic targets facts only from a fresh published snapshot.
@@ -2333,7 +2504,7 @@ impl Service {
         if !graph_path.is_file() {
             return unavailable(TargetsFactsUnavailableReason::GraphMissing);
         }
-        let mut local_graph: Option<GraphStore> = None;
+        let mut local_graph: Option<LocalReadGraph> = None;
         let graph_signature = if self.read_only {
             match self.graph.as_ref().map(published_signature) {
                 Some(Some(signature)) => signature,
@@ -2341,23 +2512,26 @@ impl Service {
             }
         } else if stale_ok {
             if self.graph.is_none() {
-                if relevance_only {
-                    local_graph = GraphStore::open_read_only(&graph_path).ok();
-                } else {
-                    self.graph = GraphStore::open(&graph_path).ok();
-                }
+                local_graph = LocalReadGraph::open(&graph_path);
             }
-            let store = self.graph.as_ref().or(local_graph.as_ref());
+            let store = local_graph
+                .as_ref()
+                .map(LocalReadGraph::store)
+                .or(self.graph.as_ref());
             match store.and_then(published_signature) {
                 Some(signature) => signature,
-                None => return unavailable(TargetsFactsUnavailableReason::GraphStale),
+                None => {
+                    if local_graph.is_none() {
+                        self.graph = None;
+                    }
+                    return unavailable(TargetsFactsUnavailableReason::GraphStale);
+                }
             }
         } else {
             let graph = match GraphStore::open_read_only(&graph_path) {
                 Ok(graph) => graph,
                 Err(_) => return unavailable(TargetsFactsUnavailableReason::GraphStale),
             };
-            self.hash_cache.seed_from_db(&graph_path);
             match bridge::tree_delta_cached(&self.root, &graph_path, &mut self.hash_cache) {
                 Ok(Some(delta)) if delta.fresh => {
                     self.graph = Some(graph);
@@ -2383,10 +2557,21 @@ impl Service {
         };
         let facts = if relevance_only {
             let index = self.index.read_or_recover();
-            let store = self.graph.as_ref().or(local_graph.as_ref());
+            let store = local_graph
+                .as_ref()
+                .map(LocalReadGraph::store)
+                .or(self.graph.as_ref());
             relevance::facts_of_relevance_only(&index, store, task)?
         } else {
-            self.op_targets_mode(task, Some(limit), None, false, true, false)?
+            self.op_targets_mode(
+                task,
+                Some(limit),
+                None,
+                false,
+                TargetsMode::Facts {
+                    store: local_graph.as_ref().map(LocalReadGraph::store),
+                },
+            )?
         };
         serde_json::to_value(TargetsFactsResult::Available { inputs, facts })
             .map_err(|error| error.to_string())
@@ -2398,12 +2583,17 @@ impl Service {
         limit: Option<usize>,
         max_tier: Option<&str>,
         precision: bool,
-        fact_mode: bool,
-        regions_mode: bool,
+        mode: TargetsMode<'_>,
     ) -> Result<Value, String> {
         use pixel_graph::targets as graph_targets;
         use pixel_rank as engine;
 
+        let fact_mode = matches!(mode, TargetsMode::Facts { .. });
+        let regions_mode = matches!(mode, TargetsMode::Ranked { regions: true });
+        let store_override = match mode {
+            TargetsMode::Facts { store } => store,
+            TargetsMode::Ranked { .. } => None,
+        };
         let started = Instant::now();
         // `PIXEL_TARGETS_PROFILE=1` prints one line per stage to stderr; the
         // m1 bench header names it. Warm-stage numbers here are how a
@@ -2447,7 +2637,7 @@ impl Service {
         let mut cluster_neighbors: Vec<(String, String)> = Vec::new();
         let mut envelope = None;
         if graph_available {
-            let store = self.graph.as_ref().unwrap();
+            let store = store_override.or(self.graph.as_ref()).unwrap();
             symbol_hits = graph_targets::symbol_hits(store, &probe_keywords, &query.exact_tokens)
                 .map_err(|e| e.to_string())?;
 
@@ -2510,7 +2700,7 @@ impl Service {
         }
         let relevance = if fact_mode {
             let graph = if graph_available {
-                self.graph.as_ref()
+                store_override.or(self.graph.as_ref())
             } else {
                 None
             };
@@ -2651,7 +2841,7 @@ impl Service {
         // corrected the map sees the correction land in the closed list.
         // Notes are human-authored and rare, so no tier gate here (unlike
         // evidence): a note on a P2 file is still worth its few tokens.
-        if let Some(store) = self.graph.as_ref()
+        if let Some(store) = store_override.or(self.graph.as_ref())
             && let Some(targets) = out.get_mut("targets").and_then(Value::as_array_mut)
         {
             for t in targets.iter_mut() {
@@ -3346,18 +3536,25 @@ impl Service {
 
         // Nothing to attribute an answer to: report it, never build one.
         // A rebuild is a decision the caller makes with a command of its own.
-        if let Err(reason) = self.evaluate_gate(stale_ok)? {
-            let halted = evaluate::halted(reason, None, &args, false, epistemics(Vec::new()));
-            return serde_json::to_value(wire::Output::Evaluation(Box::new(halted)))
-                .map_err(|e| e.to_string());
-        }
+        let local_graph = match self.evaluate_gate(stale_ok)? {
+            Ok(local) => local,
+            Err(reason) => {
+                let halted = evaluate::halted(reason, None, &args, false, epistemics(Vec::new()));
+                return serde_json::to_value(wire::Output::Evaluation(Box::new(halted)))
+                    .map_err(|e| e.to_string());
+            }
+        };
 
         let db = self.graph_db_path();
-        if self.graph.is_none() {
+        if local_graph.is_none() && self.graph.is_none() {
             self.graph = Some(GraphStore::open(&db).map_err(|e| e.to_string())?);
         }
         let root = self.root.clone();
-        let store = self.graph.as_ref().expect("opened above");
+        let store = local_graph
+            .as_ref()
+            .map(LocalReadGraph::store)
+            .or(self.graph.as_ref())
+            .expect("opened above");
 
         // Identity and rows come from one handle, so they are one
         // generation: the incremental writers commit rows and signature in
@@ -3433,13 +3630,9 @@ impl Service {
         // process happens to have in its environment: a daemon restarted
         // with a different `PIXEL_GRAPH_MAX_FILES` must not describe an
         // older graph with a ceiling that never applied to it.
-        let built_cap = {
-            let store = self.graph.as_ref().expect("opened above");
-            pixel_graph::build::stored_graph_file_cap(store)
-                .map_err(|error| format!("evaluate: {error}"))?
-        };
-        let file_cap_hit = self.graph_file_cap_hit(built_cap);
-        let store = self.graph.as_ref().expect("opened above");
+        let built_cap = pixel_graph::build::stored_graph_file_cap(store)
+            .map_err(|error| format!("evaluate: {error}"))?;
+        let file_cap_hit = graph_file_cap_hit_for(Some(store), built_cap);
         let envelope = evaluate::envelope(
             store,
             &evaluation,
@@ -3501,11 +3694,14 @@ impl Service {
     /// does. Above it, and for a graph with no usable signature, the answer
     /// is `graph_stale`: a full rebuild can take minutes and is never a side
     /// effect of a question.
-    fn evaluate_gate(&mut self, stale_ok: bool) -> Result<Result<(), wire::Reason>, String> {
+    fn evaluate_gate(
+        &mut self,
+        stale_ok: bool,
+    ) -> Result<Result<Option<LocalReadGraph>, wire::Reason>, String> {
         if self.read_only {
             return Ok(
                 if self.graph.as_ref().and_then(published_signature).is_some() {
-                    Ok(())
+                    Ok(None)
                 } else {
                     Err(wire::Reason::GraphStale)
                 },
@@ -3516,30 +3712,34 @@ impl Service {
             return Ok(Err(wire::Reason::GraphUnavailable));
         }
         if stale_ok {
-            if self.graph.is_none() {
-                self.graph = GraphStore::open(&db).ok();
+            if let Some(store) = self.graph.as_ref() {
+                if published_signature(store).is_some() {
+                    return Ok(Ok(None));
+                }
+                self.graph = None;
+                return Ok(Err(wire::Reason::GraphStale));
             }
-            return Ok(
-                if self.graph.as_ref().and_then(published_signature).is_some() {
-                    Ok(())
-                } else {
-                    Err(wire::Reason::GraphStale)
-                },
-            );
+            let Some(local) = LocalReadGraph::open(&db) else {
+                return Ok(Err(wire::Reason::GraphStale));
+            };
+            return Ok(if published_signature(local.store()).is_some() {
+                Ok(Some(local))
+            } else {
+                Err(wire::Reason::GraphStale)
+            });
         }
-        self.hash_cache.seed_from_db(&db);
         let delta = match bridge::tree_delta_cached(&self.root, &db, &mut self.hash_cache) {
             Ok(delta) => delta,
             Err(error) => return Err(format!("evaluate: {error}")),
         };
         match gate_action(delta.as_ref(), incremental_max_pct()) {
-            GateAction::Ready => Ok(Ok(())),
+            GateAction::Ready => Ok(Ok(None)),
             GateAction::Incremental => {
                 // `Incremental` is only ever returned for a `Some` delta.
                 if let Some(delta) = delta {
                     self.incremental_update_info(&delta)?;
                 }
-                Ok(Ok(()))
+                Ok(Ok(None))
             }
             GateAction::Stale => Ok(Err(wire::Reason::GraphStale)),
         }
@@ -3556,14 +3756,9 @@ impl Service {
     /// without setting `PIXEL_GRAPH_MAX_FILES`, which is process-global and
     /// would cap the walk of every graph another test builds concurrently
     /// in the same binary.
+    #[cfg(test)]
     fn graph_file_cap_hit(&self, cap: Option<usize>) -> bool {
-        let Some(cap) = cap else {
-            return false;
-        };
-        self.graph
-            .as_ref()
-            .and_then(|store| store.counts().ok())
-            .is_some_and(|(files, _, _, _)| files >= cap as u64)
+        graph_file_cap_hit_for(self.graph.as_ref(), cap)
     }
 
     fn op_graph(&mut self, if_stale: bool) -> Result<Value, String> {
@@ -3794,6 +3989,10 @@ impl Service {
                     "unresolved_calls": unresolved,
                 })
             } else {
+                #[cfg(test)]
+                {
+                    self.graph_count_scans += 1;
+                }
                 match GraphStore::open_read_only(&db).and_then(|store| store.counts()) {
                     Ok(counts) => {
                         if let Some(current) = stamp {
@@ -3991,8 +4190,23 @@ impl Service {
         limit: Option<usize>,
         stale_ok: bool,
     ) -> Result<Value, String> {
-        let ensured = self.ensure_graph();
-        let build_info = ensured.ok().flatten();
+        let mut local_graph: Option<LocalReadGraph> = None;
+        let build_info = if self.read_only {
+            None
+        } else if stale_ok {
+            if self.graph.is_some() {
+                if self.graph.as_ref().and_then(published_signature).is_none() {
+                    self.graph = None;
+                }
+            } else {
+                let db = self.graph_db_path();
+                local_graph = LocalReadGraph::open(&db)
+                    .filter(|local| published_signature(local.store()).is_some());
+            }
+            None
+        } else {
+            self.ensure_graph().ok().flatten()
+        };
         // Phase 1c: feed activity-only rerank signals (git churn) over the
         // candidate universe; session/error channels land in Phase 3.
         // Computed BEFORE borrowing `self.graph`: `engine_signals` needs
@@ -4009,7 +4223,11 @@ impl Service {
             let all_paths = self.admitted_paths();
             self.signals_for(&all_paths, FanIn::Skip)
         };
-        let store = match self.graph.as_ref() {
+        let store = match local_graph
+            .as_ref()
+            .map(LocalReadGraph::store)
+            .or(self.graph.as_ref())
+        {
             Some(s) => s,
             None => {
                 // Graph unavailable (e.g. non-git dir where build was refused
@@ -4655,35 +4873,42 @@ impl Service {
             .map_or(0, |d| d.as_millis() as i64);
         // `git log --since=90.days` used to run on EVERY signals call; the
         // decay weights it feeds move on a 14-day half-life, so a short
-        // reuse window changes nothing observable while saving a
-        // subprocess per find-code/scope-task. Only a successful scan is
-        // cached — a failed one keeps reporting `activity_unavailable`
-        // instead of latching. The scan runs at most once per call either
-        // way: a failure is handed on as an empty map so `compute_signals`
-        // does not spawn the same `git log` a second time.
+        // reuse window changes nothing observable while saving a subprocess
+        // per find-code/scope-task. Both successes and failures (e.g. an
+        // unborn repo or a stdout-capped history) are cached for
+        // `ACTIVITY_CACHE_TTL` and invalidated on repo writes or HEAD moves.
+        // The scan runs at most once per call either way: a failure is handed
+        // on as an empty map so `compute_signals` does not spawn the same
+        // `git log` a second time.
         let (activity, activity_error) = match &self.activity_cache {
             Some((at, Ok(map))) if at.elapsed() < ACTIVITY_CACHE_TTL => (map.clone(), None),
             Some((at, Err(err))) if at.elapsed() < ACTIVITY_CACHE_TTL => {
                 (rustc_hash::FxHashMap::default(), Some(err.clone()))
             }
-            _ => match pixel_rank::signals::activity_from_git_log(
-                &runner,
-                now_ms,
-                SignalOptions::default().activity_half_life_days,
-            ) {
-                Ok(map) => {
-                    self.activity_cache = Some((Instant::now(), Ok(map.clone())));
-                    (map, None)
+            _ => {
+                #[cfg(test)]
+                {
+                    self.activity_scans += 1;
                 }
-                Err(e) => {
-                    let msg = e.to_string();
-                    if profile {
-                        eprintln!("TGTSIG activity_err {msg}");
+                match pixel_rank::signals::activity_from_git_log(
+                    &runner,
+                    now_ms,
+                    SignalOptions::default().activity_half_life_days,
+                ) {
+                    Ok(map) => {
+                        self.activity_cache = Some((Instant::now(), Ok(map.clone())));
+                        (map, None)
                     }
-                    self.activity_cache = Some((Instant::now(), Err(msg.clone())));
-                    (rustc_hash::FxHashMap::default(), Some(msg))
+                    Err(e) => {
+                        let msg = e.to_string();
+                        if profile {
+                            eprintln!("TGTSIG activity_err {msg}");
+                        }
+                        self.activity_cache = Some((Instant::now(), Err(msg.clone())));
+                        (rustc_hash::FxHashMap::default(), Some(msg))
+                    }
                 }
-            },
+            }
         };
         // Fan-in (in-degree): count incoming `calls` edges per candidate
         // file via the graph.db escape hatch (`GraphStore::conn`). The graph
@@ -5156,9 +5381,19 @@ pub const RETRIEVAL_OPS: &[&str] = &[
     "cycles",
 ];
 
-/// The freshness signature stored in `graph`, `None` when it has none or
-/// another extractor or graph source built it (the writer would rebuild):
-/// what a replica vouches for without walking the tree.
+fn graph_file_cap_hit_for(store: Option<&GraphStore>, cap: Option<usize>) -> bool {
+    let Some(cap) = cap else {
+        return false;
+    };
+    store
+        .and_then(|store| store.counts().ok())
+        .is_some_and(|(files, _, _, _)| files >= cap as u64)
+}
+
+/// The freshness signature stored in `graph`, `None` when it is missing,
+/// empty, withheld (`FRESHNESS_WITHHELD`), or written by another extractor or
+/// graph source (the writer would rebuild): what a replica or `stale_ok`
+/// writer vouches for without walking the tree.
 fn published_signature(graph: &GraphStore) -> Option<String> {
     if !pixel_graph::build::extractor_is_current(graph).ok()? {
         return None;
@@ -5167,6 +5402,7 @@ fn published_signature(graph: &GraphStore) -> Option<String> {
         .meta_get(pixel_graph::build::FRESHNESS_KEY)
         .ok()
         .flatten()
+        .filter(|sig| !sig.is_empty() && sig != pixel_graph::build::FRESHNESS_WITHHELD)
 }
 
 /// Say that `response` comes from `generation` while watcher batches queued
@@ -13034,6 +13270,12 @@ mod tests {
         git(&root, &["add", "."]);
         git(&root, &["commit", "-qm", "init"]);
         let mut service = Service::open(&root).unwrap();
+        service.note_watch_ready(crate::daemon::WatchReport {
+            dirs: 1,
+            recursive: true,
+            elapsed: Duration::ZERO,
+            git_dir: true,
+        });
         let sym = service.handle(Request::Symbol {
             name: "work".into(),
             stale_ok: false,
@@ -13056,6 +13298,13 @@ mod tests {
             "non-graph edits must not walk the source tree to re-sign the graph"
         );
         assert!(service.reusable_published_snapshot().is_some());
+
+        // Removing non-source files also stays on the fast path.
+        std::fs::remove_file(root.join(".scratch/meta.json")).unwrap();
+        std::fs::remove_file(root.join("README.md")).unwrap();
+        service.refresh_files(&[(".scratch/meta.json", true), ("README.md", true)]);
+        assert!(service.graph.is_some());
+        assert!(service.hash_cache.is_empty());
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -13108,13 +13357,20 @@ mod tests {
         git(&root, &["add", "."]);
         git(&root, &["commit", "-qm", "init"]);
         let mut service = Service::open(&root).unwrap();
+        service.note_watch_ready(crate::daemon::WatchReport {
+            dirs: 1,
+            recursive: true,
+            elapsed: Duration::ZERO,
+            git_dir: true,
+        });
         let sym = service.handle(Request::Symbol {
             name: "login".into(),
             stale_ok: false,
         });
         assert!(sym.ok, "{sym:?}");
-        service.git_state.ttl = Duration::ZERO;
-        service.git_state.ref_ttl = Duration::ZERO;
+        // Drop the in-memory git_state slots so only PublishedSnapshot reuse
+        // can satisfy the stale_ok reads without spawning git.
+        service.git_state.clear();
         let lookups_before = service.git_state.lookups;
 
         std::fs::write(root.join("login.rs"), "pub fn login_v2() {}\n").unwrap();
@@ -13199,17 +13455,39 @@ mod tests {
         let first = service.handle(Request::Status {});
         assert!(first.ok, "{first:?}");
         assert_eq!(first.data()["graph"]["files"], 1);
+        assert_eq!(service.graph_count_scans, 1);
         assert!(service.graph_counts_cache.is_some());
 
         let second = service.handle(Request::Status {});
         assert!(second.ok, "{second:?}");
         assert_eq!(second.data()["graph"], first.data()["graph"]);
+        assert_eq!(service.graph_count_scans, 1, "unchanged db hits cache");
+
+        // External WAL commit from a second connection (held open without
+        // checkpointing) must invalidate the cached counts.
+        let db = service.graph_db_path();
+        let mut external = GraphStore::open(&db).unwrap();
+        external
+            .replace_file("ext.rs", "deadbeef00000001", "rust")
+            .unwrap();
+        let after_wal = service.handle(Request::Status {});
+        assert!(after_wal.ok, "{after_wal:?}");
+        assert_eq!(after_wal.data()["graph"]["files"], 2);
+        assert_eq!(
+            service.graph_count_scans, 2,
+            "external WAL commit invalidates cached counts"
+        );
+        let cached_after_wal = service.handle(Request::Status {});
+        assert_eq!(cached_after_wal.data()["graph"]["files"], 2);
+        assert_eq!(service.graph_count_scans, 2);
+        drop(external);
 
         std::fs::write(root.join("b.rs"), "pub fn beta() {}\n").unwrap();
         service.refresh_files(&[("b.rs", false)]);
         let third = service.handle(Request::Status {});
         assert!(third.ok, "{third:?}");
-        assert_eq!(third.data()["graph"]["files"], 2);
+        assert_eq!(third.data()["graph"]["files"], 3);
+        assert_eq!(service.graph_count_scans, 3);
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -13219,9 +13497,21 @@ mod tests {
         git(&root, &["init", "-q"]);
         std::fs::write(root.join("a.rs"), "pub fn a() {}\n").unwrap();
         let mut service = Service::open(&root).unwrap();
+
         let first = service.signals_for(&["a.rs".to_string()], FanIn::Skip);
         assert!(first.activity_unavailable.is_some());
+        assert_eq!(service.activity_scans, 1);
         assert!(matches!(service.activity_cache, Some((_, Err(_)))));
+        let lookups_after_first = service.git_state.lookups;
+
+        // Second failed scan within TTL hits the cache and spawns 0 git calls.
+        let repeated = service.signals_for(&["a.rs".to_string()], FanIn::Skip);
+        assert_eq!(repeated.activity_unavailable, first.activity_unavailable);
+        assert_eq!(
+            service.activity_scans, 1,
+            "repeated failed activity scan must hit cache without spawning git"
+        );
+        assert_eq!(service.git_state.lookups, lookups_after_first);
 
         git(&root, &["add", "."]);
         git(&root, &["commit", "-qm", "init"]);
@@ -13229,6 +13519,749 @@ mod tests {
         assert!(service.activity_cache.is_none());
         let second = service.signals_for(&["a.rs".to_string()], FanIn::Skip);
         assert!(second.activity_unavailable.is_none(), "{second:?}");
+        assert_eq!(service.activity_scans, 2);
+        let cached_ok = service.signals_for(&["a.rs".to_string()], FanIn::Skip);
+        assert!(cached_ok.activity_unavailable.is_none(), "{cached_ok:?}");
+        assert_eq!(service.activity_scans, 2);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn stale_ok_reads_on_cold_writer_must_not_poison_subsequent_strict_reads() {
+        fn symbol_count(service: &mut Service, name: &str) -> usize {
+            let resp = service.handle(Request::Symbol {
+                name: name.into(),
+                stale_ok: false,
+            });
+            assert!(resp.ok, "{resp:?}");
+            resp.data()["symbols"].as_array().unwrap().len()
+        }
+
+        for mode in [
+            "control",
+            "facts_full",
+            "facts_relevance",
+            "eval",
+            "resolve",
+        ] {
+            let (_scratch, root) = tmpdir(&format!("stale-isolation-{mode}"));
+            std::fs::create_dir(root.join("folder")).unwrap();
+            let a = root.join("folder/a.rs");
+            std::fs::write(&a, "pub fn alpha() { beta(); }\npub fn beta() {}\n").unwrap();
+            std::fs::write(root.join("b.rs"), "pub fn other() {}\n").unwrap();
+            git(&root, &["init", "-q"]);
+            git(&root, &["add", "."]);
+            git(&root, &["commit", "-qm", "init"]);
+
+            let mut service = Service::open(&root).unwrap();
+            assert_eq!(symbol_count(&mut service, "alpha"), 1);
+            drop(service);
+
+            std::fs::write(&a, "pub fn gamma_new() {}\n").unwrap();
+            git(&root, &["commit", "-qam", "offline commit"]);
+
+            let mut service = Service::open(&root).unwrap();
+            crate::daemon::Corpus::watch_ready(
+                &mut service,
+                &crate::daemon::WatchReport {
+                    dirs: 1,
+                    recursive: true,
+                    elapsed: Duration::ZERO,
+                    git_dir: true,
+                },
+            );
+            assert!(service.graph.is_none(), "{mode}: starts cold");
+            let lookups_before = service.git_state.lookups;
+
+            if mode != "control" {
+                let req = match mode {
+                    "facts_full" => Request::TargetsFacts {
+                        task: "alpha".into(),
+                        limit: Some(5),
+                        relevance_only: false,
+                        stale_ok: true,
+                    },
+                    "facts_relevance" => Request::TargetsFacts {
+                        task: "alpha".into(),
+                        limit: Some(5),
+                        relevance_only: true,
+                        stale_ok: true,
+                    },
+                    "eval" => Request::Evaluate {
+                        from: "alpha".into(),
+                        to: "beta".into(),
+                        traversal: None,
+                        tiers: None,
+                        max_depth: None,
+                        time_budget_ms: Some(100),
+                        scope: None,
+                        at_snapshot: true,
+                        stale_ok: true,
+                    },
+                    "resolve" => Request::Resolve {
+                        phrase: "alpha".into(),
+                        limit: Some(5),
+                        stale_ok: true,
+                    },
+                    _ => unreachable!(),
+                };
+                let resp = service.handle(req);
+                assert!(resp.ok, "{mode}: {resp:?}");
+                assert!(
+                    resp.data()["graph_build"].is_null(),
+                    "{mode}: stale_ok must not trigger a rebuild: {resp:?}"
+                );
+                assert!(
+                    service.graph.is_none(),
+                    "{mode}: stale_ok must not retain an unchecked handle on Service"
+                );
+                assert_eq!(
+                    service.git_state.lookups, lookups_before,
+                    "{mode}: stale_ok reuses published snapshot"
+                );
+                match mode {
+                    "facts_full" | "facts_relevance" => {
+                        assert_eq!(resp.data()["status"], "available", "{mode}: {resp:?}");
+                    }
+                    "eval" => {
+                        assert_eq!(resp.data()["status"], "established", "{mode}: {resp:?}");
+                    }
+                    "resolve" => {
+                        let matches = resp.data()["matches"].as_array().unwrap();
+                        assert!(
+                            matches.iter().any(|m| m["path"] == "folder/a.rs"),
+                            "cold stale resolve reads published graph: {resp:?}"
+                        );
+                    }
+                    _ => unreachable!(),
+                }
+            }
+
+            assert_eq!(
+                symbol_count(&mut service, "gamma_new"),
+                1,
+                "{mode}: strict lookup must see offline commit"
+            );
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
+
+    #[test]
+    fn resolve_stale_ok_handles_cold_withheld_and_prewarmed_ranking_difference() {
+        let (_scratch, root) = tmpdir("resolve-stale-cold-and-prewarmed");
+        // Name the quiet file alphabetically before the active file so any
+        // promotion of `zzz_active.rs` to rank 0 comes solely from activity/dirty
+        // signals, not lexical tie-breaking.
+        std::fs::write(root.join("aaa_quiet.rs"), "pub fn shared_token() {}\n").unwrap();
+        std::fs::write(root.join("zzz_active.rs"), "pub fn shared_token() {}\n").unwrap();
+        git(&root, &["init", "-q"]);
+        git(&root, &["add", "."]);
+        git(&root, &["commit", "-qm", "init"]);
+        for i in 0..3 {
+            std::fs::write(
+                root.join("zzz_active.rs"),
+                format!("pub fn shared_token() {{ let _ = {i}; }}\n"),
+            )
+            .unwrap();
+            git(&root, &["commit", "-qam", &format!("touch active {i}")]);
+        }
+
+        // Prewarmed handle: strict resolve uses git churn/dirty signals while
+        // stale_ok skips them (matching replica behavior) and triggers no rebuild.
+        let mut service = Service::open(&root).unwrap();
+        crate::daemon::Corpus::watch_ready(
+            &mut service,
+            &crate::daemon::WatchReport {
+                dirs: 1,
+                recursive: true,
+                elapsed: Duration::ZERO,
+                git_dir: true,
+            },
+        );
+        let warm = service.handle(Request::Symbol {
+            name: "shared_token".into(),
+            stale_ok: false,
+        });
+        assert!(warm.ok, "{warm:?}");
+        assert!(service.graph.is_some());
+
+        // Make zzz_active.rs dirty too so strict resolve boosts it above aaa_quiet.rs.
+        std::fs::write(
+            root.join("zzz_active.rs"),
+            "pub fn shared_token() { let _ = 99; }\n",
+        )
+        .unwrap();
+        service.refresh_files(&[("zzz_active.rs", false)]);
+        let strict_res = service.handle(Request::Resolve {
+            phrase: "shared_token".into(),
+            limit: Some(5),
+            stale_ok: false,
+        });
+        assert!(strict_res.ok, "{strict_res:?}");
+        let strict_paths: Vec<&str> = strict_res.data()["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|m| m["path"].as_str())
+            .collect();
+        assert_eq!(
+            strict_paths,
+            vec!["zzz_active.rs", "aaa_quiet.rs"],
+            "strict resolve promotes active/dirty file via git signals"
+        );
+
+        let lookups_before = service.git_state.lookups;
+        let activity_before = service.activity_scans;
+        let stale_res = service.handle(Request::Resolve {
+            phrase: "shared_token".into(),
+            limit: Some(5),
+            stale_ok: true,
+        });
+        assert!(stale_res.ok, "{stale_res:?}");
+        assert!(stale_res.data()["graph_build"].is_null());
+        assert_eq!(service.git_state.lookups, lookups_before);
+        assert_eq!(service.activity_scans, activity_before);
+        let stale_paths: Vec<&str> = stale_res.data()["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|m| m["path"].as_str())
+            .collect();
+        assert_eq!(
+            stale_paths,
+            vec!["aaa_quiet.rs", "zzz_active.rs"],
+            "stale_ok resolve skips activity/dirty signals (lexical tie-break, matching replica)"
+        );
+
+        // Cold handle with withheld signature: stale_ok resolve degrades
+        // without rebuilding or caching, and strict lookup still repairs.
+        let db = service.graph_db_path();
+        drop(service);
+        GraphStore::open(&db)
+            .unwrap()
+            .meta_set(
+                pixel_graph::build::FRESHNESS_KEY,
+                pixel_graph::build::FRESHNESS_WITHHELD,
+            )
+            .unwrap();
+        let mut cold = Service::open(&root).unwrap();
+        let degraded = cold.handle(Request::Resolve {
+            phrase: "shared_token".into(),
+            limit: Some(5),
+            stale_ok: true,
+        });
+        assert!(degraded.ok, "{degraded:?}");
+        assert!(degraded.data()["graph_build"].is_null());
+        assert_eq!(degraded.data()["envelope"]["graph"], "unavailable");
+        assert!(cold.graph.is_none());
+
+        let repaired = cold.handle(Request::Symbol {
+            name: "shared_token".into(),
+            stale_ok: false,
+        });
+        assert!(repaired.ok, "{repaired:?}");
+        assert_eq!(repaired.data()["symbols"].as_array().unwrap().len(), 2);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn withheld_signature_is_rejected_for_both_facts_modes_on_writer_and_replica() {
+        let (_scratch, root) = tmpdir("withheld-signature-rejection");
+        std::fs::create_dir(root.join("folder")).unwrap();
+        let a = root.join("folder/a.rs");
+        let b = root.join("b.rs");
+        std::fs::write(&a, "pub fn alpha() { beta(); }\npub fn beta() {}\n").unwrap();
+        std::fs::write(&b, "pub fn other() {}\n").unwrap();
+        git(&root, &["init", "-q"]);
+        git(&root, &["add", "."]);
+        git(&root, &["commit", "-qm", "init"]);
+
+        let mut service = Service::open(&root).unwrap();
+        crate::daemon::Corpus::watch_ready(
+            &mut service,
+            &crate::daemon::WatchReport {
+                dirs: 1,
+                recursive: true,
+                elapsed: Duration::ZERO,
+                git_dir: true,
+            },
+        );
+        let built = service.handle(Request::Symbol {
+            name: "alpha".into(),
+            stale_ok: false,
+        });
+        assert!(built.ok, "{built:?}");
+        let mut replica = service.read_replica();
+
+        // Edit both sources, refresh only one: DB signature is withheld.
+        std::fs::write(&a, "pub fn alpha2() {}\n").unwrap();
+        std::fs::write(&b, "pub fn other2() {}\n").unwrap();
+        service.refresh_files(&[("folder/a.rs", false)]);
+        assert!(service.graph.is_none());
+
+        for relevance_only in [true, false] {
+            let req = Request::TargetsFacts {
+                task: "alpha".into(),
+                limit: Some(5),
+                relevance_only,
+                stale_ok: true,
+            };
+            let writer_resp = service.handle(req.clone());
+            assert_eq!(
+                writer_resp.data()["status"],
+                "unavailable",
+                "writer relevance_only={relevance_only}: {writer_resp:?}"
+            );
+            assert_eq!(writer_resp.data()["reason"], "graph_stale");
+
+            let replica_resp = replica
+                .read_answer(&req, &|| None)
+                .expect("replica answers stale_ok facts while healthy");
+            assert_eq!(
+                replica_resp.data()["status"],
+                "unavailable",
+                "replica relevance_only={relevance_only}: {replica_resp:?}"
+            );
+            assert_eq!(replica_resp.data()["reason"], "graph_stale");
+        }
+
+        // Completing the batch signs the graph so both modes recover on writer and replica.
+        service.refresh_files(&[("b.rs", false)]);
+        assert!(service.graph.is_some());
+        for relevance_only in [true, false] {
+            let req = Request::TargetsFacts {
+                task: "alpha2".into(),
+                limit: Some(5),
+                relevance_only,
+                stale_ok: true,
+            };
+            let writer_resp = service.handle(req.clone());
+            assert_eq!(
+                writer_resp.data()["status"],
+                "available",
+                "writer after sign relevance_only={relevance_only}: {writer_resp:?}"
+            );
+            let replica_resp = replica
+                .read_answer(&req, &|| None)
+                .expect("replica answers after sign");
+            assert_eq!(
+                replica_resp.data()["status"],
+                "available",
+                "replica after sign relevance_only={relevance_only}: {replica_resp:?}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn first_strict_reads_after_restart_detect_mtime_preserving_rename_and_in_place_rewrite() {
+        for mode in ["atomic_rename", "in_place_rewrite"] {
+            let (_scratch, root) = tmpdir(&format!("strict-first-read-{mode}"));
+            std::fs::create_dir(root.join("folder")).unwrap();
+            let a = root.join("folder/a.rs");
+            std::fs::write(&a, "pub fn alpha() { beta(); }\npub fn beta() {}\n").unwrap();
+            git(&root, &["init", "-q"]);
+            git(&root, &["add", "."]);
+            git(&root, &["commit", "-qm", "init"]);
+
+            let mut service = Service::open(&root).unwrap();
+            let built = service.handle(Request::Symbol {
+                name: "alpha".into(),
+                stale_ok: false,
+            });
+            assert!(built.ok, "{built:?}");
+            assert_eq!(built.data()["symbols"].as_array().unwrap().len(), 1);
+            drop(service);
+
+            let mtime = std::fs::metadata(&a).unwrap().modified().unwrap();
+            let replacement = "pub fn gamma() { beta(); }\npub fn beta() {}\n";
+            if mode == "atomic_rename" {
+                let temp = root.join("temp");
+                std::fs::write(&temp, replacement).unwrap();
+                std::fs::File::open(&temp)
+                    .unwrap()
+                    .set_modified(mtime)
+                    .unwrap();
+                std::fs::rename(&temp, &a).unwrap();
+            } else {
+                std::fs::write(&a, replacement).unwrap();
+                std::fs::File::open(&a)
+                    .unwrap()
+                    .set_modified(mtime)
+                    .unwrap();
+            }
+
+            let mut reopened = Service::open(&root).unwrap();
+            let strict_facts = reopened.handle(Request::TargetsFacts {
+                task: "alpha".into(),
+                limit: Some(5),
+                relevance_only: true,
+                stale_ok: false,
+            });
+            assert_eq!(
+                strict_facts.data()["status"],
+                "unavailable",
+                "{mode}: first strict facts must detect offline edit: {strict_facts:?}"
+            );
+            assert_eq!(strict_facts.data()["reason"], "graph_stale");
+
+            let sym = reopened.handle(Request::Symbol {
+                name: "gamma".into(),
+                stale_ok: false,
+            });
+            assert!(sym.ok, "{mode}: {sym:?}");
+            assert_eq!(sym.data()["symbols"].as_array().unwrap().len(), 1);
+
+            // On the now-warm service, a notified in-place mtime-restored rewrite
+            // must also be caught because refresh_files evicts notified paths.
+            let warm_mtime = std::fs::metadata(&a).unwrap().modified().unwrap();
+            std::fs::write(&a, "pub fn delta() { beta(); }\npub fn beta() {}\n").unwrap();
+            std::fs::File::open(&a)
+                .unwrap()
+                .set_modified(warm_mtime)
+                .unwrap();
+            reopened.refresh_files(&[("folder/a.rs", false)]);
+            let warm_sym = reopened.handle(Request::Symbol {
+                name: "delta".into(),
+                stale_ok: false,
+            });
+            assert!(warm_sym.ok, "{mode}: {warm_sym:?}");
+            assert_eq!(warm_sym.data()["symbols"].as_array().unwrap().len(), 1);
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
+
+    #[test]
+    fn refresh_files_must_not_retain_or_sign_incompatible_extractor_graph() {
+        for (label, key, value) in [
+            (
+                "extractor_version",
+                pixel_graph::build::EXTRACTOR_VERSION_KEY,
+                "old",
+            ),
+            (
+                "graph_source",
+                pixel_graph::mvp_adapter::GRAPH_SOURCE_KEY,
+                "rust=other",
+            ),
+        ] {
+            let (_scratch, root) = tmpdir(&format!("incompatible-{label}"));
+            std::fs::create_dir(root.join("folder")).unwrap();
+            let a = root.join("folder/a.rs");
+            std::fs::write(&a, "pub fn alpha() {}\n").unwrap();
+            git(&root, &["init", "-q"]);
+            git(&root, &["add", "."]);
+            git(&root, &["commit", "-qm", "init"]);
+
+            let mut service = Service::open(&root).unwrap();
+            let built = service.handle(Request::Symbol {
+                name: "alpha".into(),
+                stale_ok: false,
+            });
+            assert!(built.ok, "{label}: {built:?}");
+            let db = service.graph_db_path();
+            drop(service);
+
+            GraphStore::open(&db).unwrap().meta_set(key, value).unwrap();
+            std::fs::write(&a, "pub fn afteredit() {}\n").unwrap();
+
+            let mut service = Service::open(&root).unwrap();
+            crate::daemon::Corpus::watch_ready(
+                &mut service,
+                &crate::daemon::WatchReport {
+                    dirs: 1,
+                    recursive: true,
+                    elapsed: Duration::ZERO,
+                    git_dir: true,
+                },
+            );
+            assert!(
+                service.graph.is_none(),
+                "{label}: incompatible store must not be retained after watch catch-up"
+            );
+
+            let graph_resp = service.handle(Request::Graph { if_stale: true });
+            assert!(graph_resp.ok, "{label}: {graph_resp:?}");
+            assert_eq!(graph_resp.data()["build"]["mode"], "full");
+            assert!(
+                pixel_graph::build::extractor_is_current(&GraphStore::open_read_only(&db).unwrap())
+                    .unwrap()
+            );
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
+
+    #[test]
+    fn refresh_files_expands_removed_and_renamed_directories_in_graph() {
+        let (_scratch, root) = tmpdir("dir-removal-and-rename");
+        std::fs::create_dir(root.join("folder")).unwrap();
+        std::fs::write(root.join("folder/a.rs"), "pub fn alpha() {}\n").unwrap();
+        std::fs::write(root.join("b.rs"), "pub fn other() {}\n").unwrap();
+        git(&root, &["init", "-q"]);
+        git(&root, &["add", "."]);
+        git(&root, &["commit", "-qm", "init"]);
+
+        let mut service = Service::open(&root).unwrap();
+        let init = service.handle(Request::Symbol {
+            name: "alpha".into(),
+            stale_ok: false,
+        });
+        assert_eq!(init.data()["symbols"].as_array().unwrap().len(), 1);
+
+        // Directory rename: old dir arrives as ("folder", true), new file as ("renamed/a.rs", false).
+        std::fs::rename(root.join("folder"), root.join("renamed")).unwrap();
+        service.refresh_files(&[("folder", true), ("renamed/a.rs", false)]);
+        assert!(
+            service.graph.is_some(),
+            "dir rename should expand descendants and sign cleanly"
+        );
+        let after_rename = service.handle(Request::Symbol {
+            name: "alpha".into(),
+            stale_ok: false,
+        });
+        let syms = after_rename.data()["symbols"].as_array().unwrap();
+        assert_eq!(syms.len(), 1);
+        assert_eq!(syms[0]["path"], "renamed/a.rs");
+
+        // Directory deletion: only ("renamed", true) delivered.
+        std::fs::remove_dir_all(root.join("renamed")).unwrap();
+        service.refresh_files(&[("renamed", true)]);
+        assert!(
+            service.graph.is_some(),
+            "dir deletion should expand descendants and sign cleanly"
+        );
+        let after_remove = service.handle(Request::Symbol {
+            name: "alpha".into(),
+            stale_ok: false,
+        });
+        assert_eq!(after_remove.data()["symbols"].as_array().unwrap().len(), 0);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn signed_watcher_repair_clears_graph_lag_for_writer_and_replica() {
+        let (_scratch, root) = tmpdir("clear-graph-lag-after-repair");
+        std::fs::create_dir(root.join("folder")).unwrap();
+        let a = root.join("folder/a.rs");
+        std::fs::write(&a, "pub fn alpha() {}\n").unwrap();
+        git(&root, &["init", "-q"]);
+        git(&root, &["add", "."]);
+        git(&root, &["commit", "-qm", "init"]);
+
+        let mut service = Service::open(&root).unwrap();
+        let init = service.handle(Request::Symbol {
+            name: "alpha".into(),
+            stale_ok: false,
+        });
+        assert!(init.ok, "{init:?}");
+        let db = service.graph_db_path();
+        drop(service);
+
+        let mut service = Service::open(&root).unwrap();
+        let mut replica = service.read_replica();
+        let backup = root.join("backup.db");
+        std::fs::rename(&db, &backup).unwrap();
+        std::fs::write(&db, "broken").unwrap();
+        std::fs::write(&a, "pub fn afteredit() {}\n").unwrap();
+        service.refresh_files(&[("folder/a.rs", false)]);
+        assert!(service.publication.read_or_recover().graph_lagging);
+
+        // Non-graph batch while lagging must NOT clear graph_lagging.
+        std::fs::write(root.join("README.md"), "# note\n").unwrap();
+        service.refresh_files(&[("README.md", false)]);
+        assert!(service.publication.read_or_recover().graph_lagging);
+        assert!(
+            replica
+                .read_answer(
+                    &Request::TargetsFacts {
+                        task: "afteredit".into(),
+                        limit: Some(5),
+                        relevance_only: true,
+                        stale_ok: true,
+                    },
+                    &|| None,
+                )
+                .is_none(),
+            "replica refuses to answer while graph_lagging"
+        );
+
+        // Restoring the DB and replaying the edit repairs and clears graph_lagging.
+        std::fs::rename(&backup, &db).unwrap();
+        service.refresh_files(&[("folder/a.rs", false)]);
+        assert!(!service.publication.read_or_recover().graph_lagging);
+
+        let sym = service.handle(Request::Symbol {
+            name: "afteredit".into(),
+            stale_ok: false,
+        });
+        assert_eq!(sym.data()["symbols"].as_array().unwrap().len(), 1);
+        let strict_facts = service.handle(Request::TargetsFacts {
+            task: "afteredit".into(),
+            limit: Some(5),
+            relevance_only: true,
+            stale_ok: false,
+        });
+        assert_eq!(
+            strict_facts.data()["status"],
+            "available",
+            "{strict_facts:?}"
+        );
+
+        let replica_facts = replica
+            .read_answer(
+                &Request::TargetsFacts {
+                    task: "afteredit".into(),
+                    limit: Some(5),
+                    relevance_only: true,
+                    stale_ok: true,
+                },
+                &|| None,
+            )
+            .expect("replica recovers once graph_lagging clears");
+        assert_eq!(
+            replica_facts.data()["status"],
+            "available",
+            "{replica_facts:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn stale_snapshot_reuse_expires_after_watcher_error_and_ttl() {
+        let (_scratch, root) = tmpdir("stale-snapshot-ttl-and-error");
+        std::fs::create_dir(root.join("vendor")).unwrap();
+        std::fs::write(root.join("vendor/x.txt"), "clean").unwrap();
+        std::fs::write(root.join("a.rs"), "pub fn alpha() {}\n").unwrap();
+        git(&root, &["init", "-q"]);
+        git(&root, &["add", "."]);
+        git(&root, &["commit", "-qm", "init"]);
+
+        let mut service = Service::open(&root).unwrap();
+        crate::daemon::Corpus::watch_ready(
+            &mut service,
+            &crate::daemon::WatchReport {
+                dirs: 1,
+                recursive: true,
+                elapsed: Duration::ZERO,
+                git_dir: true,
+            },
+        );
+        let initial = service.handle(Request::Status {});
+        assert_eq!(initial.snapshot.unwrap().dirty_count, Some(0));
+
+        // Repeated stale reads while watched must NOT advance sampled_at.
+        let orig_sampled = service
+            .published_snapshot
+            .read_or_recover()
+            .as_ref()
+            .unwrap()
+            .sampled_at;
+        let search_req = Request::Search {
+            pattern: "alpha".into(),
+            limit: Some(5),
+            json: true,
+            paths: None,
+            scope: None,
+            globs: Vec::new(),
+            types: Vec::new(),
+            offset: None,
+            stale_ok: true,
+        };
+        let _ = service.handle(search_req.clone());
+        assert_eq!(
+            service
+                .published_snapshot
+                .read_or_recover()
+                .as_ref()
+                .unwrap()
+                .sampled_at,
+            orig_sampled
+        );
+
+        // Watcher error disables PublishedSnapshot reuse and restores 1 s dirty TTL.
+        std::fs::write(root.join("vendor/x.txt"), "now changed").unwrap();
+        service.note_watcher_error("registration failed");
+        assert!(service.reusable_published_snapshot().is_none());
+
+        // Simulate 1.15 s elapsed since the dirty sample (controllable clock).
+        let expired = Instant::now() - SNAPSHOT_CACHE_TTL - Duration::from_millis(150);
+        if let Some((at, _)) = service.git_state.dirty.as_mut() {
+            *at = expired;
+        }
+        let after_error = service.handle(search_req);
+        assert_eq!(after_error.snapshot.unwrap().dirty_count, Some(1));
+
+        // Even while watched, an expired PublishedSnapshot sample (> WATCHED_REF_TTL)
+        // is not reused.
+        service.note_watch_ready(crate::daemon::WatchReport {
+            dirs: 1,
+            recursive: true,
+            elapsed: Duration::ZERO,
+            git_dir: true,
+        });
+        if let Some(published) = service.published_snapshot.write_or_recover().as_mut() {
+            published.sampled_at = Instant::now() - WATCHED_REF_TTL - Duration::from_secs(1);
+        }
+        assert!(service.reusable_published_snapshot().is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn explicit_status_keeps_short_dirty_ttl_while_retrieval_ops_keep_watched_ttl() {
+        let (_scratch, root) = tmpdir("explicit-status-short-dirty-ttl");
+        std::fs::create_dir(root.join("vendor")).unwrap();
+        std::fs::write(root.join("vendor/x.txt"), "clean").unwrap();
+        std::fs::write(root.join("a.rs"), "pub fn alpha() {}\n").unwrap();
+        git(&root, &["init", "-q"]);
+        git(&root, &["add", "."]);
+        git(&root, &["commit", "-qm", "init"]);
+
+        let mut service = Service::open(&root).unwrap();
+        crate::daemon::Corpus::watch_ready(
+            &mut service,
+            &crate::daemon::WatchReport {
+                dirs: 1,
+                recursive: true,
+                elapsed: Duration::ZERO,
+                git_dir: true,
+            },
+        );
+        let initial = service.handle(Request::Status {});
+        assert_eq!(initial.snapshot.unwrap().dirty_count, Some(0));
+
+        // Edit a tracked file under watcher-skipped vendor/ and age the cached
+        // dirty sample past SNAPSHOT_CACHE_TTL (1 s) but within WATCHED_REF_TTL (60 s).
+        std::fs::write(root.join("vendor/x.txt"), "now changed").unwrap();
+        let past_short_ttl = Instant::now() - SNAPSHOT_CACHE_TTL - Duration::from_millis(150);
+        if let Some((at, _)) = service.git_state.dirty.as_mut() {
+            *at = past_short_ttl;
+        }
+        if let Some(published) = service.published_snapshot.write_or_recover().as_mut() {
+            published.sampled_at = past_short_ttl;
+        }
+
+        // Retrieval ops keep WATCHED_REF_TTL (60 s) and avoid spawning git.
+        let lookups_before = service.git_state.lookups;
+        let search = service.handle(Request::Search {
+            pattern: "alpha".into(),
+            limit: Some(5),
+            json: true,
+            paths: None,
+            scope: None,
+            globs: Vec::new(),
+            types: Vec::new(),
+            offset: None,
+            stale_ok: false,
+        });
+        assert!(search.ok, "{search:?}");
+        assert_eq!(search.snapshot.unwrap().dirty_count, Some(0));
+        assert_eq!(service.git_state.lookups, lookups_before);
+
+        // Explicit `status` uses SNAPSHOT_CACHE_TTL (1 s) and sees the edit.
+        let status = service.handle(Request::Status {});
+        assert!(status.ok, "{status:?}");
+        assert_eq!(status.snapshot.unwrap().dirty_count, Some(1));
+        assert_eq!(service.git_state.lookups, lookups_before + 1);
         let _ = std::fs::remove_dir_all(&root);
     }
 }
