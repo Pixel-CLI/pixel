@@ -168,48 +168,30 @@ const CHANGE_STEMS: &[&str] = &[
     "rename", "remove", "delete", "deprecat", "impact", "caller", "depend", "refactor", "affect",
     "break", "blast",
 ];
-/// Words too common or purely query-framing to say what a concept search is about.
+/// Words too common to say what a concept search is about.
 const CONCEPT_STOPWORDS: &[&str] = &[
-    "about",
+    "about", "could", "does", "each", "every", "from", "have", "into", "make", "please", "should",
+    "that", "their", "then", "there", "these", "this", "those", "want", "what", "when", "where",
+    "which", "will", "with", "would",
+];
+/// Query-framing words stripped only from [`concept_phrase`] fallback queries
+/// (kept out of [`CONCEPT_STOPWORDS`] so `flow_destination` and `strong_reads`
+/// still see domain terms such as `definition` or `calls`).
+const CONCEPT_PHRASE_FRAMING_WORDS: &[&str] = &[
     "called",
     "calls",
-    "could",
     "define",
     "defined",
     "defines",
     "definition",
-    "does",
-    "each",
-    "every",
-    "from",
-    "have",
     "implement",
     "implemented",
     "implements",
-    "into",
     "located",
-    "make",
-    "please",
-    "should",
-    "that",
-    "their",
-    "then",
-    "there",
-    "these",
-    "this",
-    "those",
     "used",
     "uses",
     "using",
-    "want",
-    "what",
-    "when",
-    "where",
-    "which",
-    "will",
-    "with",
     "works",
-    "would",
 ];
 /// Extensions of files nobody answers a code question from.
 const GENERATED_EXTENSIONS: &[&str] = &["json", "lock"];
@@ -841,6 +823,7 @@ fn concept_phrase(typed: &str) -> Option<String> {
     {
         if word.chars().count() < MIN_CONCEPT_WORD_CHARS
             || CONCEPT_STOPWORDS.contains(&word.as_str())
+            || CONCEPT_PHRASE_FRAMING_WORDS.contains(&word.as_str())
             || seen.contains(&word)
         {
             continue;
@@ -5626,6 +5609,43 @@ mod tests {
                 "\nnext: pixel evaluate path --from 'a.ts#go_one#function' --to 'go_two'"
             ),
             "{text}"
+        );
+    }
+
+    #[test]
+    fn a_one_anchor_flow_prompt_should_keep_framing_words_as_flow_destination() {
+        let prompt = "How does parse_node reach definition?";
+        let plan = Plan::from_prompt(prompt).expect("prompt should plan");
+        assert_eq!(flow_destination(&plan).as_deref(), Some("definition"));
+
+        let mut fake = Fake::new();
+        fake.symbols = Ok(vec![symbol("a.rs", "parse_node")]);
+        fake.flow = Ok(Flow::Path {
+            hops: vec!["parse_node".into(), "resolve".into(), "definition".into()],
+            notes: Vec::new(),
+        });
+        let brief = chain(prompt, &fake, SECOND);
+        assert_eq!(brief.kind, Some(QuestionKind::Flow));
+        let calls = fake.calls();
+        let flow_call = calls.iter().find(|call| call.starts_with("flow ")).cloned();
+        assert!(
+            flow_call.as_deref().is_some_and(|entry| {
+                entry.starts_with("flow a.rs#parse_node#function -> definition (")
+                    && entry.ends_with("ms)")
+            }),
+            "{calls:?}"
+        );
+        assert!(
+            !calls.iter().any(|call| call.starts_with("callers ")),
+            "one-anchor flow prompt must evaluate path instead of falling back to who-calls: {calls:?}"
+        );
+        assert_eq!(
+            brief.flow.as_deref(),
+            Some("parse_node -> resolve -> definition")
+        );
+        assert_eq!(
+            brief.next.as_deref(),
+            Some("pixel evaluate path --from 'a.rs#parse_node#function' --to 'definition'")
         );
     }
 
