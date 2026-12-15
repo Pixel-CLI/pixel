@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.6] - 2026-12-15
+
+Pixel spends less time scanning files when you submit a prompt or ask which files a task touches.
+
+### Highlights
+
+- With a warm daemon, briefs reuse the tracked file list and still consider untracked files near the code you’re working on.
+- `scope-task` skips impossible spellings earlier and keeps symbol matches from checked-out submodules and generated RSpec groups.
+- If a symbol lookup misses, words like `defined` and `used` no longer pull unrelated filenames into the brief.
+
+### Fixed
+- **brief:** Speed up prompt submission with a warm daemon by sharing the tracked file list and searching the index. Check displayed overview declarations for stale files, keep untracked sibling files eligible, and preserve matches across clipped lines and paginated results. ([#1648](https://github.com/Pixel-CLI/pixel/pull/1648))
+- **brief:** After a symbol lookup misses, words such as `defined` and `used` no longer fill the concept fallback with unrelated filenames. History searches keep those words in identifiers such as `is_defined` and `last_used`. The filename scan borrows paths from SQLite and skips tokenization on ASCII substring misses. ([#1649](https://github.com/Pixel-CLI/pixel/pull/1649))
+- **daemon:** Warm retrieval reuses watched dirty snapshots while explicit state reports keep their short TTL. Replicas preserve the original sample time. Stale facts require a verified graph signature. Non-graph watcher batches skip graph updates after expanding removed directories. `status` caches counts using SQLite change tracking without disturbing other readers' locks. Failed activity scans are cached briefly. ([#1646](https://github.com/Pixel-CLI/pixel/pull/1646))
+- **graph, daemon:** Speed up symbol lookups for `scope-task` and brief relevance while keeping matches in checked-out submodules, empty Ruby scripts and generated RSpec groups. Relevance now counts a file even when the matching definition falls beyond the five symbols shown per target. ([#1647](https://github.com/Pixel-CLI/pixel/pull/1647))
+- **index:** Speed up case-insensitive searches in `scope-task` and recall by skipping index reads for spellings that cannot match. ([#1656](https://github.com/Pixel-CLI/pixel/pull/1656))
+
 ## [0.12.5] - 2026-12-15
 
 Pixel 0.12.5 cuts repeated file and Git work when preparing a brief. If a prompt still times out, the local report now shows how much of the deadline was left when probes started.
