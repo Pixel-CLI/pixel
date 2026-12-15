@@ -482,66 +482,71 @@ fn near_source_files(
     }
     let near = near_paths(ctx.brief);
     let mut top_dirs: HashSet<String> = HashSet::new();
-    let mut ancestor_dirs: HashSet<String> = HashSet::new();
     for path in near {
         let parts = relative_dir_parts(path);
-        let Some((&first, _)) = parts.split_first() else {
-            continue;
-        };
-        if first.starts_with('.') || parts.contains(&"..") {
-            continue;
-        }
-        top_dirs.insert(first.to_owned());
-        let mut prefix = String::new();
-        for part in parts {
-            if !prefix.is_empty() {
-                prefix.push('/');
-            }
-            prefix.push_str(part);
-            ancestor_dirs.insert(prefix.clone());
+        if let Some(&first) = parts.first()
+            && !first.starts_with('.')
+            && !parts.contains(&"..")
+        {
+            top_dirs.insert(first.to_owned());
         }
     }
     if top_dirs.is_empty() {
         return Some(Vec::new());
     }
     let root = ctx.root();
+    // A sibling directory shares the first component too. Ask Git only
+    // for the untracked additions under those literal roots, and reuse
+    // the brief's tracked listing. If Git fails, keep the scoped walk.
+    if files.len() > large_tree_files {
+        let mut args = vec![
+            "--literal-pathspecs",
+            "ls-files",
+            "--others",
+            "--exclude-standard",
+            "-z",
+            "--",
+        ];
+        args.extend(top_dirs.iter().map(String::as_str));
+        if let Some(others) = ctx.list_files(&args) {
+            let mut out = Vec::new();
+            for rel in files.iter().chain(&others) {
+                if ctx.timed_out() {
+                    return None;
+                }
+                if !rel
+                    .split_once('/')
+                    .is_some_and(|(first, _)| top_dirs.contains(first))
+                    || !is_source(rel)
+                    || !stems.contains(&file_stem(rel).to_lowercase())
+                    || rel.to_lowercase().contains("test")
+                    || has_hidden_component(rel)
+                    || !std::fs::symlink_metadata(root.join(rel)).is_ok_and(|meta| meta.is_file())
+                    || is_ignored_path(root, rel)
+                {
+                    continue;
+                }
+                out.push(rel.clone());
+            }
+            return Some(out);
+        }
+    }
     let mut globs = OverrideBuilder::new(root);
     globs.add("!.pixel").ok()?;
     for glob in SRC {
         globs.add(glob).ok()?;
     }
-    let large_tree = files.len() > large_tree_files;
-    let root_owned = root.to_path_buf();
-    let top_dirs_filter = top_dirs.clone();
-    let ancestor_dirs_filter = ancestor_dirs;
     let mut walk = WalkBuilder::new(root);
     walk.overrides(globs.build().ok()?)
         .sort_by_file_path(Path::cmp)
         .add_custom_ignore_filename(".rgignore")
         .filter_entry(move |entry| {
-            if entry.depth() == 0 {
-                return true;
-            }
-            let is_dir = entry.file_type().is_some_and(|kind| kind.is_dir());
-            if entry.depth() == 1 {
-                return is_dir
+            entry.depth() != 1
+                || (entry.file_type().is_some_and(|kind| kind.is_dir())
                     && entry
                         .file_name()
                         .to_str()
-                        .is_some_and(|name| top_dirs_filter.contains(name));
-            }
-            if !large_tree {
-                return true;
-            }
-            if !is_dir {
-                return true;
-            }
-            entry
-                .path()
-                .strip_prefix(&root_owned)
-                .ok()
-                .and_then(Path::to_str)
-                .is_some_and(|rel| ancestor_dirs_filter.contains(rel))
+                        .is_some_and(|name| top_dirs.contains(name)))
         });
     let mut out: BTreeSet<String> = BTreeSet::new();
     for entry in walk.build() {
@@ -556,35 +561,6 @@ fn near_source_files(
         }
         if let Some(rel) = entry.path().strip_prefix(root).ok().and_then(Path::to_str) {
             out.insert(rel.to_owned());
-        }
-    }
-    if large_tree {
-        for rel in files {
-            if ctx.timed_out() {
-                return None;
-            }
-            if !is_source(rel) || has_hidden_component(rel) {
-                continue;
-            }
-            let stem = file_stem(rel);
-            if !stems.contains(&stem.to_lowercase()) || rel.to_lowercase().contains("test") {
-                continue;
-            }
-            let Some(first) = relative_dir_parts(rel).first().copied() else {
-                continue;
-            };
-            if !top_dirs.contains(first) {
-                continue;
-            }
-            if !std::fs::symlink_metadata(root.join(rel))
-                .is_ok_and(|meta| meta.file_type().is_file())
-            {
-                continue;
-            }
-            if is_ignored_path(root, rel) {
-                continue;
-            }
-            out.insert(rel.clone());
         }
     }
     Some(out.into_iter().collect())

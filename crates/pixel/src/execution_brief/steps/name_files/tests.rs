@@ -617,3 +617,26 @@ fn untracked_filename_candidates_are_preserved_while_hidden_and_ignored_files_st
         }
     }
 }
+
+#[test]
+fn shared_top_directory_should_keep_untracked_siblings_on_large_trees() {
+    let dir = repo(&[
+        ("src/api/relay.rs", "fn relay() {}"),
+        (".rgignore", "src/aaa/\n"),
+    ]);
+    for name in ["aaa", "domain"] {
+        let sub = dir.path().join("src").join(name);
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("model.rs"), "pub struct Model;\n").unwrap();
+    }
+    let ctx = Ctx::new(
+        dir.path(),
+        "where is model",
+        "### src/api/relay.rs:1",
+        Instant::now() + Duration::from_secs(15),
+    );
+    assert_eq!(
+        headers(&run_with_threshold(&ctx, 0)),
+        ["### src/domain/model.rs:1-1 — file named 'model' (a word of the prompt)"]
+    );
+}

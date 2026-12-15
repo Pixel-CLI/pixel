@@ -152,6 +152,12 @@ impl Ctx<'_> {
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .to_owned();
+            // op_search clips each line independently of page truncation.
+            // A preview cannot establish a miss, attribute a definition or
+            // count overlapping terms. Let the bounded local reader decide.
+            if text.ends_with("…[truncated]") {
+                return None;
+            }
             out.push((path.to_owned(), line, text));
         }
         let truncated = data

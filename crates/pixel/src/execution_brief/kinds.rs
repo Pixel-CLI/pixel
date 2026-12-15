@@ -333,6 +333,15 @@ fn is_primary(path: &str) -> bool {
 /// the tests and auxiliary directories in one line each, and the entry
 /// points.
 pub(crate) fn map_lines(map: &RepoMap) -> Vec<String> {
+    let Ok(lines) = map_lines_with_paths(map, &mut |_| Ok::<_, std::convert::Infallible>(()));
+    lines
+}
+
+/// Visit exactly the file paths selected for display, including bare files.
+pub(super) fn map_lines_with_paths<E>(
+    map: &RepoMap,
+    visit: &mut impl FnMut(&str) -> Result<(), E>,
+) -> Result<Vec<String>, E> {
     let mut lines: Vec<String> = Vec::new();
     let langs: Vec<String> = languages(&map.files)
         .into_iter()
@@ -358,6 +367,7 @@ pub(crate) fn map_lines(map: &RepoMap) -> Vec<String> {
     if primary.len() <= SMALL_REPO_FILES {
         let mut bare: Vec<&str> = Vec::new();
         for file in &primary {
+            visit(&file.path)?;
             let tops = by_path.get(file.path.as_str()).cloned().unwrap_or_default();
             let shown: Vec<String> = faces(&tops, PER_SMALL_FILE).into_iter().map(face).collect();
             if shown.is_empty() {
@@ -405,7 +415,11 @@ pub(crate) fn map_lines(map: &RepoMap) -> Vec<String> {
             } else {
                 format!("{}/", area.prefix)
             };
-            let shown: Vec<String> = faces(&tops, PER_AREA).into_iter().map(face).collect();
+            let selected = faces(&tops, PER_AREA);
+            for top in &selected {
+                visit(&top.path)?;
+            }
+            let shown: Vec<String> = selected.into_iter().map(face).collect();
             lines.push(format!(
                 "{name} — {} files, {symbols} symbols, {lang}{}{}",
                 area.files.len(),
@@ -453,12 +467,15 @@ pub(crate) fn map_lines(map: &RepoMap) -> Vec<String> {
         .iter()
         .filter(|top| is_primary(&top.path))
         .take(MAX_MAINS)
-        .map(face)
-        .collect();
+        .map(|top| {
+            visit(&top.path)?;
+            Ok(face(top))
+        })
+        .collect::<Result<_, E>>()?;
     if !mains.is_empty() {
         lines.push(format!("entry points: {}", mains.join("; ")));
     }
-    lines
+    Ok(lines)
 }
 
 /// The headings (`#` to `###`) of a markdown or reStructuredText-free

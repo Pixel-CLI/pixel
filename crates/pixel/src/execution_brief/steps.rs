@@ -183,30 +183,33 @@ impl<'a> Ctx<'a> {
     /// when git cannot list them in time.
     pub(crate) fn files(&self) -> Option<&[String]> {
         self.tracked
-            .get_or_init(|| {
-                let left = self.deadline.saturating_duration_since(Instant::now());
-                if left.is_zero() {
-                    return None;
-                }
-                let git = GitRunner::with_options(
-                    self.root,
-                    GitOptions {
-                        timeout: Some(left),
-                        max_output_bytes: Some(FILE_LISTING_MAX_OUTPUT_BYTES),
-                    },
-                );
-                // `-z` lists a name as it is, not quoted; a name that is not
-                // UTF-8 cannot be a path of a brief block and is left out.
-                let out = git.run_isolated(&["ls-files", "-z"]).ok()?;
-                Some(
-                    out.split(|byte| *byte == 0)
-                        .filter_map(|name| std::str::from_utf8(name).ok())
-                        .filter(|name| !name.is_empty())
-                        .map(ToString::to_string)
-                        .collect(),
-                )
-            })
+            .get_or_init(|| self.list_files(&["ls-files", "-z"]))
             .as_deref()
+    }
+
+    /// Run a NUL-delimited listing within this step's time and output limits.
+    fn list_files(&self, args: &[&str]) -> Option<Vec<String>> {
+        let left = self.deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return None;
+        }
+        let git = GitRunner::with_options(
+            self.root,
+            GitOptions {
+                timeout: Some(left),
+                max_output_bytes: Some(FILE_LISTING_MAX_OUTPUT_BYTES),
+            },
+        );
+        // `-z` lists a name as it is, not quoted; a name that is not
+        // UTF-8 cannot be a path of a brief block and is left out.
+        let out = git.run_isolated(args).ok()?;
+        Some(
+            out.split(|byte| *byte == 0)
+                .filter_map(|name| std::str::from_utf8(name).ok())
+                .filter(|name| !name.is_empty())
+                .map(ToString::to_string)
+                .collect(),
+        )
     }
 
     /// The text of the tracked file `path`, lossily decoded. `None` when it is

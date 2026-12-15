@@ -58,18 +58,9 @@ const RELEVANCE_ALGORITHM_VERSION: u64 = 2;
 /// stored `blob_oid` on the daemon route.
 const REPO_MAP_FULL_VERIFY_FILES: usize = 256;
 
-/// Distinct top-symbol files verified when a repo map exceeds
-/// [`REPO_MAP_FULL_VERIFY_FILES`]: covers every entry point and area face
-/// `map_lines` can render without walking a huge working tree.
+/// Bound re-selection when removing stale files exposes more stale declarations.
+/// One full overview shows at most 30 areas × 4 faces plus 6 entry points.
 const REPO_MAP_SAMPLE_VERIFY_FILES: usize = 160;
-
-/// Largest areas verified in [`Live::verified_repo_map`] (matches `MAX_AREAS`
-/// in `kinds::map_lines`).
-const REPO_MAP_VERIFY_AREAS: usize = 30;
-
-/// Representative faces per area checked in [`Live::verified_repo_map`] when
-/// a repository exceeds [`REPO_MAP_FULL_VERIFY_FILES`].
-const REPO_MAP_FACES_PER_AREA: usize = 4;
 
 /// Where the facts come from, decided once per brief.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -229,71 +220,46 @@ impl Live {
         Ok(leads)
     }
 
-    fn verified_repo_map(&self, store: &GraphStore, mut map: RepoMap) -> Result<RepoMap, String> {
+    fn verified_repo_map(
+        &self,
+        store: &GraphStore,
+        mut map: RepoMap,
+        deadline: Instant,
+    ) -> Result<RepoMap, String> {
         if self.route != Route::Daemon || map.files.is_empty() {
             return Ok(map);
         }
-        let mut stale: HashSet<String> = HashSet::new();
-        if map.files.len() <= REPO_MAP_FULL_VERIFY_FILES {
-            for file in &map.files {
-                if !self.file_matches_graph(store, &file.path) {
-                    stale.insert(file.path.clone());
+        let full = map.files.len() <= REPO_MAP_FULL_VERIFY_FILES;
+        let mut checked = HashSet::new();
+        loop {
+            let mut stale = HashSet::new();
+            let mut verify = |path: &str| {
+                if Instant::now() >= deadline {
+                    return Err("out of time".to_owned());
                 }
-            }
-        } else {
-            let mut checked: HashSet<&str> = HashSet::new();
-            for main in &map.mains {
-                if checked.insert(main.path.as_str()) && !self.file_matches_graph(store, &main.path)
-                {
-                    stale.insert(main.path.clone());
-                }
-            }
-            let mut by_path: HashMap<&str, Vec<&super::kinds::TopSymbol>> = HashMap::new();
-            for top in &map.tops {
-                by_path.entry(top.path.as_str()).or_default().push(top);
-            }
-            let mut areas = super::kinds::split_areas(&map.files);
-            areas.sort_by(|a, b| {
-                b.files
-                    .len()
-                    .cmp(&a.files.len())
-                    .then_with(|| a.prefix.cmp(&b.prefix))
-            });
-            for area in areas.into_iter().take(REPO_MAP_VERIFY_AREAS) {
-                let area_tops: Vec<&super::kinds::TopSymbol> = area
-                    .files
-                    .iter()
-                    .flat_map(|&index| {
-                        by_path
-                            .get(map.files[index].path.as_str())
-                            .into_iter()
-                            .flatten()
-                            .copied()
-                    })
-                    .collect();
-                let mut verified_in_area = 0usize;
-                for top in super::kinds::faces(&area_tops, area_tops.len()) {
-                    if verified_in_area >= REPO_MAP_FACES_PER_AREA
-                        || checked.len() >= REPO_MAP_SAMPLE_VERIFY_FILES
-                    {
-                        break;
+                if checked.insert(path.to_owned()) {
+                    if !full && checked.len() > REPO_MAP_SAMPLE_VERIFY_FILES {
+                        return Err("the graph is stale".to_owned());
                     }
-                    if !checked.insert(top.path.as_str()) {
-                        if !stale.contains(&top.path) {
-                            verified_in_area += 1;
-                        }
-                        continue;
-                    }
-                    if self.file_matches_graph(store, &top.path) {
-                        verified_in_area += 1;
-                    } else {
-                        stale.insert(top.path.clone());
+                    if !self.file_matches_graph(store, path) {
+                        self.staleness.mark();
+                        stale.insert(path.to_owned());
                     }
                 }
+                Ok(())
+            };
+            if full {
+                for file in &map.files {
+                    verify(&file.path)?;
+                }
+            } else {
+                // Selection depends on scores and primary-file area boundaries.
+                // Re-run the renderer after removal to check any replacements.
+                super::kinds::map_lines_with_paths(&map, &mut verify)?;
             }
-        }
-        if !stale.is_empty() {
-            self.staleness.mark();
+            if stale.is_empty() {
+                return Ok(map);
+            }
             map.files.retain(|file| !stale.contains(&file.path));
             map.tops.retain(|top| !stale.contains(&top.path));
             map.mains.retain(|top| !stale.contains(&top.path));
@@ -301,8 +267,10 @@ impl Live {
             if map.files.is_empty() {
                 return Err("the graph is stale".into());
             }
+            if full {
+                return Ok(map);
+            }
         }
-        Ok(map)
     }
 
     /// The plain-word leads from the graph: the one this brief already opened,
@@ -951,7 +919,7 @@ impl Evidence for Live {
         }
         self.with_graph(|store| {
             let map = graph_reads::read_repo_map(store)?;
-            self.verified_repo_map(store, map)
+            self.verified_repo_map(store, map, deadline)
         })
     }
 
@@ -3382,5 +3350,47 @@ mod tests {
             "the graph is stale"
         );
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn large_overview_should_verify_ranked_declarations_and_their_replacements() {
+        let (_tmp, root) = scratch("large-overview");
+        let src = root.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        for n in 0..252 {
+            std::fs::write(
+                src.join(format!("a{n:03}.rs")),
+                format!("fn helper{n}() {{}}\n"),
+            )
+            .unwrap();
+        }
+        // Five public types outrank every helper. The fifth enters the rendered
+        // four only after the first stale declaration is removed.
+        for n in 0..5 {
+            std::fs::write(
+                src.join(format!("z{n}.rs")),
+                format!("pub struct Model{n};\n"),
+            )
+            .unwrap();
+        }
+        let dir = root.join(pixel_index::index::SHARD_DIR);
+        std::fs::create_dir_all(&dir).unwrap();
+        pixel_graph::build::build_graph(&root, &dir.join(pixel_daemon::api::GRAPH_DB_FILE))
+            .unwrap();
+        for n in [0, 4] {
+            std::fs::write(src.join(format!("z{n}.rs")), "pub struct Renamed;\n").unwrap();
+        }
+        let live = Live::new(&root, Route::Daemon);
+        let map = live.repo_map(Instant::now() + WINDOW).unwrap();
+        let shown = super::super::kinds::map_lines(&map).join("\n");
+        assert!(
+            !shown.contains("Model0") && !shown.contains("Model4"),
+            "{shown}"
+        );
+        assert!(
+            shown.contains("Model1") && shown.contains("helper0"),
+            "{shown}"
+        );
+        assert!(live.staleness.line().is_some());
     }
 }

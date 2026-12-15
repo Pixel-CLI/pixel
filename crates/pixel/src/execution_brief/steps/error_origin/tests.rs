@@ -1282,3 +1282,22 @@ const MESSAGE_FIXTURE_FILES: &[(&str, &str)] = DESCRIBED_BEATS_MANUAL.files;
 fn run_ctx(ctx: &Ctx) -> String {
     (STEP.run)(ctx)
 }
+
+#[test]
+fn locate_should_keep_a_match_beyond_the_daemon_line_preview() {
+    let prefix = format!("let msg = \"{}", "x".repeat(4300));
+    let dir = repo(&[(
+        "src/wide.rs",
+        &format!("fn f() {{\n{prefix} missing invoice payment\";\n}}\n"),
+    )]);
+    let _daemon = FakeGraph::serve(
+        dir.path(),
+        move |_| json!({"matches":[{"path":"src/wide.rs", "line":2, "text":format!("{}…[truncated]", &prefix[..4096])}], "truncated":false}),
+    );
+    with_ctx(dir.path(), "", |ctx| {
+        assert_eq!(
+            locate(&mut Walk::new(ctx), "missing invoice payment"),
+            Some(Some(("src/wide.rs".to_owned(), 2)))
+        );
+    });
+}

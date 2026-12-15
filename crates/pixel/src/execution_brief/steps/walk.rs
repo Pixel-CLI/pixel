@@ -62,14 +62,6 @@ fn ext_globs(exts: &[&str]) -> Vec<String> {
 const DAEMON_COUNT_CAP: usize = 500;
 /// Page size when `count_ci` counts one needle across daemon pages.
 const DAEMON_COUNT_PAGE: usize = 1_000;
-/// Per-needle ceiling in `count_ci`: once a ubiquitous term reaches this many
-/// matches while still truncated, its frequency is already well above every
-/// rare term and further paging would spend hook budget without changing rank.
-const DAEMON_COUNT_NEEDLE_CAP: usize = 2_000;
-/// Maximum daemon pages fetched for one needle in `count_ci` (guards against
-/// repeated 64 KiB byte-capped pages of long lines for a ubiquitous term).
-const DAEMON_COUNT_MAX_PAGES: usize = 8;
-
 /// Page size when a filtered regex search fetches candidate lines from the
 /// warm daemon before applying a caller predicate.
 const DAEMON_FILTERED_CAP: usize = 400;
@@ -339,14 +331,16 @@ impl<'a, 'b> Walk<'a, 'b> {
         let pattern = format!("(?i){}", regex::escape(needle));
         let mut total = 0_usize;
         let mut offset = 0_usize;
-        let mut pages = 0_usize;
         loop {
             if self.ctx.timed_out() {
                 return DaemonOutcome::TimedOut;
             }
-            let remaining = DAEMON_COUNT_NEEDLE_CAP.saturating_sub(total).max(1);
-            let fetch = remaining.min(DAEMON_COUNT_PAGE);
-            let Some(page) = self.ctx.search_page(&pattern, globs, fetch, offset) else {
+            // A byte-limited page can contain very few rows. Only an exhausted
+            // search gives an exact frequency for seed selection and IDF.
+            let Some(page) = self
+                .ctx
+                .search_page(&pattern, globs, DAEMON_COUNT_PAGE, offset)
+            else {
                 return if self.ctx.timed_out() {
                     DaemonOutcome::TimedOut
                 } else {
@@ -354,12 +348,8 @@ impl<'a, 'b> Walk<'a, 'b> {
                 };
             };
             total += page.matches.len();
-            pages += 1;
             if !page.truncated {
                 return DaemonOutcome::Done(total);
-            }
-            if total >= DAEMON_COUNT_NEEDLE_CAP || pages >= DAEMON_COUNT_MAX_PAGES {
-                return DaemonOutcome::Done(total.max(DAEMON_COUNT_NEEDLE_CAP));
             }
             if self.ctx.timed_out() {
                 return DaemonOutcome::TimedOut;
@@ -803,5 +793,41 @@ mod tests {
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].path, "z.rs");
         assert_eq!(daemon.requests().len(), 1);
+    }
+
+    #[test]
+    fn byte_capped_pages_should_not_reverse_term_rarity() {
+        let dir = tempfile::tempdir().unwrap();
+        let long = format!("pearword {}\n", "x".repeat(3890));
+        std::fs::write(
+            dir.path().join("a.rs"),
+            long.repeat(150) + &"mangoword\n".repeat(200),
+        )
+        .unwrap();
+        let _daemon = FakeGraph::serve(dir.path(), move |req| {
+            let offset = req["offset"].as_u64().unwrap_or_default() as usize;
+            let mango = req["pattern"] == "(?i)mangoword";
+            let (total, size, text) = if mango {
+                (200, 200, "mangoword")
+            } else {
+                (150, 16, long.trim_end())
+            };
+            let end = total.min(offset + size);
+            let rows: Vec<_> = (offset..end)
+                .map(|i| json!({"path":"a.rs","line":i+1,"text":text}))
+                .collect();
+            json!({"matches": rows, "truncated": end < total, "next_offset": end})
+        });
+        let ctx = Ctx::new(
+            dir.path(),
+            "p",
+            "b",
+            Instant::now() + Duration::from_secs(15),
+        );
+        let words = ["pearword", "mangoword"].map(str::to_owned);
+        assert_eq!(
+            Walk::new(&ctx).count_ci(&[".rs"], &words),
+            Some(vec![150, 200])
+        );
     }
 }
