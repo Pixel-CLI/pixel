@@ -1186,6 +1186,72 @@ impl IndexSet {
         self.search_page_in(pattern, offset, limit, None)
     }
 
+    /// Candidate file paths that may contain any of `words` (case-insensitively),
+    /// resolved from the shard and overlay gram posting lists (no source-file
+    /// reads).
+    ///
+    /// Returns `None` when any word cannot be narrowed by grams (e.g. shorter
+    /// than the minimum gram length), signalling the caller to fall back to an
+    /// unnarrowed scan. Every indexed file containing any word as a
+    /// case-insensitive substring is guaranteed to appear in `Some(paths)`.
+    pub fn candidate_paths_for_words(&self, words: &[String]) -> Option<Vec<String>> {
+        let mut minimal: Vec<String> = words
+            .iter()
+            .filter(|w| !w.is_empty())
+            .map(|w| w.to_ascii_lowercase())
+            .collect();
+        minimal.sort_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.cmp(b)));
+        minimal.dedup();
+        if minimal.is_empty() {
+            return Some(Vec::new());
+        }
+        // Any word that contains an already-kept shorter word as a substring
+        // matches a subset of the shorter word's files and can be omitted from
+        // the OR without losing soundness (e.g. "batches" when "batch" is kept).
+        let mut pruned: Vec<String> = Vec::with_capacity(minimal.len());
+        for word in minimal {
+            if !pruned.iter().any(|shorter| word.contains(shorter.as_str())) {
+                pruned.push(word);
+            }
+        }
+        let mut branches = Vec::with_capacity(pruned.len());
+        for word in &pruned {
+            let pattern = format!("(?i){}", regex_syntax::escape(word));
+            let query = plan_pattern(&pattern, self.extractor.as_ref()).ok()?;
+            if matches!(query, GramQuery::All) {
+                return None;
+            }
+            branches.push(query);
+        }
+        let query = match branches.len() {
+            0 => return Some(Vec::new()),
+            1 => branches.pop().unwrap(),
+            _ => GramQuery::Or(branches),
+        };
+        let mut paths: BTreeSet<String> = BTreeSet::new();
+        for id in resolve_query(&query, self.base.file_count(), &|h| self.base.postings(h)) {
+            if let Some(p) = self.base.path_of(id)
+                && !self.delta_tombstones.contains(p)
+                && !self.overlay.tombstones.contains(p)
+            {
+                paths.insert(p.to_string());
+            }
+        }
+        if let Some(delta) = &self.delta {
+            for id in resolve_query(&query, delta.file_count(), &|h| delta.postings(h)) {
+                if let Some(p) = delta.path_of(id)
+                    && !self.overlay.tombstones.contains(p)
+                {
+                    paths.insert(p.to_string());
+                }
+            }
+        }
+        for p in self.overlay.matching_files(&query) {
+            paths.insert(p.to_string());
+        }
+        Some(paths.into_iter().collect())
+    }
+
     /// `search_page` restricted to repo-relative path prefixes (component-wise,
     /// so `src/foo` never matches `src/foobar`). `None`/empty = whole repo.
     /// Filtering happens before verification and before the row limit, so
@@ -3186,5 +3252,40 @@ mod tests {
         dirs.sort_unstable();
         assert_eq!(dirs, ["", "a", "a/b"]);
         assert_eq!(admitted.files.len(), 3);
+    }
+
+    #[test]
+    fn candidate_paths_for_words_narrows_case_insensitively_and_handles_short_words() {
+        let _cache = IsolatedCache::new("candidate-paths");
+        let dir_guard = scratch("candidate-paths");
+        let dir = dir_guard.path().to_path_buf();
+        std::fs::write(dir.join("alpha.rs"), "pub struct BatchReader {}\n").unwrap();
+        std::fs::write(dir.join("beta.rs"), "pub fn unrelated_work() {}\n").unwrap();
+        std::fs::write(dir.join("gamma.rs"), "const QUOTA_LIMIT: usize = 4;\n").unwrap();
+        git(&dir, &["init", "-q"]);
+        git(&dir, &["add", "."]);
+        git(&dir, &["commit", "-qm", "init"]);
+
+        let mut set =
+            IndexSet::open_or_build(&dir, Box::new(crate::TrigramExtractor)).expect("open");
+        assert_eq!(set.candidate_paths_for_words(&[]), Some(Vec::new()));
+        assert_eq!(
+            set.candidate_paths_for_words(&["ab".into()]),
+            None,
+            "a 2-byte word cannot narrow trigrams"
+        );
+        let hits = set
+            .candidate_paths_for_words(&["batch".into(), "batches".into(), "quota".into()])
+            .expect("3+ char words narrow");
+        assert_eq!(hits, vec!["alpha.rs".to_string(), "gamma.rs".to_string()]);
+
+        // Overlay edits and removals stay coherent with the candidate list.
+        std::fs::write(dir.join("beta.rs"), "pub fn batch_flush() {}\n").unwrap();
+        set.refresh_files(&[("beta.rs", false), ("alpha.rs", true)]);
+        let after = set
+            .candidate_paths_for_words(&["batch".into()])
+            .expect("narrow");
+        assert_eq!(after, vec!["beta.rs".to_string()]);
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
