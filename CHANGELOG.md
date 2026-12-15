@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.5] - 2026-12-15
+
+Pixel 0.12.5 cuts repeated file and Git work when preparing a brief. If a prompt still times out, the local report now shows how much of the deadline was left when probes started.
+
+### Highlights
+
+- Run `pixel report --share` to compare retrieval timings, available probe time and individual probe outcomes. The command prints aggregate data locally.
+- Short follow-ups such as “Next steps?” now reach the agent without a new code search. Adding a file or a task keeps the usual lookup.
+- With `PIXEL_BRIEF_COMPACT=1`, history answers can keep commit IDs and dates when no file pointer fits.
+
+### Added
+- **report:** Expose retrieval timing distributions, remaining probe budget and probe outcomes in `pixel report --share`. ([#1642](https://github.com/Pixel-CLI/pixel/pull/1642))
+
+### Changed
+- **brief:** History probes now ask Git to abbreviate only the highest-ranked commit IDs. This leaves more of the prompt deadline for evidence on repositories with large object stores. ([#1635](https://github.com/Pixel-CLI/pixel/pull/1635))
+- **brief:** The name-files probe reuses its definition scan to skip a second read of files that cannot reference a requested module. Tracked files omitted by the first walk remain searchable. ([#1636](https://github.com/Pixel-CLI/pixel/pull/1636))
+- **brief:** The error-origin probe counts search terms together so it can rank described messages without walking the source tree again for each word. ([#1637](https://github.com/Pixel-CLI/pixel/pull/1637))
+
+### Fixed
+- **brief:** Pixel skips standalone conversational follow-ups such as “Next steps ?” and “Et maintenant ?” before starting retrieval. A prompt that adds a file, symbol or task still goes through the normal checks. ([#1640](https://github.com/Pixel-CLI/pixel/pull/1640))
+- **brief:** Keep dated commit references when an opt-in compact history brief would otherwise be empty. ([#1643](https://github.com/Pixel-CLI/pixel/pull/1643))
+
 ## [0.12.4] - 2026-12-14
 
 Pixel 0.12.4 helps agents find code in large repositories and reports how much context its hooks produce. After upgrading, allow time for the first graph refresh to rebuild existing graphs.
