@@ -692,39 +692,110 @@ fn finish(
 /// candidate set. A synthetic candidate carries line `0` and an explicit
 /// reason so consumers cannot mistake filename evidence for extracted source
 /// text.
+/// Query-framing English words that must not trigger synthetic filename
+/// matches in [`weak_filename_matches`] (otherwise prompts like "where is X
+/// defined and used in Y" match `create-user-defined-function.ts` and
+/// `last_used_db.go` and exhaust `FILENAME_CANDIDATE_CAP` before reaching Y).
+const FILENAME_STOPWORDS: &[&str] = &[
+    "about",
+    "called",
+    "calls",
+    "could",
+    "define",
+    "defined",
+    "defines",
+    "definition",
+    "does",
+    "each",
+    "every",
+    "from",
+    "have",
+    "implement",
+    "implemented",
+    "implements",
+    "into",
+    "located",
+    "make",
+    "please",
+    "should",
+    "that",
+    "their",
+    "then",
+    "there",
+    "these",
+    "this",
+    "those",
+    "used",
+    "uses",
+    "using",
+    "want",
+    "what",
+    "when",
+    "where",
+    "which",
+    "will",
+    "with",
+    "works",
+    "would",
+];
+
+fn contains_ascii_ci(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    haystack
+        .windows(needle.len())
+        .any(|window| window.eq_ignore_ascii_case(needle))
+}
+
 fn weak_filename_matches<'a>(
     store: &GraphStore,
     phrase: &str,
     current: impl IntoIterator<Item = &'a ConceptMatch>,
 ) -> Result<(Vec<(u64, ConceptMatch)>, bool), StoreError> {
-    let qwords = concept_words(&normalize(phrase));
-    if qwords.len() < 2 {
+    let raw_qwords = concept_words(&normalize(phrase));
+    if raw_qwords.len() < 2 {
         return Ok((Vec::new(), false));
     }
 
     let current: Vec<&ConceptMatch> = current.into_iter().collect();
     if current
         .iter()
-        .any(|m| 2 * match_word_count(&m.norm, &qwords) > qwords.len())
+        .any(|m| 2 * match_word_count(&m.norm, &raw_qwords) > raw_qwords.len())
     {
+        return Ok((Vec::new(), false));
+    }
+    let qwords: Vec<String> = raw_qwords
+        .iter()
+        .filter(|word| !FILENAME_STOPWORDS.contains(&word.as_str()))
+        .cloned()
+        .collect();
+    if qwords.is_empty() {
         return Ok((Vec::new(), false));
     }
     let mut matches = Vec::new();
     // The unique path index already orders UTF-8 bytes like Rust's str.
-    // Stream its (rowid, path) pairs so the candidate cap can stop the scan.
+    // Stream its (rowid, path) pairs zero-copy so non-matching rows allocate
+    // nothing and the candidate cap stops the scan early.
     let mut statement = store
         .conn()
         .prepare("SELECT id, path FROM files ORDER BY path")?;
     let mut rows = statement.query([])?;
     while let Some(row) = rows.next()? {
-        let path: String = row.get(1)?;
-        let stem = path
+        let path_ref = row.get_ref(1)?.as_str().map_err(rusqlite::Error::from)?;
+        let stem = path_ref
             .rsplit('/')
             .next()
-            .unwrap_or(&path)
+            .unwrap_or(path_ref)
             .split('.')
             .next()
             .unwrap_or_default();
+        if !qwords
+            .iter()
+            .any(|word| contains_ascii_ci(stem.as_bytes(), word.as_bytes()))
+        {
+            continue;
+        }
         let components = symbol_words(stem);
         let overlap: Vec<&str> = qwords
             .iter()
@@ -735,7 +806,7 @@ fn weak_filename_matches<'a>(
             continue;
         }
         let score = (SCORE_OVERLAP_BASE
-            + overlap.len() as f64 / qwords.len() as f64 * SCORE_OVERLAP_SPAN
+            + overlap.len() as f64 / raw_qwords.len() as f64 * SCORE_OVERLAP_SPAN
             + FILENAME_COMPONENT_BONUS)
             .min(SCORE_SUBSTRING);
         let id = u64::MAX - row.get::<_, i64>(0)? as u64;
@@ -747,7 +818,7 @@ fn weak_filename_matches<'a>(
                 kind: ConceptKind::String,
                 raw: format!("filename: {stem}"),
                 norm: stem.to_owned(),
-                path,
+                path: path_ref.to_owned(),
                 detail: String::new(),
                 owner: None,
                 symbol_kind: None,
@@ -2346,5 +2417,52 @@ mod tests {
         );
         let unrelated = row(ConceptKind::Route, &normalize("/api/users"));
         assert_eq!(match_reasons(&unrelated, "checkout"), vec!["kind route"]);
+    }
+
+    #[test]
+    fn weak_filename_fallback_ignores_query_framing_stopwords() {
+        let mut store = store();
+        // >FILENAME_CANDIDATE_CAP early-alphabetical decoys matching "defined"
+        // or "used" must not trigger filename hits or exhaust the cap before
+        // reaching the real target under z/.
+        for i in 0..=FILENAME_CANDIDATE_CAP {
+            add_file(
+                &mut store,
+                &format!("a/actions/create-user-defined-{i:04}.ts"),
+            );
+            add_file(&mut store, &format!("a/checks/last_used_{i:04}.go"));
+        }
+        let target = add_file(&mut store, "z/services/relay_policy.rs");
+        store
+            .insert_concept(
+                target,
+                ConceptKind::String,
+                "relay startup",
+                "relay startup",
+                "",
+                1,
+                1,
+                None,
+            )
+            .unwrap();
+
+        let out = resolve(
+            &store,
+            "missingpolicy defined used relay policy",
+            &ResolveOptions {
+                limit: 5,
+                ..ResolveOptions::default()
+            },
+        )
+        .unwrap();
+
+        assert_eq!(out.matches[0].path, "z/services/relay_policy.rs", "{out:?}");
+        assert!(
+            out.matches
+                .iter()
+                .all(|m| !m.path.contains("create-user-defined") && !m.path.contains("last_used")),
+            "query-framing stopwords must never produce filename matches: {:?}",
+            out.matches
+        );
     }
 }

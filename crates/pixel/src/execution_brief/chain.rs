@@ -168,11 +168,48 @@ const CHANGE_STEMS: &[&str] = &[
     "rename", "remove", "delete", "deprecat", "impact", "caller", "depend", "refactor", "affect",
     "break", "blast",
 ];
-/// Words too common to say what a concept search is about.
+/// Words too common or purely query-framing to say what a concept search is about.
 const CONCEPT_STOPWORDS: &[&str] = &[
-    "about", "could", "does", "each", "every", "from", "have", "into", "make", "please", "should",
-    "that", "their", "then", "there", "these", "this", "those", "want", "what", "when", "where",
-    "which", "will", "with", "would",
+    "about",
+    "called",
+    "calls",
+    "could",
+    "define",
+    "defined",
+    "defines",
+    "definition",
+    "does",
+    "each",
+    "every",
+    "from",
+    "have",
+    "implement",
+    "implemented",
+    "implements",
+    "into",
+    "located",
+    "make",
+    "please",
+    "should",
+    "that",
+    "their",
+    "then",
+    "there",
+    "these",
+    "this",
+    "those",
+    "used",
+    "uses",
+    "using",
+    "want",
+    "what",
+    "when",
+    "where",
+    "which",
+    "will",
+    "with",
+    "works",
+    "would",
 ];
 /// Extensions of files nobody answers a code question from.
 const GENERATED_EXTENSIONS: &[&str] = &["json", "lock"];
@@ -4845,6 +4882,12 @@ mod tests {
         assert!(!phrase.ends_with(' '), "{phrase}");
         assert!(phrase.starts_with("find"), "{phrase}");
         assert_eq!(concept_phrase("it is a to do"), None);
+        // Query-framing verbs like "defined" and "used" must not ride into the
+        // concept fallback phrase and match unrelated filenames.
+        assert_eq!(
+            concept_phrase("Where is MissingPolicy defined and used in relay?"),
+            Some("missingpolicy relay".to_string())
+        );
     }
 
     #[test]

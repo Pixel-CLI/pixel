@@ -1,0 +1,1 @@
+**brief:** Filter query-framing verbs (`defined`, `used`, `called`, `implemented`, …) from `concept_phrase` and `concept_resolve::weak_filename_matches` and stream non-matching paths zero-copy so unrelated filenames matching framing words no longer pollute concept fallbacks or exhaust `FILENAME_CANDIDATE_CAP`.
