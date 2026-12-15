@@ -25,6 +25,7 @@
 //! (`docs/bench/brief-gate.md`, "Plain-word leads without the meaning search").
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::LazyLock;
 use std::time::Instant;
 
 use mvp_model::{sub_words, terms};
@@ -90,10 +91,20 @@ pub(crate) fn leads(
     Ok(rank(&files, &wanted, limit))
 }
 
+// Strip only the question frame before stemming. Otherwise "define" matches
+// user_defined and "files" matches file_cache even with no shared subject.
+static DEFINITION_QUESTION: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(r"(?i)^\s*(?:which|what)\s+files?\s+defines?\s+")
+        .expect("literal definition question pattern")
+});
+
 /// The prompt's distinct terms, in order.
 fn prompt_terms(typed: &str) -> Vec<String> {
     let mut seen = HashSet::new();
-    terms(typed)
+    let subject = DEFINITION_QUESTION
+        .find(typed)
+        .map_or(typed, |m| &typed[m.end()..]);
+    terms(subject)
         .into_iter()
         .filter(|term| seen.insert(term.clone()))
         .collect()
@@ -399,6 +410,29 @@ mod tests {
         for value in [Some("0"), Some("false"), Some("off")] {
             assert!(!enabled(value), "{value:?}");
         }
+    }
+
+    #[test]
+    fn a_definition_question_should_rank_the_subject_and_keep_explicit_identifiers() {
+        let files = [
+            file("billing.go", vec![symbol("PaymentGatewayAdapter", "", 2)]),
+            file("user_defined.go", vec![]),
+            file("file_cache.go", vec![]),
+        ];
+        for question in [
+            "Which files define the payment gateway adapter?",
+            "What file defines PaymentGatewayAdapter?",
+        ] {
+            let leads = rank(&files, &prompt_terms(question), 8);
+            assert_eq!(paths(&leads), ["billing.go"]);
+            assert_eq!(leads[0].start_line, 2);
+        }
+        let wanted = prompt_terms("Which files define a user_defined field?");
+        assert_eq!(paths(&rank(&files, &wanted, 8)), ["user_defined.go"]);
+        assert_eq!(
+            prompt_terms("define file cache"),
+            terms("define file cache")
+        );
     }
 
     #[test]
