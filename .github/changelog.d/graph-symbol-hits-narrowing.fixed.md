@@ -1,0 +1,1 @@
+**graph, daemon:** Speed up symbol lookups for `scope-task` and brief relevance while keeping matches in checked-out submodules, empty Ruby scripts and generated RSpec groups. Relevance now counts a file even when the matching definition falls beyond the five symbols shown per target.

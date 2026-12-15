@@ -53,6 +53,29 @@ pub(super) struct Walk<'a, 'b> {
     lines: HashMap<String, Rc<Vec<String>>>,
 }
 
+/// Map extension suffixes (`.rs`, `.py`) to `Request::Search` globs (`*.rs`).
+fn ext_globs(exts: &[&str]) -> Vec<String> {
+    exts.iter().map(|ext| format!("*{ext}")).collect()
+}
+
+/// Initial page size when `count_ci` tries a single combined daemon query.
+const DAEMON_COUNT_CAP: usize = 500;
+/// Page size when `count_ci` counts one needle across daemon pages.
+const DAEMON_COUNT_PAGE: usize = 1_000;
+/// Page size when a filtered regex search fetches candidate lines from the
+/// warm daemon before applying a caller predicate.
+const DAEMON_FILTERED_CAP: usize = 400;
+
+/// Result of querying the warm daemon for a search operation.
+enum DaemonOutcome<T> {
+    /// Complete answer within the requested limit or exhausted search.
+    Done(T),
+    /// The step deadline expired before the search completed.
+    TimedOut,
+    /// No daemon answered or pagination could not advance; run local walk.
+    Fallback,
+}
+
 impl<'a, 'b> Walk<'a, 'b> {
     pub(super) fn new(ctx: &'a Ctx<'b>) -> Self {
         Self {
@@ -179,6 +202,258 @@ impl<'a, 'b> Walk<'a, 'b> {
         Some(hits)
     }
 
+    fn daemon_grep_regex(
+        &self,
+        limit: usize,
+        pattern: &str,
+        globs: &[String],
+        matches: &dyn Fn(&str, &str) -> bool,
+    ) -> DaemonOutcome<Vec<Hit>> {
+        let mut fetch = limit.saturating_mul(16).clamp(1, DAEMON_FILTERED_CAP);
+        let mut hits = Vec::new();
+        let mut offset = 0;
+        loop {
+            if self.ctx.timed_out() {
+                return DaemonOutcome::TimedOut;
+            }
+            let Some(page) = self.ctx.search_page(pattern, globs, fetch, offset) else {
+                return if self.ctx.timed_out() {
+                    DaemonOutcome::TimedOut
+                } else {
+                    DaemonOutcome::Fallback
+                };
+            };
+            for (path, line, text) in page.matches {
+                if matches(&path, &text) {
+                    hits.push(Hit { path, line, text });
+                    if hits.len() >= limit {
+                        return DaemonOutcome::Done(hits);
+                    }
+                }
+            }
+            if !page.truncated {
+                return DaemonOutcome::Done(hits);
+            }
+            if self.ctx.timed_out() {
+                return DaemonOutcome::TimedOut;
+            }
+            let Some(next) = page.next_offset.filter(|&next| next > offset) else {
+                return DaemonOutcome::Fallback;
+            };
+            offset = next;
+            fetch = fetch.saturating_mul(2).min(DAEMON_FILTERED_CAP);
+        }
+    }
+
+    fn daemon_files_matching_regex(
+        &self,
+        limit: usize,
+        pattern: &str,
+        globs: &[String],
+        matches: &dyn Fn(&str) -> bool,
+    ) -> DaemonOutcome<Vec<String>> {
+        let mut fetch = limit.saturating_mul(4).clamp(1, DAEMON_FILTERED_CAP);
+        let mut found = Vec::new();
+        let mut offset = 0;
+        loop {
+            if self.ctx.timed_out() {
+                return DaemonOutcome::TimedOut;
+            }
+            let Some(page) = self.ctx.search_page(pattern, globs, fetch, offset) else {
+                return if self.ctx.timed_out() {
+                    DaemonOutcome::TimedOut
+                } else {
+                    DaemonOutcome::Fallback
+                };
+            };
+            for (path, _, text) in page.matches {
+                if matches(&text) && !found.contains(&path) {
+                    found.push(path);
+                    if found.len() >= limit {
+                        return DaemonOutcome::Done(found);
+                    }
+                }
+            }
+            if !page.truncated {
+                return DaemonOutcome::Done(found);
+            }
+            if self.ctx.timed_out() {
+                return DaemonOutcome::TimedOut;
+            }
+            let Some(next) = page.next_offset.filter(|&next| next > offset) else {
+                return DaemonOutcome::Fallback;
+            };
+            offset = next;
+            fetch = fetch.saturating_mul(2).min(DAEMON_FILTERED_CAP);
+        }
+    }
+
+    fn daemon_grep_ci(
+        &self,
+        limit: usize,
+        pattern: &str,
+        globs: &[String],
+    ) -> DaemonOutcome<Vec<Hit>> {
+        let mut hits = Vec::new();
+        let mut offset = 0;
+        loop {
+            if self.ctx.timed_out() {
+                return DaemonOutcome::TimedOut;
+            }
+            let remaining = limit - hits.len();
+            let Some(page) = self.ctx.search_page(pattern, globs, remaining, offset) else {
+                return if self.ctx.timed_out() {
+                    DaemonOutcome::TimedOut
+                } else {
+                    DaemonOutcome::Fallback
+                };
+            };
+            for (path, line, text) in page.matches {
+                hits.push(Hit { path, line, text });
+                if hits.len() >= limit {
+                    return DaemonOutcome::Done(hits);
+                }
+            }
+            if !page.truncated {
+                return DaemonOutcome::Done(hits);
+            }
+            if self.ctx.timed_out() {
+                return DaemonOutcome::TimedOut;
+            }
+            let Some(next) = page.next_offset.filter(|&next| next > offset) else {
+                return DaemonOutcome::Fallback;
+            };
+            offset = next;
+        }
+    }
+
+    fn daemon_count_needle(&self, needle: &str, globs: &[String]) -> DaemonOutcome<usize> {
+        let pattern = format!("(?i){}", regex::escape(needle));
+        let mut total = 0_usize;
+        let mut offset = 0_usize;
+        loop {
+            if self.ctx.timed_out() {
+                return DaemonOutcome::TimedOut;
+            }
+            // A byte-limited page can contain very few rows. Only an exhausted
+            // search gives an exact frequency for seed selection and IDF.
+            let Some(page) = self
+                .ctx
+                .search_page(&pattern, globs, DAEMON_COUNT_PAGE, offset)
+            else {
+                return if self.ctx.timed_out() {
+                    DaemonOutcome::TimedOut
+                } else {
+                    DaemonOutcome::Fallback
+                };
+            };
+            total += page.matches.len();
+            if !page.truncated {
+                return DaemonOutcome::Done(total);
+            }
+            if self.ctx.timed_out() {
+                return DaemonOutcome::TimedOut;
+            }
+            let Some(next) = page.next_offset.filter(|&next| next > offset) else {
+                return DaemonOutcome::Fallback;
+            };
+            offset = next;
+        }
+    }
+
+    fn daemon_count_ci(
+        &self,
+        needles: &[String],
+        alternatives: &[String],
+        globs: &[String],
+    ) -> DaemonOutcome<Vec<usize>> {
+        // Fast path: when every match across all needles fits in one untruncated
+        // page (neither row-limited nor 64 KiB byte-capped), one RPC is exact.
+        // If that combined page truncates, a common term could crowd out a rare
+        // term, so re-query each needle individually.
+        if needles.len() > 1 {
+            if self.ctx.timed_out() {
+                return DaemonOutcome::TimedOut;
+            }
+            let pattern = format!("(?i)({})", alternatives.join("|"));
+            let Some(page) = self.ctx.search_page(&pattern, globs, DAEMON_COUNT_CAP, 0) else {
+                return if self.ctx.timed_out() {
+                    DaemonOutcome::TimedOut
+                } else {
+                    DaemonOutcome::Fallback
+                };
+            };
+            if !page.truncated {
+                let mut totals = vec![0; needles.len()];
+                for (_, _, text) in page.matches {
+                    let lower = text.to_lowercase();
+                    for (count, needle) in totals.iter_mut().zip(needles) {
+                        *count += usize::from(lower.contains(needle.as_str()));
+                    }
+                }
+                return DaemonOutcome::Done(totals);
+            }
+        }
+        let mut cached: HashMap<&str, usize> = HashMap::new();
+        let mut totals = Vec::with_capacity(needles.len());
+        for needle in needles {
+            if let Some(&count) = cached.get(needle.as_str()) {
+                totals.push(count);
+                continue;
+            }
+            match self.daemon_count_needle(needle, globs) {
+                DaemonOutcome::Done(count) => {
+                    cached.insert(needle.as_str(), count);
+                    totals.push(count);
+                }
+                DaemonOutcome::TimedOut => return DaemonOutcome::TimedOut,
+                DaemonOutcome::Fallback => return DaemonOutcome::Fallback,
+            }
+        }
+        DaemonOutcome::Done(totals)
+    }
+
+    /// Search files ending in `exts` for regex `pattern`, filtered by
+    /// `matches`, using the warm daemon's trigram index when available and
+    /// falling back to the local tree walk otherwise.
+    pub(super) fn grep_regex(
+        &mut self,
+        exts: &[&str],
+        limit: usize,
+        pattern: &str,
+        matches: &dyn Fn(&str, &str) -> bool,
+    ) -> Option<Vec<Hit>> {
+        if limit == 0 {
+            return Some(Vec::new());
+        }
+        let globs = ext_globs(exts);
+        match self.daemon_grep_regex(limit, pattern, &globs, matches) {
+            DaemonOutcome::Done(hits) => Some(hits),
+            DaemonOutcome::TimedOut => None,
+            DaemonOutcome::Fallback => self.grep(exts, limit, matches),
+        }
+    }
+
+    /// `rg -l` backed by the warm daemon's trigram index for `pattern` when
+    /// available, falling back to [`Self::files_matching`] otherwise.
+    pub(super) fn files_matching_regex(
+        &mut self,
+        exts: &[&str],
+        limit: usize,
+        pattern: &str,
+        matches: &dyn Fn(&str) -> bool,
+    ) -> Option<Vec<String>> {
+        if limit == 0 {
+            return Some(Vec::new());
+        }
+        let globs = ext_globs(exts);
+        match self.daemon_files_matching_regex(limit, pattern, &globs, matches) {
+            DaemonOutcome::Done(found) => Some(found),
+            DaemonOutcome::TimedOut => None,
+            DaemonOutcome::Fallback => self.files_matching(exts, limit, matches),
+        }
+    }
+
     /// `rg -i -F needle`: the lines that hold `needle` (lowercase) in any case.
     pub(super) fn grep_ci(
         &mut self,
@@ -186,6 +461,16 @@ impl<'a, 'b> Walk<'a, 'b> {
         limit: usize,
         needle: &str,
     ) -> Option<Vec<Hit>> {
+        if limit == 0 {
+            return Some(Vec::new());
+        }
+        let pattern = format!("(?i){}", regex::escape(needle));
+        let globs = ext_globs(exts);
+        match self.daemon_grep_ci(limit, &pattern, &globs) {
+            DaemonOutcome::Done(hits) => return Some(hits),
+            DaemonOutcome::TimedOut => return None,
+            DaemonOutcome::Fallback => {}
+        }
         let mut hits = Vec::new();
         for path in self.files(exts)? {
             if self.ctx.timed_out() {
@@ -210,13 +495,23 @@ impl<'a, 'b> Walk<'a, 'b> {
         Some(hits)
     }
 
-    /// Count matching lines for every lowercase literal in a single walk.
+    /// Count matching lines for every lowercase literal via the warm daemon
+    /// when one is serving, falling back to a single local walk.
     pub(super) fn count_ci(&mut self, exts: &[&str], needles: &[String]) -> Option<Vec<usize>> {
+        if needles.is_empty() {
+            return Some(Vec::new());
+        }
+        let alternatives: Vec<_> = needles.iter().map(|s| regex::escape(s)).collect();
+        let globs = ext_globs(exts);
+        match self.daemon_count_ci(needles, &alternatives, &globs) {
+            DaemonOutcome::Done(totals) => return Some(totals),
+            DaemonOutcome::TimedOut => return None,
+            DaemonOutcome::Fallback => {}
+        }
         let mut totals = vec![0; needles.len()];
         // Negative filter only. A single regex match cannot credit overlapping
         // terms, and each term counts at most once per line. If compilation
         // exceeds the regex size limit, keep the same literal comparisons.
-        let alternatives: Vec<_> = needles.iter().map(|s| regex::escape(s)).collect();
         let any = regex::Regex::new(&alternatives.join("|")).ok();
         for path in self.files(exts)? {
             if self.ctx.timed_out() {
@@ -264,7 +559,9 @@ impl<'a, 'b> Walk<'a, 'b> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::graph::testing::FakeGraph;
     use super::*;
+    use serde_json::json;
     use std::time::{Duration, Instant};
 
     #[test]
@@ -320,5 +617,217 @@ mod tests {
         assert!(!kept(&mut walk, "b"), "6 + 6 is over the cap");
         assert!(kept(&mut walk, "c"), "6 + 4 is exactly the cap");
         assert!(!kept(&mut walk, "d"), "10 + 1 is over the cap");
+    }
+
+    #[test]
+    fn walk_prefers_warm_daemon_search_for_grep_and_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let daemon = FakeGraph::serve(dir.path(), |request| {
+            assert_eq!(request["op"], "search");
+            assert_eq!(request["stale_ok"], json!(true));
+            json!({
+                "matches": [
+                    {"path": "src/err.rs", "line": 7, "text": "bail!(\"timeout exceeded\")"},
+                    {"path": "src/other.rs", "line": 3, "text": "let timeout = 5;"}
+                ],
+                "truncated": false
+            })
+        });
+        let ctx = Ctx::new(
+            dir.path(),
+            "p",
+            "b",
+            Instant::now() + Duration::from_secs(15),
+        );
+        let mut walk = Walk::new(&ctx);
+        let ci = walk.grep_ci(&[".rs"], 10, "timeout").unwrap();
+        assert_eq!(ci.len(), 2);
+        assert_eq!(ci[0].path, "src/err.rs");
+        assert_eq!(
+            walk.count_ci(&[".rs"], &["timeout".to_owned()]).unwrap(),
+            vec![2]
+        );
+        let filtered = walk
+            .grep_regex(&[".rs"], 5, "timeout", &|_, line| line.contains("bail!"))
+            .unwrap();
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].line, 7);
+        let files = walk
+            .files_matching_regex(&[".rs"], 5, "timeout", &|line| line.contains("bail!"))
+            .unwrap();
+        assert_eq!(files, vec!["src/err.rs".to_owned()]);
+        assert_eq!(daemon.requests().len(), 4);
+    }
+
+    #[test]
+    fn grep_regex_paginates_on_byte_cap_truncation_with_fewer_rows_than_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let daemon = FakeGraph::serve(dir.path(), |request| {
+            let offset = request
+                .get("offset")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0);
+            match offset {
+                0 => json!({
+                    // Fewer rows than requested limit (16), simulating the 64 KiB byte cap.
+                    "matches": [
+                        {"path": "tests/a_test.rs", "line": 1, "text": "assert_eq!(msg, \"invalid invoice amount\")"},
+                        {"path": "tests/a_test.rs", "line": 2, "text": "assert_eq!(msg, \"invalid invoice amount\")"}
+                    ],
+                    "truncated": true,
+                    "next_offset": 2
+                }),
+                2 => json!({
+                    "matches": [
+                        {"path": "src/z.rs", "line": 14, "text": "bail!(\"invalid invoice amount\")"}
+                    ],
+                    "truncated": false,
+                    "next_offset": null
+                }),
+                other => panic!("unexpected offset {other}"),
+            }
+        });
+        let ctx = Ctx::new(
+            dir.path(),
+            "p",
+            "b",
+            Instant::now() + Duration::from_secs(15),
+        );
+        let mut walk = Walk::new(&ctx);
+        let hits = walk
+            .grep_regex(&[".rs"], 1, "invalid invoice amount", &|path, _| {
+                !pixel_proto::query::is_test_path(path)
+            })
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!((hits[0].path.as_str(), hits[0].line), ("src/z.rs", 14));
+        assert_eq!(daemon.requests().len(), 2);
+        assert_eq!(daemon.requests()[1]["offset"], json!(2));
+    }
+
+    #[test]
+    fn count_ci_does_not_let_a_common_term_crowd_out_a_rare_term() {
+        let dir = tempfile::tempdir().unwrap();
+        let daemon = FakeGraph::serve(dir.path(), |request| {
+            let pattern = request["pattern"].as_str().unwrap();
+            let offset = request
+                .get("offset")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0);
+            if pattern.contains('|') {
+                // Combined query truncates (e.g. byte cap) after only common rows.
+                json!({
+                    "matches": [
+                        {"path": "src/a.rs", "line": 1, "text": "common line 1"},
+                        {"path": "src/a.rs", "line": 2, "text": "common line 2"}
+                    ],
+                    "truncated": true,
+                    "next_offset": 2
+                })
+            } else if pattern == "(?i)common" {
+                match offset {
+                    0 => json!({
+                        "matches": [
+                            {"path": "src/a.rs", "line": 1, "text": "common line 1"},
+                            {"path": "src/a.rs", "line": 2, "text": "common line 2"}
+                        ],
+                        "truncated": true,
+                        "next_offset": 2
+                    }),
+                    2 => json!({
+                        "matches": [
+                            {"path": "src/b.rs", "line": 3, "text": "common line 3"}
+                        ],
+                        "truncated": false,
+                        "next_offset": null
+                    }),
+                    other => panic!("unexpected offset {other}"),
+                }
+            } else if pattern == "(?i)rare" {
+                json!({
+                    "matches": [
+                        {"path": "src/z.rs", "line": 9, "text": "rare invoice failure"},
+                        {"path": "src/z.rs", "line": 12, "text": "another rare failure"}
+                    ],
+                    "truncated": false,
+                    "next_offset": null
+                })
+            } else {
+                panic!("unexpected pattern {pattern}");
+            }
+        });
+        let ctx = Ctx::new(
+            dir.path(),
+            "p",
+            "b",
+            Instant::now() + Duration::from_secs(15),
+        );
+        let mut walk = Walk::new(&ctx);
+        let needles = ["common", "rare"].map(str::to_owned);
+        assert_eq!(walk.count_ci(&[".rs"], &needles), Some(vec![3, 2]));
+        // 1 combined truncated query + 2 pages for common + 1 page for rare.
+        assert_eq!(daemon.requests().len(), 4);
+    }
+
+    #[test]
+    fn non_advancing_next_offset_falls_back_cleanly_without_looping() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("z.rs"), "let target = 42;\n").unwrap();
+        let daemon = FakeGraph::serve(dir.path(), |_| {
+            json!({
+                "matches": [],
+                "truncated": true,
+                "next_offset": 0
+            })
+        });
+        let ctx = Ctx::new(
+            dir.path(),
+            "p",
+            "b",
+            Instant::now() + Duration::from_secs(15),
+        );
+        let mut walk = Walk::new(&ctx);
+        let hits = walk
+            .grep_regex(&[".rs"], 1, "target", &|_, line| line.contains("target"))
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].path, "z.rs");
+        assert_eq!(daemon.requests().len(), 1);
+    }
+
+    #[test]
+    fn byte_capped_pages_should_not_reverse_term_rarity() {
+        let dir = tempfile::tempdir().unwrap();
+        let long = format!("pearword {}\n", "x".repeat(3890));
+        std::fs::write(
+            dir.path().join("a.rs"),
+            long.repeat(150) + &"mangoword\n".repeat(200),
+        )
+        .unwrap();
+        let _daemon = FakeGraph::serve(dir.path(), move |req| {
+            let offset = req["offset"].as_u64().unwrap_or_default() as usize;
+            let mango = req["pattern"] == "(?i)mangoword";
+            let (total, size, text) = if mango {
+                (200, 200, "mangoword")
+            } else {
+                (150, 16, long.trim_end())
+            };
+            let end = total.min(offset + size);
+            let rows: Vec<_> = (offset..end)
+                .map(|i| json!({"path":"a.rs","line":i+1,"text":text}))
+                .collect();
+            json!({"matches": rows, "truncated": end < total, "next_offset": end})
+        });
+        let ctx = Ctx::new(
+            dir.path(),
+            "p",
+            "b",
+            Instant::now() + Duration::from_secs(15),
+        );
+        let words = ["pearword", "mangoword"].map(str::to_owned);
+        assert_eq!(
+            Walk::new(&ctx).count_ci(&[".rs"], &words),
+            Some(vec![150, 200])
+        );
     }
 }

@@ -1,0 +1,1 @@
+**brief:** After a symbol lookup misses, words such as `defined` and `used` no longer fill the concept fallback with unrelated filenames. History searches keep those words in identifiers such as `is_defined` and `last_used`. The filename scan borrows paths from SQLite and skips tokenization on ASCII substring misses.

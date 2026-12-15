@@ -2606,8 +2606,15 @@ impl Service {
         let mut envelope = None;
         if graph_available {
             let store = store_override.or(self.graph.as_ref()).unwrap();
-            symbol_hits = graph_targets::symbol_hits(store, &probe_keywords, &query.exact_tokens)
-                .map_err(|e| e.to_string())?;
+            let index = self.index.read_or_recover();
+            symbol_hits = relevance::symbol_hits_via_index(
+                &index,
+                store,
+                &probe_keywords,
+                &query.exact_tokens,
+                &all_paths,
+            )?;
+            drop(index);
 
             // Graph expansion is seeded from the lexical pre-fuse so every
             // P1/P2 neighbor traces back to a lexical anchor.
@@ -14383,6 +14390,119 @@ mod tests {
         assert!(status.ok, "{status:?}");
         assert_eq!(status.snapshot.unwrap().dirty_count, Some(1));
         assert_eq!(service.git_state.lookups, lookups_before + 1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn targets_facts_preserves_ruby_script_path_symbols_under_narrowing() {
+        let (_scratch, root) = tmpdir("targets-facts-ruby-script");
+        std::fs::create_dir_all(root.join("app")).unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("app/payout_ledger.rb"), "class Payout; end\n").unwrap();
+        std::fs::write(root.join("src/ledger_note.rs"), "pub fn ledger_sync() {}\n").unwrap();
+        for i in 0..30 {
+            std::fs::write(
+                root.join(format!("src/filler_{i:02}.rs")),
+                format!("pub fn filler_helper_{i}() {{}}\n"),
+            )
+            .unwrap();
+        }
+        git(&root, &["init", "-q"]);
+        git(&root, &["add", "."]);
+        git(&root, &["commit", "-qm", "init"]);
+
+        let mut service = Service::open(&root).unwrap();
+        let built = service.handle(Request::Targets {
+            task: "ledger".into(),
+            limit: Some(8),
+            max_tier: None,
+            precision: false,
+            regions: false,
+        });
+        assert!(built.ok, "fixture graph build: {built:?}");
+
+        let full = facts(&mut service, "ledger", false);
+        assert_eq!(full["status"], "available", "{full}");
+        let rel_only = facts(&mut service, "ledger", true);
+        assert_eq!(rel_only["status"], "available", "{rel_only}");
+        assert_eq!(full["facts"]["relevance"], rel_only["facts"]["relevance"]);
+
+        let ledger = full["facts"]["relevance"]["keywords"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["keyword"] == "ledger")
+            .expect("ledger relevance row");
+        assert_eq!(ledger["symbol_files"], 2, "{full}");
+        let target_paths: Vec<&str> = full["facts"]["targets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["path"].as_str())
+            .collect();
+        assert!(
+            target_paths.contains(&"app/payout_ledger.rb"),
+            "expected app/payout_ledger.rb in targets: {target_paths:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn targets_facts_counts_symbol_keywords_beyond_five_symbols_in_one_file() {
+        let (_scratch, root) = tmpdir("targets-facts-past-five");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("src/batch.rs"),
+            [
+                "pub fn batch_a() {}",
+                "pub fn batch_b() {}",
+                "pub fn batch_c() {}",
+                "pub fn batch_d() {}",
+                "pub fn batch_e() {}",
+                "pub fn quota_check() {}",
+                "",
+            ]
+            .join("\n"),
+        )
+        .unwrap();
+        for i in 0..30 {
+            std::fs::write(
+                root.join(format!("src/other_{i:02}.rs")),
+                format!("pub fn other_fn_{i}() {{}}\n"),
+            )
+            .unwrap();
+        }
+        git(&root, &["init", "-q"]);
+        git(&root, &["add", "."]);
+        git(&root, &["commit", "-qm", "init"]);
+
+        let mut service = Service::open(&root).unwrap();
+        let built = service.handle(Request::Targets {
+            task: "batch quota".into(),
+            limit: Some(8),
+            max_tier: None,
+            precision: false,
+            regions: false,
+        });
+        assert!(built.ok, "fixture graph build: {built:?}");
+
+        let full = facts(&mut service, "batch quota", false);
+        assert_eq!(full["status"], "available", "{full}");
+        let rel_only = facts(&mut service, "batch quota", true);
+        assert_eq!(rel_only["status"], "available", "{rel_only}");
+        assert_eq!(full["facts"]["relevance"], rel_only["facts"]["relevance"]);
+
+        let keywords = full["facts"]["relevance"]["keywords"].as_array().unwrap();
+        let batch = keywords
+            .iter()
+            .find(|row| row["keyword"] == "batch")
+            .expect("batch row");
+        let quota = keywords
+            .iter()
+            .find(|row| row["keyword"] == "quota")
+            .expect("quota row");
+        assert_eq!(batch["symbol_files"], 1, "{full}");
+        assert_eq!(quota["symbol_files"], 1, "{full}");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

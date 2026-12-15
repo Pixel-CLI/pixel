@@ -88,6 +88,14 @@ impl Role {
     }
 }
 
+/// One page returned by `Request::Search`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct SearchPage {
+    pub(super) matches: Vec<(String, usize, String)>,
+    pub(super) truncated: bool,
+    pub(super) next_offset: Option<usize>,
+}
+
 /// Edges per page when the daemon does not say (`data.get('edge_limit', 20)`).
 const DEFAULT_EDGE_LIMIT: usize = 20;
 
@@ -102,6 +110,69 @@ impl Ctx<'_> {
             Some(evidence::unix_ms_at(self.deadline)),
         )?;
         crate::unwrap_response(response).ok()
+    }
+
+    /// Search one page of content through the warm daemon's trigram index
+    /// (`Request::Search` with `stale_ok: true`). Returns `None` when no
+    /// daemon listens or it did not answer within the step's deadline,
+    /// signalling the caller to fall back to a local filesystem scan.
+    pub(super) fn search_page(
+        &self,
+        pattern: &str,
+        globs: &[String],
+        limit: usize,
+        offset: usize,
+    ) -> Option<SearchPage> {
+        let data = self.graph(&Request::Search {
+            pattern: pattern.to_owned(),
+            json: true,
+            limit: Some(limit),
+            offset: (offset > 0).then_some(offset),
+            paths: None,
+            scope: None,
+            globs: globs.to_vec(),
+            types: Vec::new(),
+            stale_ok: true,
+        })?;
+        let matches = data.get("matches")?.as_array()?;
+        let mut out = Vec::with_capacity(matches.len());
+        for row in matches {
+            let Some(path) = row.get("path").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(line) = row
+                .get("line")
+                .and_then(Value::as_u64)
+                .and_then(|n| usize::try_from(n).ok())
+            else {
+                continue;
+            };
+            let text = row
+                .get("text")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            // op_search clips each line independently of page truncation.
+            // A preview cannot establish a miss, attribute a definition or
+            // count overlapping terms. Let the bounded local reader decide.
+            if text.ends_with("…[truncated]") {
+                return None;
+            }
+            out.push((path.to_owned(), line, text));
+        }
+        let truncated = data
+            .get("truncated")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let next_offset = data
+            .get("next_offset")
+            .and_then(Value::as_u64)
+            .and_then(|n| usize::try_from(n).ok());
+        Some(SearchPage {
+            matches: out,
+            truncated,
+            next_offset,
+        })
     }
 
     /// The symbols of the graph named `name` (`pixel find-symbol`).
@@ -416,5 +487,71 @@ mod tests {
         assert_eq!(hops[1].name, "stop");
         assert_eq!(hops[1].line, 9);
         assert_eq!(ctx.call_path("a", "none"), None, "found: false is no chain");
+    }
+
+    #[test]
+    fn search_page_queries_daemon_with_stale_ok_globs_and_pagination_fields() {
+        let dir = repo(&[("src/a.rs", "pub fn batch_reader() {}\n")]);
+        let daemon = FakeGraph::serve(dir.path(), |request| {
+            assert_eq!(request["op"], "search");
+            assert_eq!(request["stale_ok"], json!(true));
+            assert_eq!(request["globs"], json!(["*.rs"]));
+            assert_eq!(request["limit"], json!(10));
+            if request["offset"].is_null() {
+                json!({
+                    "matches": [
+                        {"path": "src/a.rs", "line": 1, "text": "pub fn batch_reader() {}"}
+                    ],
+                    "truncated": true,
+                    "next_offset": 1
+                })
+            } else {
+                assert_eq!(request["offset"], json!(1));
+                json!({
+                    "matches": [
+                        {"path": "src/b.rs", "line": 2, "text": "pub fn batch_reader_two() {}"}
+                    ],
+                    "truncated": false,
+                    "next_offset": null
+                })
+            }
+        });
+        let ctx = ctx(dir.path());
+        let first = ctx
+            .search_page("batch_reader", &["*.rs".to_owned()], 10, 0)
+            .expect("first page answered");
+        assert_eq!(
+            first,
+            SearchPage {
+                matches: vec![(
+                    "src/a.rs".to_owned(),
+                    1,
+                    "pub fn batch_reader() {}".to_owned()
+                )],
+                truncated: true,
+                next_offset: Some(1),
+            }
+        );
+        let second = ctx
+            .search_page(
+                "batch_reader",
+                &["*.rs".to_owned()],
+                10,
+                first.next_offset.unwrap(),
+            )
+            .expect("second page answered");
+        assert_eq!(
+            second,
+            SearchPage {
+                matches: vec![(
+                    "src/b.rs".to_owned(),
+                    2,
+                    "pub fn batch_reader_two() {}".to_owned()
+                )],
+                truncated: false,
+                next_offset: None,
+            }
+        );
+        assert_eq!(daemon.requests().len(), 2);
     }
 }

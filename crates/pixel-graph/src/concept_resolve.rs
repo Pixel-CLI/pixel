@@ -709,22 +709,33 @@ fn weak_filename_matches<'a>(
     {
         return Ok((Vec::new(), false));
     }
+    let all_qwords_ascii = qwords.iter().all(|word| word.is_ascii());
     let mut matches = Vec::new();
     // The unique path index already orders UTF-8 bytes like Rust's str.
-    // Stream its (rowid, path) pairs so the candidate cap can stop the scan.
+    // Stream its (rowid, path) pairs with borrowed path slices so the
+    // candidate cap stops the scan early and pure-ASCII non-matches skip
+    // tokenization.
     let mut statement = store
         .conn()
         .prepare("SELECT id, path FROM files ORDER BY path")?;
     let mut rows = statement.query([])?;
     while let Some(row) = rows.next()? {
-        let path: String = row.get(1)?;
-        let stem = path
+        let path_ref = row.get_ref(1)?.as_str().map_err(rusqlite::Error::from)?;
+        let stem = path_ref
             .rsplit('/')
             .next()
-            .unwrap_or(&path)
+            .unwrap_or(path_ref)
             .split('.')
             .next()
             .unwrap_or_default();
+        if stem.is_ascii()
+            && all_qwords_ascii
+            && !qwords
+                .iter()
+                .any(|word| contains_ascii_ci(stem.as_bytes(), word.as_bytes()))
+        {
+            continue;
+        }
         let components = symbol_words(stem);
         let overlap: Vec<&str> = qwords
             .iter()
@@ -747,7 +758,7 @@ fn weak_filename_matches<'a>(
                 kind: ConceptKind::String,
                 raw: format!("filename: {stem}"),
                 norm: stem.to_owned(),
-                path,
+                path: path_ref.to_owned(),
                 detail: String::new(),
                 owner: None,
                 symbol_kind: None,
@@ -764,6 +775,15 @@ fn weak_filename_matches<'a>(
     }
     let capped = matches.len() >= FILENAME_CANDIDATE_CAP;
     Ok((matches, capped))
+}
+
+fn contains_ascii_ci(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    haystack
+        .windows(needle.len())
+        .any(|window| window.eq_ignore_ascii_case(needle))
 }
 
 fn match_word_count(norm: &str, qwords: &[String]) -> usize {
@@ -2346,5 +2366,128 @@ mod tests {
         );
         let unrelated = row(ConceptKind::Route, &normalize("/api/users"));
         assert_eq!(match_reasons(&unrelated, "checkout"), vec!["kind route"]);
+    }
+
+    fn assert_weak_filename_match(
+        phrase: &str,
+        incidental: &str,
+        target: &str,
+        expected_overlap: &str,
+    ) {
+        let mut store = store();
+        let unrelated = add_file(&mut store, "a/unrelated.rs");
+        store
+            .insert_concept(
+                unrelated,
+                ConceptKind::String,
+                incidental,
+                incidental,
+                "",
+                1,
+                1,
+                None,
+            )
+            .unwrap();
+        let _target = add_file(&mut store, target);
+
+        let out = resolve(&store, phrase, &ResolveOptions::default()).unwrap();
+
+        assert_eq!(out.matches[0].path, target, "phrase={phrase:?}: {out:?}");
+        assert_eq!(out.matches[0].start_line, 0, "phrase={phrase:?}: {out:?}");
+        assert_eq!(
+            out.matches[0].reasons,
+            vec![format!("filename component overlap: {expected_overlap}")],
+            "phrase={phrase:?}: {out:?}"
+        );
+    }
+
+    #[test]
+    fn weak_filename_fallback_preserves_unicode_filenames() {
+        assert_weak_filename_match(
+            "paiement école",
+            "paiement carte bancaire",
+            "z/École.rs",
+            "école",
+        );
+    }
+
+    #[test]
+    fn weak_filename_fallback_preserves_direct_resolve_content_words() {
+        for (phrase, incidental, target, expected_overlap) in [
+            (
+                "go to definition",
+                "go back home",
+                "z/definition.rs",
+                "definition",
+            ),
+            (
+                "definition lookup",
+                "lookup table entry",
+                "z/definition.rs",
+                "definition",
+            ),
+            (
+                "missed calls",
+                "missed payment deadline",
+                "z/calls.rs",
+                "calls",
+            ),
+        ] {
+            assert_weak_filename_match(phrase, incidental, target, expected_overlap);
+        }
+    }
+
+    #[test]
+    fn weak_filename_fallback_reaches_target_past_early_framing_decoys() {
+        let mut store = store();
+        // >FILENAME_CANDIDATE_CAP early-alphabetical decoys matching framing
+        // words ("defined", "used") must not trigger filename hits or exhaust
+        // the cap when resolving the brief's cleaned fallback phrase.
+        for i in 0..=FILENAME_CANDIDATE_CAP {
+            add_file(
+                &mut store,
+                &format!("a/actions/create-user-defined-{i:04}.ts"),
+            );
+            add_file(&mut store, &format!("a/checks/last_used_{i:04}.go"));
+        }
+        let unrelated = add_file(&mut store, "a/unrelated.rs");
+        store
+            .insert_concept(
+                unrelated,
+                ConceptKind::String,
+                "relay startup message",
+                "relay startup message",
+                "",
+                1,
+                1,
+                None,
+            )
+            .unwrap();
+        let _target = add_file(&mut store, "z/services/relay_policy.rs");
+
+        let out = resolve(
+            &store,
+            "missingpolicy relay",
+            &ResolveOptions {
+                limit: 5,
+                ..ResolveOptions::default()
+            },
+        )
+        .unwrap();
+
+        assert_eq!(out.matches[0].path, "z/services/relay_policy.rs", "{out:?}");
+        assert_eq!(out.matches[0].start_line, 0, "{out:?}");
+        assert_eq!(
+            out.matches[0].reasons,
+            vec!["filename component overlap: relay"],
+            "{out:?}"
+        );
+        assert!(
+            out.matches
+                .iter()
+                .all(|m| !m.path.contains("create-user-defined") && !m.path.contains("last_used")),
+            "decoy files must not appear in matches: {out:?}"
+        );
+        assert!(!out.scan_capped, "decoys must not cap the scan: {out:?}");
     }
 }

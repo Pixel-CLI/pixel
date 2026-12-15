@@ -4,8 +4,11 @@
 //! The cases of `probes/name-files/tests/test_probe.py`, then the ones its
 //! docstring promises, run on the step.
 
+use super::super::graph::testing::FakeGraph;
 use super::super::testing::{headers, repo, run};
 use super::*;
+use serde_json::json;
+use std::time::{Duration, Instant};
 
 fn ask(files: &[(&str, &str)], prompt: &str, brief: &str) -> String {
     let dir = repo(files);
@@ -419,26 +422,221 @@ fn stage_rows_stop_at_the_byte_cap_like_the_script_read() {
 
 #[test]
 fn definition_scan_should_only_rule_out_files_without_any_module_spelling() {
-    use std::time::{Duration, Instant};
-
     let dir = repo(&[
         ("miss.rs", "fn unrelated() {}\0mod exit_codes;"),
         ("hit.rs", "mod exit_codes;"),
         ("also.rs", "use other_module::parse;"),
         ("hidden.rs", "mod exit_codes;"),
     ]);
-    let ctx = Ctx::new(dir.path(), EXIT_PROMPT, "", Instant::now() + Duration::from_secs(5));
+    let ctx = Ctx::new(
+        dir.path(),
+        EXIT_PROMPT,
+        "",
+        Instant::now() + Duration::from_secs(5),
+    );
     let listing = ["miss.rs", "hit.rs", "also.rs", "gone.rs"].map(str::to_owned);
     let mut misses = HashSet::new();
-    let modules = [("a".into(), "exit_codes".into()), ("b".into(), "other_module".into())];
-    definitions(&ctx, &listing, &compounds(EXIT_PROMPT), &modules, &mut misses);
+    let modules = [
+        ("a".into(), "exit_codes".into()),
+        ("b".into(), "other_module".into()),
+    ];
+    definitions(
+        &ctx,
+        &listing,
+        &compounds(EXIT_PROMPT),
+        &modules,
+        &mut misses,
+    );
     assert_eq!(misses, HashSet::from(["miss.rs"]));
     let rows = ["miss.rs", "hidden.rs", "hit.rs", "also.rs"];
     let safe = Safe::new(dir.path());
-    let found = module_references(&ctx, &safe, &rows, &["exit_codes", "other_module"], &misses);
-    assert_eq!(found, [
-        ("also.rs".into(), 1, "other_module".into()),
-        ("hidden.rs".into(), 1, "exit_codes".into()),
-        ("hit.rs".into(), 1, "exit_codes".into()),
+    let found = module_references(
+        &ctx,
+        &safe,
+        &rows,
+        &["exit_codes", "other_module"],
+        &misses,
+    );
+    assert_eq!(
+        found,
+        [
+            ("also.rs".into(), 1, "other_module".into()),
+            ("hidden.rs".into(), 1, "exit_codes".into()),
+            ("hit.rs".into(), 1, "exit_codes".into()),
+        ]
+    );
+}
+
+#[test]
+fn compound_definitions_use_warm_daemon_search_when_available() {
+    let dir = repo(&[(
+        "src/batch.rs",
+        "pub struct BatchReader {\n    pub size: usize,\n}\n",
+    )]);
+    let daemon = FakeGraph::serve(dir.path(), |request| {
+        assert_eq!(request["op"], "search");
+        assert_eq!(request["stale_ok"], json!(true));
+        json!({
+            "matches": [
+                {"path": "src/batch.rs", "line": 1, "text": "pub struct BatchReader {"}
+            ],
+            "truncated": false
+        })
+    });
+    let out = run(&STEP, dir.path(), "how does batch reader work?", "[PIXEL:BRIEF]\n");
+    assert!(
+        out.contains("### src/batch.rs:1 — BatchReader definition"),
+        "{out}"
+    );
+    assert_eq!(daemon.requests().len(), 1);
+}
+
+#[test]
+fn compound_definitions_paginate_and_narrow_unsatisfied_pairs_when_truncated() {
+    let dir = repo(&[
+        ("src/a.rs", "pub struct CommonItem;\n"),
+        ("src/b.rs", "pub struct CommonItem;\n"),
+        ("src/z.rs", "pub struct RareHelper;\n"),
     ]);
+    let daemon = FakeGraph::serve(dir.path(), |request| {
+        let pattern = request["pattern"].as_str().unwrap();
+        if pattern.contains("CommonItem") && pattern.contains("RareHelper") {
+            json!({
+                "matches": [
+                    {"path": "src/a.rs", "line": 1, "text": "pub struct CommonItem;"},
+                    {"path": "src/b.rs", "line": 1, "text": "pub struct CommonItem;"}
+                ],
+                "truncated": true,
+                "next_offset": 2
+            })
+        } else if pattern.contains("RareHelper") {
+            json!({
+                "matches": [
+                    {"path": "src/z.rs", "line": 1, "text": "pub struct RareHelper;"}
+                ],
+                "truncated": false,
+                "next_offset": null
+            })
+        } else {
+            json!({"matches": [], "truncated": false})
+        }
+    });
+    let out = run(
+        &STEP,
+        dir.path(),
+        "how do common item and rare helper work?",
+        "[PIXEL:BRIEF]\n",
+    );
+    assert_eq!(
+        headers(&out),
+        [
+            "### src/a.rs:1 — CommonItem definition (named by the prompt: 'common item')",
+            "### src/b.rs:1 — CommonItem definition (named by the prompt: 'common item')",
+            "### src/z.rs:1 — RareHelper definition (named by the prompt: 'rare helper')",
+        ],
+        "{out}"
+    );
+    assert_eq!(daemon.requests().len(), 2);
+}
+
+#[test]
+fn untracked_filename_candidates_are_preserved_while_hidden_and_ignored_files_stay_excluded() {
+    let dir = repo(&[
+        ("src/relay.rs", "pub fn relay() {}\n"),
+        (".hidden/relay.rs", "pub fn hidden_relay() {}\n"),
+        (".hidden/secret.rs", "pub struct Secret;\n"),
+        ("ignored/relay.rs", "pub fn ignored_relay() {}\n"),
+        ("src/rgignored/relay.rs", "pub fn rg_relay() {}\n"),
+        ("src/rgignored/blocked.rs", "pub struct Blocked;\n"),
+        (".gitignore", "ignored/\nsrc/gitignored/\n"),
+        (".rgignore", "src/rgignored/\n"),
+    ]);
+    // Untracked working-tree source file beside the cited `src/relay.rs`.
+    std::fs::write(dir.path().join("src/model.rs"), "pub struct Model;\n").unwrap();
+    // Untracked hidden and gitignored files that must never be surfaced.
+    std::fs::write(dir.path().join(".hidden/model.rs"), "pub struct Hidden;\n").unwrap();
+    std::fs::create_dir_all(dir.path().join("ignored")).unwrap();
+    std::fs::write(dir.path().join("ignored/model.rs"), "pub struct Ignored;\n").unwrap();
+    std::fs::create_dir_all(dir.path().join("src/gitignored")).unwrap();
+    std::fs::write(
+        dir.path().join("src/gitignored/secret.rs"),
+        "pub struct GitIgnored;\n",
+    )
+    .unwrap();
+
+    let brief_src = "[PIXEL:BRIEF]\n### src/relay.rs:1 — relay (function)\n1| pub fn relay() {}\n";
+    let brief_hidden = "[PIXEL:BRIEF]\n### .hidden/relay.rs:1 — hidden_relay\n";
+    let brief_ignored = "[PIXEL:BRIEF]\n### ignored/relay.rs:1 — ignored_relay\n";
+    let brief_rgignored = "[PIXEL:BRIEF]\n### src/rgignored/relay.rs:1 — rg_relay\n";
+    let brief_gitignored = "[PIXEL:BRIEF]\n### src/gitignored/relay.rs:1 — git_relay\n";
+
+    // Exercise both normal (threshold = LARGE_TREE_FILES) and large-tree (threshold = 0)
+    // paths, with and without a warm daemon, and with both empty and non-empty compounds.
+    for with_daemon in [false, true] {
+        let _daemon = with_daemon.then(|| {
+            FakeGraph::serve(dir.path(), |_| {
+                json!({"matches": [], "truncated": false})
+            })
+        });
+        for threshold in [LARGE_TREE_FILES, 0] {
+            for prompt in [
+                "what breaks if I change the model",
+                "how does relay model behave",
+            ] {
+                let ctx = Ctx::new(
+                    dir.path(),
+                    prompt,
+                    brief_src,
+                    Instant::now() + Duration::from_secs(15),
+                );
+                let out = run_with_threshold(&ctx, threshold);
+                assert_eq!(
+                    out,
+                    "### src/model.rs:1-1 — file named 'model' (a word of the prompt)\n1| pub struct Model;\n",
+                    "with_daemon={with_daemon} threshold={threshold} prompt={prompt:?}"
+                );
+            }
+            for (label, brief, prompt) in [
+                ("hidden", brief_hidden, "what breaks if I change the secret"),
+                ("gitignored-top", brief_ignored, "what breaks if I change the model"),
+                ("rgignored-tracked", brief_rgignored, "what breaks if I change the blocked"),
+                ("gitignored-sub", brief_gitignored, "what breaks if I change the secret"),
+            ] {
+                let ctx = Ctx::new(
+                    dir.path(),
+                    prompt,
+                    brief,
+                    Instant::now() + Duration::from_secs(15),
+                );
+                let out = run_with_threshold(&ctx, threshold);
+                assert_eq!(
+                    out, "",
+                    "expected exclusion for {label} (with_daemon={with_daemon} threshold={threshold})"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn shared_top_directory_should_keep_untracked_siblings_on_large_trees() {
+    let dir = repo(&[
+        ("src/api/relay.rs", "fn relay() {}"),
+        (".rgignore", "src/aaa/\n"),
+    ]);
+    for name in ["aaa", "domain"] {
+        let sub = dir.path().join("src").join(name);
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("model.rs"), "pub struct Model;\n").unwrap();
+    }
+    let ctx = Ctx::new(
+        dir.path(),
+        "where is model",
+        "### src/api/relay.rs:1",
+        Instant::now() + Duration::from_secs(15),
+    );
+    assert_eq!(
+        headers(&run_with_threshold(&ctx, 0)),
+        ["### src/domain/model.rs:1-1 — file named 'model' (a word of the prompt)"]
+    );
 }

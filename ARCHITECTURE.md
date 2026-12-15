@@ -1412,6 +1412,15 @@ Fresh responses add no notice, and later fresh reads cannot erase an earlier
 stale response's warning. Local graph readers retain their freshness checks;
 `status` and read-only `history` keep their existing writer route.
 
+On the daemon route, direct graph reads check the published extractor and
+freshness metadata. The overview checks file contents against graph blob IDs
+for every file in a small map and for the paths selected by the renderer in
+larger maps. Removing a stale path triggers verification of any replacements.
+Built-in probes share one tracked Git listing. On large trees, `name-files`
+also asks Git for untracked files under the cited top-level directories.
+Search probes follow page offsets within their deadline. A clipped line
+preview triggers a local fallback because the match can lie beyond the cut.
+
 The brief (`execution_brief/chain.rs`, `evidence.rs`, `relevance.rs`,
 `decision_log.rs`, `routes.rs`) is built on every prompt-submit event of a
 host that has a prompt hook: Claude Code, Codex and Devin through
@@ -1514,6 +1523,15 @@ the keywords' total) and `coverage` (the share of the informative keywords the
 heaviest co-file holds, whatever the size of the repository). A fixed logistic model scores them, and two thresholds
 cut the score into a tier. The weights are the daemon's
 (`pixel_daemon::relevance::row_weight`, `CoFile::weight`), never recomputed.
+
+Symbol evidence counts each file once per matching keyword across all its
+definitions. Only the displayed target symbols are capped at five per file.
+For selective queries the daemon merges trigram candidates with Ruby path
+matches and graph files outside the text index, including checked-out
+submodule sources. It reads paths and symbols on one SQLite snapshot.
+Numeric keywords can match generated RSpec locations, so they use the full
+scan, as do candidate sets larger than a quarter of the indexed paths.
+
 The model is an L2 logistic regression fitted on the English dev rows of the
 brief-gate sets of Pixel (`eval/brief-gate/prompts.jsonl`) and of four repositories
 (`prompts-multirepo.jsonl`: pixel, excalidraw, requests, ripgrep; an earlier

@@ -11,7 +11,7 @@
 //! published generation and preserve its staleness notice. Hook requests share one daemon deadline so
 //! a slow reply leaves time for text evidence from the published shard.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -21,7 +21,8 @@ use pixel_daemon::Request;
 use pixel_daemon::relevance::{keyword_df, relevance_on, row_weight};
 use pixel_graph::GraphStore;
 use pixel_graph::build::{
-    EXTRACTOR_VERSION, EXTRACTOR_VERSION_KEY, FRESHNESS_KEY, freshness_signature_trusting_stat,
+    EXTRACTOR_VERSION, EXTRACTOR_VERSION_KEY, FRESHNESS_KEY, FRESHNESS_WITHHELD,
+    freshness_signature_trusting_stat,
 };
 use pixel_index::delta::{DeltaState, delta_shard_path};
 use pixel_index::indexset::IndexSet;
@@ -53,6 +54,14 @@ const RELEVANCE_TARGETS: usize = 8;
 /// First `targets_facts` algorithm version that carries `facts.relevance`.
 const RELEVANCE_ALGORITHM_VERSION: u64 = 2;
 
+/// Repo-map file count up to which every indexed file is verified against its
+/// stored `blob_oid` on the daemon route.
+const REPO_MAP_FULL_VERIFY_FILES: usize = 256;
+
+/// Bound re-selection when removing stale files exposes more stale declarations.
+/// One full overview shows at most 30 areas × 4 faces plus 6 entry points.
+const REPO_MAP_SAMPLE_VERIFY_FILES: usize = 160;
+
 /// Where the facts come from, decided once per brief.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Route {
@@ -75,6 +84,9 @@ struct Live {
     /// The text index, opened once for the several searches of one brief
     /// (the region pack makes a handful); the failure is kept too.
     set: Mutex<Option<Result<Arc<IndexSet>, String>>>,
+    /// Per-file `blob_oid` verification cache for direct graph reads on the
+    /// daemon route, so repeated reads in one brief never re-hash a file.
+    verified_files: Mutex<HashMap<String, bool>>,
 }
 
 /// The live source for `root`: the daemon when its socket answers a ping on
@@ -107,6 +119,7 @@ impl Live {
             daemon_until: None,
             graph: Mutex::new(None),
             set: Mutex::new(None),
+            verified_files: Mutex::new(HashMap::new()),
         }
     }
 
@@ -132,7 +145,10 @@ impl Live {
         crate::unwrap_response(response)
     }
 
-    /// Run `read` on the graph once it is proven current.
+    /// Run `read` on the graph once it is open and valid for this route:
+    /// on the daemon route, trust the published graph signature (no full-tree
+    /// stat walk inside the hook); on the local route, verify the working tree
+    /// against the stored freshness signature.
     fn with_graph<T>(
         &self,
         read: impl FnOnce(&GraphStore) -> Result<T, String>,
@@ -141,17 +157,125 @@ impl Live {
             return Err("daemon window ended".into());
         }
         let mut slot = self.graph.lock().unwrap_or_else(PoisonError::into_inner);
-        match slot.get_or_insert_with(|| open_current_graph(&self.root)) {
+        match slot.get_or_insert_with(|| match self.route {
+            Route::Daemon => open_published_graph(&self.root),
+            Route::Local => open_current_graph(&self.root),
+        }) {
             Ok(store) => read(store),
             Err(reason) => Err(reason.clone()),
         }
     }
 
+    /// Whether `path` on disk is still a regular file whose bytes match the
+    /// `blob_oid` recorded in `store`. Only runs on [`Route::Daemon`], where
+    /// [`open_published_graph`] skips the full-tree freshness walk; caches
+    /// each path for the lifetime of this brief.
+    fn file_matches_graph(&self, store: &GraphStore, path: &str) -> bool {
+        if self.route != Route::Daemon {
+            return true;
+        }
+        let mut cache = self
+            .verified_files
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(&fresh) = cache.get(path) {
+            return fresh;
+        }
+        let fresh = store
+            .file_by_path(path)
+            .ok()
+            .flatten()
+            .and_then(|row| {
+                let bytes = pixel_index::index::read_regular_bounded(
+                    &self.root.join(&row.path),
+                    pixel_index::index::MAX_FILE_BYTES,
+                )
+                .ok()?;
+                Some(pixel_graph::build::content_oid(&bytes) == row.blob_oid)
+            })
+            .unwrap_or(false);
+        cache.insert(path.to_owned(), fresh);
+        fresh
+    }
+
+    fn verified_word_leads(
+        &self,
+        store: &GraphStore,
+        query: &str,
+        limit: usize,
+        deadline: Instant,
+    ) -> Result<Vec<MeaningHit>, String> {
+        let mut leads = super::words::leads(store, query, limit, deadline)?;
+        if self.route != Route::Daemon || leads.is_empty() {
+            return Ok(leads);
+        }
+        let before = leads.len();
+        leads.retain(|lead| self.file_matches_graph(store, &lead.path));
+        if leads.len() < before {
+            self.staleness.mark();
+            if leads.is_empty() {
+                return Err("the graph is stale".into());
+            }
+        }
+        Ok(leads)
+    }
+
+    fn verified_repo_map(
+        &self,
+        store: &GraphStore,
+        mut map: RepoMap,
+        deadline: Instant,
+    ) -> Result<RepoMap, String> {
+        if self.route != Route::Daemon || map.files.is_empty() {
+            return Ok(map);
+        }
+        let full = map.files.len() <= REPO_MAP_FULL_VERIFY_FILES;
+        let mut checked = HashSet::new();
+        loop {
+            let mut stale = HashSet::new();
+            let mut verify = |path: &str| {
+                if Instant::now() >= deadline {
+                    return Err("out of time".to_owned());
+                }
+                if checked.insert(path.to_owned()) {
+                    if !full && checked.len() > REPO_MAP_SAMPLE_VERIFY_FILES {
+                        return Err("the graph is stale".to_owned());
+                    }
+                    if !self.file_matches_graph(store, path) {
+                        self.staleness.mark();
+                        stale.insert(path.to_owned());
+                    }
+                }
+                Ok(())
+            };
+            if full {
+                for file in &map.files {
+                    verify(&file.path)?;
+                }
+            } else {
+                // Selection depends on scores and primary-file area boundaries.
+                // Re-run the renderer after removal to check any replacements.
+                super::kinds::map_lines_with_paths(&map, &mut verify)?;
+            }
+            if stale.is_empty() {
+                return Ok(map);
+            }
+            map.files.retain(|file| !stale.contains(&file.path));
+            map.tops.retain(|top| !stale.contains(&top.path));
+            map.mains.retain(|top| !stale.contains(&top.path));
+            map.symbols = map.files.iter().map(|file| file.symbols).sum();
+            if map.files.is_empty() {
+                return Err("the graph is stale".into());
+            }
+            if full {
+                return Ok(map);
+            }
+        }
+    }
+
     /// The plain-word leads from the graph: the one this brief already opened,
-    /// or, on the daemon route, where nothing else of a plain prompt's brief
-    /// opens it, a fresh one whose currency check (a walk of the tree) runs on
-    /// a connection of its own while the corpus is read; a stale graph's leads
-    /// are dropped.
+    /// or, on the daemon route, the published graph verified by its stored
+    /// freshness signature plus per-file `blob_oid` checks on returned leads.
     fn graph_word_leads(
         &self,
         query: &str,
@@ -164,19 +288,11 @@ impl Live {
             .unwrap_or_else(PoisonError::into_inner)
             .is_some();
         if opened || self.route == Route::Local {
-            return self.with_graph(|store| super::words::leads(store, query, limit, deadline));
+            return self
+                .with_graph(|store| self.verified_word_leads(store, query, limit, deadline));
         }
-        // The reading connection opens first, so the checking one never meets
-        // a database another connection is still recovering.
-        let store = open_graph(&self.root)?;
-        std::thread::scope(|scope| {
-            let current = scope.spawn(|| graph_current(&self.root, &open_graph(&self.root)?));
-            let leads = super::words::leads(&store, query, limit, deadline);
-            current
-                .join()
-                .unwrap_or_else(|_| Err("the graph check panicked".into()))?;
-            leads
-        })
+        let store = open_published_graph(&self.root)?;
+        self.verified_word_leads(&store, query, limit, deadline)
     }
 
     /// The text index, once proven to only need reading.
@@ -746,9 +862,35 @@ impl Evidence for Live {
             if Instant::now() >= deadline {
                 return Err("out of time".to_owned());
             }
-            query
+            if self.route == Route::Daemon {
+                let target = query.file();
+                let indexed = store
+                    .file_by_path(target)
+                    .map_err(|error| error.to_string())?
+                    .is_some();
+                if indexed {
+                    if !self.file_matches_graph(store, target) {
+                        self.staleness.mark();
+                        return Err("the graph is stale".to_owned());
+                    }
+                } else if self.root.join(target).exists() {
+                    self.staleness.mark();
+                    return Err("the graph is stale".to_owned());
+                }
+            }
+            let answer = query
                 .read(store, &self.root, deadline)
-                .map_err(|error| error.to_string())
+                .map_err(|error| error.to_string())?;
+            if self.route == Route::Daemon
+                && answer
+                    .paths
+                    .iter()
+                    .any(|path| !self.file_matches_graph(store, path))
+            {
+                self.staleness.mark();
+                return Err("the graph is stale".to_owned());
+            }
+            Ok(answer)
         })
     }
 
@@ -775,7 +917,10 @@ impl Evidence for Live {
         if Instant::now() >= deadline {
             return Err("out of time".to_string());
         }
-        self.with_graph(graph_reads::read_repo_map)
+        self.with_graph(|store| {
+            let map = graph_reads::read_repo_map(store)?;
+            self.verified_repo_map(store, map, deadline)
+        })
     }
 
     fn changes(&self, scope: ChangeScope, deadline: Instant) -> Result<Changes, String> {
@@ -791,7 +936,21 @@ impl Evidence for Live {
         if Instant::now() >= deadline {
             return Err("out of time".to_string());
         }
-        self.with_graph(|store| graph_reads::read_symbols_like(store, terms, limit))
+        self.with_graph(|store| {
+            let mut hits = graph_reads::read_symbols_like(store, terms, limit)?;
+            if self.route != Route::Daemon || hits.is_empty() {
+                return Ok(hits);
+            }
+            let before = hits.len();
+            hits.retain(|hit| self.file_matches_graph(store, &hit.path));
+            if hits.len() < before {
+                self.staleness.mark();
+                if hits.is_empty() {
+                    return Err("the graph is stale".into());
+                }
+            }
+            Ok(hits)
+        })
     }
 
     fn flow_tree(
@@ -804,7 +963,18 @@ impl Evidence for Live {
         if Instant::now() >= deadline {
             return Err("out of time".to_string());
         }
-        self.with_graph(|store| graph_reads::read_callee_tree(store, uid, depth, limit))
+        self.with_graph(|store| {
+            let nodes = graph_reads::read_callee_tree(store, uid, depth, limit)?;
+            if self.route == Route::Daemon
+                && nodes
+                    .iter()
+                    .any(|node| !self.file_matches_graph(store, &node.path))
+            {
+                self.staleness.mark();
+                return Err("the graph is stale".into());
+            }
+            Ok(nodes)
+        })
     }
 
     fn lines_at(
@@ -913,6 +1083,20 @@ fn index_current(root: &Path) -> bool {
             state.base_oid == base_oid && state.delta_oid.as_deref() == Some(head.as_str())
         })
         && Shard::open(&delta_shard_path(&dir)).is_ok_and(|delta| delta.extractor_id() == extractor)
+}
+
+/// The published graph, read-only, once its extractor version and stored
+/// freshness key confirm a signed publication (no client-side tree walk).
+fn open_published_graph(root: &Path) -> Result<GraphStore, String> {
+    let store = open_graph(root)?;
+    let stored = store
+        .meta_get(FRESHNESS_KEY)
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| "the graph freshness is unknown".to_string())?;
+    if stored.is_empty() || stored == FRESHNESS_WITHHELD {
+        return Err("the graph is stale".to_string());
+    }
+    Ok(store)
 }
 
 /// The published graph, read-only, once its extractor version and source
@@ -1946,14 +2130,16 @@ mod tests {
         use pixel_graph::store::SymbolKind;
         let (_root_tmp, root) = scratch("word-leads");
         std::fs::create_dir_all(root.join("src")).unwrap();
-        std::fs::write(root.join("src/rename.rs"), "pub fn rename_symbol() {}\n").unwrap();
+        let source = b"pub fn rename_symbol() {}\n";
+        std::fs::write(root.join("src/rename.rs"), source).unwrap();
         let dir = root.join(pixel_index::index::SHARD_DIR);
         std::fs::create_dir_all(&dir).unwrap();
         let mut store = GraphStore::open(&dir.join(pixel_daemon::api::GRAPH_DB_FILE)).unwrap();
         store
             .meta_set(EXTRACTOR_VERSION_KEY, EXTRACTOR_VERSION)
             .unwrap();
-        let file = store.replace_file("src/rename.rs", "oid", "rust").unwrap();
+        let oid = pixel_graph::build::content_oid(source);
+        let file = store.replace_file("src/rename.rs", &oid, "rust").unwrap();
         store
             .insert_symbol(
                 file,
@@ -1988,8 +2174,21 @@ mod tests {
                 .collect::<Vec<_>>(),
             [("src/rename.rs", 1)]
         );
+        assert_eq!(live.staleness.line(), None);
         // Read on connections of their own: the brief's graph is not opened.
         assert!(live.graph.lock().unwrap().is_none());
+
+        // An unwatched edit drifts from files.blob_oid: the stale lead must be
+        // dropped and staleness recorded.
+        std::fs::write(root.join("src/rename.rs"), "pub fn other_action() {}\n").unwrap();
+        let drifted = Live::new(&root, Route::Daemon);
+        assert_eq!(
+            drifted
+                .graph_word_leads("renaming symbols", 8, deadline)
+                .unwrap_err(),
+            "the graph is stale"
+        );
+        assert!(drifted.staleness.line().is_some());
         std::fs::remove_dir_all(&root).unwrap();
     }
 
@@ -3004,5 +3203,194 @@ mod tests {
             "the graph freshness is unknown"
         );
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn daemon_route_direct_graph_reads_reject_unwatched_rename_and_surface_staleness() {
+        use super::super::chain::{self, Around, Gate};
+        use super::super::relevance;
+
+        let (_root_tmp, root) = scratch("daemon-published-graph");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("src/a.rs"),
+            "pub fn legacy_dispatch() {\n    fn inner() {}\n    inner();\n}\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("src/other.rs"), "pub fn stable_worker() {}\n").unwrap();
+        let dir = root.join(pixel_index::index::SHARD_DIR);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join(pixel_daemon::api::GRAPH_DB_FILE);
+        pixel_graph::build::build_graph(&root, &db).unwrap();
+
+        // Unwatched edit on disk: local route rejects the whole graph as stale,
+        // while the daemon route avoids a full-tree walk yet still verifies each
+        // returned file's blob_oid so stale renamed symbols never render silently.
+        std::fs::write(
+            root.join("src/a.rs"),
+            "pub fn modern_dispatch() {\n    fn inner() {}\n    inner();\n}\n",
+        )
+        .unwrap();
+        let deadline = Instant::now() + WINDOW;
+
+        let fresh_lookup = Live::new(&root, Route::Daemon);
+        let kept = fresh_lookup
+            .find_symbols(&["stable".into()], 10, deadline)
+            .unwrap();
+        assert_eq!(
+            kept.iter().map(|hit| hit.name.as_str()).collect::<Vec<_>>(),
+            ["stable_worker"]
+        );
+        assert_eq!(fresh_lookup.staleness.line(), None);
+
+        let daemon = Live::new(&root, Route::Daemon);
+        assert_eq!(
+            daemon
+                .find_symbols(&["legacy".into()], 10, deadline)
+                .unwrap_err(),
+            "the graph is stale"
+        );
+        assert!(daemon.staleness.line().is_some());
+        assert_eq!(
+            daemon
+                .flow_tree("legacy_dispatch", 2, 10, deadline)
+                .unwrap_err(),
+            "the graph is stale"
+        );
+        assert_eq!(
+            daemon
+                .graph_word_leads("legacy dispatch", 8, deadline)
+                .unwrap_err(),
+            "the graph is stale"
+        );
+        let scoped = super::super::scoped_calls::Query::parse(
+            "calls to inner declared in legacy_dispatch (src/a.rs)",
+        )
+        .expect("scoped query parses");
+        assert_eq!(
+            daemon.scoped_calls(&scoped, deadline).unwrap_err(),
+            "the graph is stale"
+        );
+
+        // End-to-end rendered brief: overview map on the daemon route must drop
+        // the renamed symbol from src/a.rs, keep stable_worker, and carry the
+        // staleness notice so stale graph evidence never renders as current.
+        let brief_root = root.clone();
+        let finished = chain::try_start_with(
+            "give me an overview of this repository",
+            Gate {
+                enabled: true,
+                indexed: true,
+            },
+            WINDOW,
+            move |_| Box::new(Live::new(&brief_root, Route::Daemon)),
+            |_, _| None,
+            relevance::judge,
+            Around {
+                pack: super::super::region_pack::Limit::of(1),
+                ..Around::default()
+            },
+        )
+        .unwrap()
+        .finish_with_record();
+        let rendered = finished.text.expect("overview brief rendered");
+        assert!(
+            !rendered.contains("legacy_dispatch"),
+            "old renamed symbol must not appear silently in rendered brief: {rendered}"
+        );
+        assert!(rendered.contains("stable_worker"), "{rendered}");
+        assert!(
+            rendered.contains("staleness:"),
+            "rendered brief must carry staleness notice when a file drifted: {rendered}"
+        );
+
+        // An unwatched file rename (original path removed from disk) is caught
+        // the same way: old path and symbol are absent and staleness is surfaced.
+        std::fs::rename(root.join("src/a.rs"), root.join("src/modern.rs")).unwrap();
+        let renamed_root = root.clone();
+        let after_rename = chain::try_start_with(
+            "give me an overview of this repository",
+            Gate {
+                enabled: true,
+                indexed: true,
+            },
+            WINDOW,
+            move |_| Box::new(Live::new(&renamed_root, Route::Daemon)),
+            |_, _| None,
+            relevance::judge,
+            Around {
+                pack: super::super::region_pack::Limit::of(1),
+                ..Around::default()
+            },
+        )
+        .unwrap()
+        .finish_with_record();
+        let renamed_brief = after_rename.text.expect("overview brief after rename");
+        assert!(
+            !renamed_brief.contains("legacy_dispatch"),
+            "{renamed_brief}"
+        );
+        assert!(!renamed_brief.contains("src/a.rs"), "{renamed_brief}");
+        assert!(renamed_brief.contains("stable_worker"), "{renamed_brief}");
+        assert!(renamed_brief.contains("staleness:"), "{renamed_brief}");
+
+        let local = Live::new(&root, Route::Local);
+        assert_eq!(
+            local.with_graph(|_| Ok(())).unwrap_err(),
+            "the graph is stale"
+        );
+
+        // A withheld signature is still rejected on the daemon route.
+        let store = GraphStore::open(&db).unwrap();
+        store.meta_set(FRESHNESS_KEY, FRESHNESS_WITHHELD).unwrap();
+        drop(store);
+        let daemon_withheld = Live::new(&root, Route::Daemon);
+        assert_eq!(
+            daemon_withheld.with_graph(|_| Ok(())).unwrap_err(),
+            "the graph is stale"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn large_overview_should_verify_ranked_declarations_and_their_replacements() {
+        let (_tmp, root) = scratch("large-overview");
+        let src = root.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        for n in 0..252 {
+            std::fs::write(
+                src.join(format!("a{n:03}.rs")),
+                format!("fn helper{n}() {{}}\n"),
+            )
+            .unwrap();
+        }
+        // Five public types outrank every helper. The fifth enters the rendered
+        // four only after the first stale declaration is removed.
+        for n in 0..5 {
+            std::fs::write(
+                src.join(format!("z{n}.rs")),
+                format!("pub struct Model{n};\n"),
+            )
+            .unwrap();
+        }
+        let dir = root.join(pixel_index::index::SHARD_DIR);
+        std::fs::create_dir_all(&dir).unwrap();
+        pixel_graph::build::build_graph(&root, &dir.join(pixel_daemon::api::GRAPH_DB_FILE))
+            .unwrap();
+        for n in [0, 4] {
+            std::fs::write(src.join(format!("z{n}.rs")), "pub struct Renamed;\n").unwrap();
+        }
+        let live = Live::new(&root, Route::Daemon);
+        let map = live.repo_map(Instant::now() + WINDOW).unwrap();
+        let shown = super::super::kinds::map_lines(&map).join("\n");
+        assert!(
+            !shown.contains("Model0") && !shown.contains("Model4"),
+            "{shown}"
+        );
+        assert!(
+            shown.contains("Model1") && shown.contains("helper0"),
+            "{shown}"
+        );
+        assert!(live.staleness.line().is_some());
     }
 }
