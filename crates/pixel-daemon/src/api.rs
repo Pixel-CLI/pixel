@@ -9,7 +9,7 @@
 
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{Read, Seek, SeekFrom};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
@@ -459,64 +459,20 @@ enum TargetsMode<'a> {
 /// Cached outcome of the 90-day `git log` activity scan.
 type CachedActivity = Result<rustc_hash::FxHashMap<String, f64>, String>;
 
-/// Cached row counts of `graph.v2.db` paired with the db, WAL and SHM file
-/// stamp they were counted at, so `status` avoids re-scanning multi-million-row
-/// tables while no write or WAL commit has occurred.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct GraphFileStamp {
-    dev: u64,
-    ino: u64,
-    len: u64,
-    mtime_ns: i64,
-    db_change_counter: [u8; 4],
-    wal_ino: u64,
-    wal_len: u64,
-    wal_mtime_ns: i64,
-    shm_header: [u8; 48],
+/// SQLite's data_version is comparable only on the same connection. Keep a
+/// dedicated reader so every write comes from another connection. Opening and
+/// closing raw DB or SHM descriptors can release other readers' POSIX locks.
+struct GraphCountsCache {
+    identity: (u64, u64),
+    reader: GraphStore,
+    version: i64,
+    counts: (u64, u64, u64, u64),
 }
 
-fn graph_file_stamp(db: &Path) -> Option<GraphFileStamp> {
-    use std::os::unix::fs::MetadataExt;
-    let meta = std::fs::metadata(db).ok()?;
-    let mtime_ns = meta
-        .mtime()
-        .saturating_mul(1_000_000_000)
-        .saturating_add(meta.mtime_nsec());
-    let mut db_change_counter = [0u8; 4];
-    if let Ok(mut file) = std::fs::File::open(db)
-        && file.seek(SeekFrom::Start(24)).is_ok()
-    {
-        let _ = file.read_exact(&mut db_change_counter);
-    }
-    let mut wal = db.as_os_str().to_os_string();
-    wal.push("-wal");
-    let (wal_ino, wal_len, wal_mtime_ns) =
-        std::fs::metadata(Path::new(&wal)).map_or((0, 0, 0), |w| {
-            (
-                w.ino(),
-                w.len(),
-                w.mtime()
-                    .saturating_mul(1_000_000_000)
-                    .saturating_add(w.mtime_nsec()),
-            )
-        });
-    let mut shm = db.as_os_str().to_os_string();
-    shm.push("-shm");
-    let mut shm_header = [0u8; 48];
-    if let Ok(mut file) = std::fs::File::open(Path::new(&shm)) {
-        let _ = file.read_exact(&mut shm_header);
-    }
-    Some(GraphFileStamp {
-        dev: meta.dev(),
-        ino: meta.ino(),
-        len: meta.len(),
-        mtime_ns,
-        db_change_counter,
-        wal_ino,
-        wal_len,
-        wal_mtime_ns,
-        shm_header,
-    })
+fn data_version(reader: &GraphStore) -> rusqlite::Result<i64> {
+    reader
+        .conn()
+        .pragma_query_value(None, "data_version", |row| row.get(0))
 }
 
 /// Device and inode of the history db, `None` when it does not exist.
@@ -540,6 +496,8 @@ pub struct Service {
     read_only: bool,
     reader_generation: u64,
     graph: Option<GraphStore>,
+    /// Captured at validation, never inferred from an arbitrary DB on disk.
+    verified_signature: Option<String>,
     /// Watcher-driven graph updates that failed (a locked db, an unreadable
     /// row). Counted so `status` shows a daemon that is serving an index it
     /// could not keep in sync.
@@ -609,8 +567,8 @@ pub struct Service {
     /// hits on both successes and failures.
     #[cfg(test)]
     activity_scans: usize,
-    /// Cached `GraphStore::counts()` for `status`, keyed by the db + WAL stamp.
-    graph_counts_cache: Option<(GraphFileStamp, (u64, u64, u64, u64))>,
+    /// Cached status counts from one SQLite snapshot.
+    graph_counts_cache: Option<GraphCountsCache>,
     /// `GraphStore::counts()` queries actually run by `status`, for tests that
     /// verify cache hits and external WAL invalidation.
     #[cfg(test)]
@@ -786,6 +744,7 @@ pub(crate) struct PublishedSnapshot {
     pub generation: u64,
     pub snapshot: SnapshotInfo,
     pub sampled_at: Instant,
+    pub graph_signature: Option<String>,
 }
 
 /// Version of a coherently published index/graph pair, not a filesystem snapshot.
@@ -907,6 +866,7 @@ impl Service {
             read_only: false,
             reader_generation: 0,
             graph: None,
+            verified_signature: None,
             graph_failures: FailureLog::default(),
             watcher_failures: FailureLog::default(),
             watch: None,
@@ -965,6 +925,7 @@ impl Service {
             read_only: true,
             reader_generation: 0,
             graph: None,
+            verified_signature: None,
             graph_failures: FailureLog::default(),
             watcher_failures: FailureLog::default(),
             watch: None,
@@ -1083,9 +1044,11 @@ impl Service {
             return None;
         }
         self.graph.as_ref()?.conn().execute_batch("BEGIN").ok()?;
+        self.verified_signature = published.graph_signature;
         self.reader_snapshot = Some(published.snapshot);
         let response = self.handle(req.clone());
         self.reader_snapshot = None;
+        self.verified_signature = None;
         if let Some(graph) = &self.graph {
             let _ = graph.conn().execute_batch("ROLLBACK");
         }
@@ -1285,13 +1248,14 @@ impl Service {
         #[cfg(test)]
         let mut before_swap = self.before_swap.take();
         let mut signed_fresh_graph = false;
+        if !graph_files.is_empty() {
+            self.verified_signature = None;
+            self.graph = None;
+        }
         if !graph_files.is_empty() && db.exists() {
             let lock = GraphLock::try_acquire(&db);
-            if lock.is_none() {
-                // Another process holds the graph (a rebuild that will swap
-                // the file): leave it to the next graph op, which sees the drift.
-                self.graph = None;
-            } else {
+            // If another writer holds the lock, the next graph op checks drift.
+            if lock.is_some() {
                 // Never incrementally sign or retain a graph written by an
                 // older extractor or mismatched source switch: leave it on the
                 // rebuild path so `ensure_graph` / `graph --if-stale` rebuilds.
@@ -1299,9 +1263,7 @@ impl Service {
                     .ok()
                     .and_then(|store| pixel_graph::build::extractor_is_current(&store).ok())
                     == Some(false);
-                if incompatible {
-                    self.graph = None;
-                } else {
+                if !incompatible {
                     let updated = bridge::update_files_gated(
                         &self.root,
                         &db,
@@ -1318,17 +1280,13 @@ impl Service {
                     self.graph_counts_cache = None;
                     match updated {
                         Ok(pixel_graph::build::Publication::Signed) => {
-                            let store = GraphStore::open(&db).ok().filter(|store| {
-                                pixel_graph::build::extractor_is_current(store).unwrap_or(false)
-                            });
-                            signed_fresh_graph = store.is_some();
-                            self.graph = store;
+                            let store = GraphStore::open(&db).ok();
+                            self.verified_signature = store.as_ref().and_then(published_signature);
+                            signed_fresh_graph = self.verified_signature.is_some();
+                            self.graph = store.filter(|_| signed_fresh_graph);
                         }
-                        Ok(pixel_graph::build::Publication::Withheld) => {
-                            self.graph = None;
-                        }
+                        Ok(pixel_graph::build::Publication::Withheld) => {}
                         Err(error) => {
-                            self.graph = None;
                             self.note_graph_update_failure(
                                 &format!("batch of {} file(s) from {}", files.len(), files[0].0),
                                 &error,
@@ -1352,6 +1310,7 @@ impl Service {
             generation: state.generation,
             snapshot,
             sampled_at,
+            graph_signature: self.verified_signature.clone(),
         });
         self.meaning.nudge(state.generation);
     }
@@ -1502,7 +1461,9 @@ impl Service {
             // The stat→hash memo keeps files unchanged since the last walk
             // from being re-read and re-hashed (the post-edit hot path).
             match bridge::tree_delta_cached(&self.root, &db, &mut self.hash_cache) {
-                Ok(Some(delta)) if delta.fresh => {}
+                Ok(Some(delta)) if delta.fresh => {
+                    self.verified_signature = Some(delta.signature);
+                }
                 Ok(Some(delta)) => {
                     let pct = incremental_max_pct();
                     if incremental_allowed(delta.changed_count(), delta.indexed_files, pct) {
@@ -1549,6 +1510,7 @@ impl Service {
     ) -> Result<Value, String> {
         let db = self.graph_db_path();
         self.graph.take();
+        self.verified_signature = None;
         let started = Instant::now();
         // Released before a fallback rebuild, which takes it again.
         let applied = {
@@ -1563,6 +1525,7 @@ impl Service {
         let build_ms = started.elapsed().as_millis() as u64;
         let store = GraphStore::open(&db).map_err(|e| e.to_string())?;
         let (files, symbols, edges, unresolved) = store.counts().map_err(|e| e.to_string())?;
+        self.verified_signature = Some(delta.signature.clone());
         self.graph = Some(store);
         Ok(json!({
             "graph_built": true,
@@ -1588,6 +1551,8 @@ impl Service {
         // database while this one does.
         let _lock = GraphLock::acquire(&db)?;
         self.graph.take();
+        self.verified_signature = None;
+        self.graph_counts_cache = None;
         remove_sqlite_files(&tmp)?;
         let started = Instant::now();
         let mut stats = bridge::build_graph(&self.root, &tmp)?;
@@ -1617,6 +1582,7 @@ impl Service {
         })?;
         remove_sqlite_sidecars(&tmp)?;
         self.graph = Some(GraphStore::open(&db).map_err(|error| error.to_string())?);
+        self.verified_signature = self.graph.as_ref().and_then(published_signature);
         stats["phases"]["publish_ms"] = json!(millis(publish.elapsed()));
         Ok((stats, started.elapsed().as_millis() as u64))
     }
@@ -1838,6 +1804,8 @@ impl Service {
         if mutates_repo {
             // HEAD, a branch or the tree may have moved, failure or not.
             self.unpublish_snapshot();
+            self.verified_signature = None;
+            self.graph = None;
             self.activity_cache = None;
         }
         match result {
@@ -1861,7 +1829,7 @@ impl Service {
                         } else {
                             (self.repo_snapshot_with_dirty_ttl(dirty_ttl), false)
                         };
-                    if !mutates_repo && !reused {
+                    if !self.read_only && !mutates_repo && !reused {
                         self.publish_snapshot(&snapshot);
                     }
                     env = env.with_snapshot(if full_dirty_list {
@@ -1926,6 +1894,7 @@ impl Service {
             generation,
             snapshot: snapshot.clone().compact(),
             sampled_at,
+            graph_signature: self.verified_signature.clone(),
         });
     }
 
@@ -2505,29 +2474,27 @@ impl Service {
             return unavailable(TargetsFactsUnavailableReason::GraphMissing);
         }
         let mut local_graph: Option<LocalReadGraph> = None;
-        let graph_signature = if self.read_only {
-            match self.graph.as_ref().map(published_signature) {
-                Some(Some(signature)) => signature,
+        let graph_signature = if self.read_only || stale_ok {
+            // At restart the index can already cover a new HEAD while the
+            // graph still describes the previous one. Only the writer's
+            // verified signature binds these two sources. A replica already
+            // holds a read transaction. Pin the writer's reads as well.
+            let Some(expected) = &self.verified_signature else {
+                return unavailable(TargetsFactsUnavailableReason::GraphStale);
+            };
+            let store = if self.read_only {
+                self.graph.as_ref()
+            } else {
+                local_graph = LocalReadGraph::open(&graph_path);
+                local_graph.as_ref().map(LocalReadGraph::store)
+            };
+            match store.and_then(published_signature) {
+                Some(signature) if signature == *expected => signature,
                 _ => return unavailable(TargetsFactsUnavailableReason::GraphStale),
             }
-        } else if stale_ok {
-            if self.graph.is_none() {
-                local_graph = LocalReadGraph::open(&graph_path);
-            }
-            let store = local_graph
-                .as_ref()
-                .map(LocalReadGraph::store)
-                .or(self.graph.as_ref());
-            match store.and_then(published_signature) {
-                Some(signature) => signature,
-                None => {
-                    if local_graph.is_none() {
-                        self.graph = None;
-                    }
-                    return unavailable(TargetsFactsUnavailableReason::GraphStale);
-                }
-            }
         } else {
+            self.verified_signature = None;
+            self.graph = None;
             let graph = match GraphStore::open_read_only(&graph_path) {
                 Ok(graph) => graph,
                 Err(_) => return unavailable(TargetsFactsUnavailableReason::GraphStale),
@@ -2535,6 +2502,7 @@ impl Service {
             match bridge::tree_delta_cached(&self.root, &graph_path, &mut self.hash_cache) {
                 Ok(Some(delta)) if delta.fresh => {
                     self.graph = Some(graph);
+                    self.verified_signature = Some(delta.signature.clone());
                     delta.signature
                 }
                 _ => return unavailable(TargetsFactsUnavailableReason::GraphStale),
@@ -3732,6 +3700,10 @@ impl Service {
             Ok(delta) => delta,
             Err(error) => return Err(format!("evaluate: {error}")),
         };
+        self.verified_signature = delta
+            .as_ref()
+            .filter(|d| d.fresh)
+            .map(|d| d.signature.clone());
         match gate_action(delta.as_ref(), incremental_max_pct()) {
             GateAction::Ready => Ok(Ok(None)),
             GateAction::Incremental => {
@@ -3969,46 +3941,57 @@ impl Service {
         self.meaning = meaning;
     }
 
+    fn status_counts(&mut self, db: &Path) -> Result<(u64, u64, u64, u64), String> {
+        use std::os::unix::fs::MetadataExt;
+
+        let meta = std::fs::metadata(db).map_err(|e| e.to_string())?;
+        let identity = (meta.dev(), meta.ino());
+        let reader = match self.graph_counts_cache.take() {
+            Some(cache) if cache.identity == identity => {
+                if data_version(&cache.reader).map_err(|e| e.to_string())? == cache.version {
+                    let counts = cache.counts;
+                    self.graph_counts_cache = Some(cache);
+                    return Ok(counts);
+                }
+                cache.reader
+            }
+            _ => GraphStore::open_read_only(db).map_err(|e| e.to_string())?,
+        };
+        #[cfg(test)]
+        {
+            self.graph_count_scans += 1;
+        }
+        // Pin the version and all four counts to the same WAL snapshot.
+        let tx = reader
+            .conn()
+            .unchecked_transaction()
+            .map_err(|e| e.to_string())?;
+        let version = data_version(&reader).map_err(|e| e.to_string())?;
+        let counts = reader.counts().map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
+        self.graph_counts_cache = Some(GraphCountsCache {
+            identity,
+            reader,
+            version,
+            counts,
+        });
+        Ok(counts)
+    }
+
     fn op_status(&mut self) -> Result<Value, String> {
         self.poll_embedder_download();
         let s = self.index.read_or_recover().status();
         let db = self.graph_db_path();
         let graph = if db.exists() {
-            let stamp = graph_file_stamp(&db);
-            let cached = stamp.and_then(|current| {
-                self.graph_counts_cache
-                    .filter(|(at, _)| *at == current)
-                    .map(|(_, counts)| counts)
-            });
-            if let Some((files, symbols, edges, unresolved)) = cached {
-                json!({
+            match self.status_counts(&db) {
+                Ok((files, symbols, edges, unresolved)) => json!({
                     "present": true,
                     "files": files,
                     "symbols": symbols,
                     "edges": edges,
                     "unresolved_calls": unresolved,
-                })
-            } else {
-                #[cfg(test)]
-                {
-                    self.graph_count_scans += 1;
-                }
-                match GraphStore::open_read_only(&db).and_then(|store| store.counts()) {
-                    Ok(counts) => {
-                        if let Some(current) = stamp {
-                            self.graph_counts_cache = Some((current, counts));
-                        }
-                        let (files, symbols, edges, unresolved) = counts;
-                        json!({
-                            "present": true,
-                            "files": files,
-                            "symbols": symbols,
-                            "edges": edges,
-                            "unresolved_calls": unresolved,
-                        })
-                    }
-                    Err(e) => json!({"present": true, "error": e.to_string()}),
-                }
+                }),
+                Err(error) => json!({"present": true, "error": error}),
             }
         } else {
             self.graph_counts_cache = None;
@@ -8030,6 +8013,28 @@ mod tests {
         assert_eq!(stated_lag(&fresh), (None, Vec::new()));
         assert_eq!(reader.git_state.lookups, 0, "a replica spawned git");
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn stale_facts_should_reject_an_unpublished_signature_even_with_the_same_extractor() {
+        let (_scratch, root) = login_repo("stale-ok-signature");
+        let mut writer = Service::open(&root).unwrap();
+        writer.ensure_graph().unwrap();
+        let req = relevance_request(true);
+        assert_eq!(writer.handle(req.clone()).data()["status"], "available");
+        let mut reader = writer.read_replica();
+        let db = GraphStore::open(&writer.graph_db_path()).unwrap();
+        db.meta_set(pixel_graph::build::FRESHNESS_KEY, "0000000000000000")
+            .unwrap();
+        for answer in [
+            reader.read_answer(&req, &|| None).unwrap(),
+            writer.handle(req),
+        ] {
+            assert_eq!(
+                answer.data(),
+                &json!({"status":"unavailable","reason":"graph_stale"})
+            );
+        }
     }
 
     /// A replica vouches only for a graph the current extractor wrote: one
@@ -13439,6 +13444,59 @@ mod tests {
     }
 
     #[test]
+    fn status_should_preserve_a_live_readers_wal_lock() {
+        const CHILD_DB: &str = "PIXEL_TEST_STATUS_CHECKPOINT_DB";
+        const BUSY: &str = "PIXEL_TEST_STATUS_CHECKPOINT_BUSY";
+        // A second connection in this process shares SQLite's lock bookkeeping.
+        // Only a different process can tell if the kernel still holds the lock.
+        if let Some(db) = std::env::var_os(CHILD_DB) {
+            let store = GraphStore::open(Path::new(&db)).unwrap();
+            store.conn().busy_timeout(Duration::ZERO).unwrap();
+            let busy: i64 = store
+                .conn()
+                .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(busy.to_string(), std::env::var(BUSY).unwrap());
+            return;
+        }
+
+        let (_scratch, root) = login_repo("status-reader-lock");
+        let mut service = Service::open(&root).unwrap();
+        service.ensure_graph().unwrap();
+        let db = service.graph_db_path();
+        let check = |busy: bool| {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "api::tests::status_should_preserve_a_live_readers_wal_lock",
+                ])
+                .env(CHILD_DB, &db)
+                .env(BUSY, u8::from(busy).to_string())
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "{output:?}"
+            );
+        };
+        let writer = GraphStore::open(&db).unwrap();
+        writer.meta_set("probe", "before").unwrap();
+        let reader = GraphStore::open_read_only(&db).unwrap();
+        reader.conn().execute_batch("BEGIN").unwrap();
+        assert_eq!(reader.meta_get("probe").unwrap().as_deref(), Some("before"));
+        writer.meta_set("probe", "after").unwrap();
+        check(true);
+        assert_eq!(
+            service.handle(Request::Status {}).data()["graph"]["files"],
+            2
+        );
+        check(true);
+        reader.conn().execute_batch("ROLLBACK").unwrap();
+        check(false);
+    }
+
+    #[test]
     fn status_should_cache_graph_counts_until_graph_changes() {
         let (_scratch, root) = tmpdir("status-counts-cache");
         std::fs::write(root.join("a.rs"), "pub fn alpha() {}\n").unwrap();
@@ -13605,7 +13663,7 @@ mod tests {
                     },
                     _ => unreachable!(),
                 };
-                let resp = service.handle(req);
+                let resp = service.handle(req.clone());
                 assert!(resp.ok, "{mode}: {resp:?}");
                 assert!(
                     resp.data()["graph_build"].is_null(),
@@ -13621,7 +13679,15 @@ mod tests {
                 );
                 match mode {
                     "facts_full" | "facts_relevance" => {
-                        assert_eq!(resp.data()["status"], "available", "{mode}: {resp:?}");
+                        // The index covers the new commit but the stored graph
+                        // still defines alpha. Neither route may pair them.
+                        let replica = service.read_replica().read_answer(&req, &|| None).unwrap();
+                        for answer in [&resp, &replica] {
+                            assert_eq!(
+                                answer.data(),
+                                &json!({"status":"unavailable","reason":"graph_stale"})
+                            );
+                        }
                     }
                     "eval" => {
                         assert_eq!(resp.data()["status"], "established", "{mode}: {resp:?}");
@@ -13641,6 +13707,12 @@ mod tests {
                 symbol_count(&mut service, "gamma_new"),
                 1,
                 "{mode}: strict lookup must see offline commit"
+            );
+            let recovered = service.handle(relevance_request(true));
+            assert_eq!(
+                recovered.data()["status"],
+                "available",
+                "{mode}: {recovered:?}"
             );
             let _ = std::fs::remove_dir_all(&root);
         }
@@ -14124,6 +14196,55 @@ mod tests {
             "{replica_facts:?}"
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn replica_should_not_extend_the_writers_dirty_sample() {
+        let (_scratch, root) = login_repo("replica-dirty-expiry");
+        let mut writer = Service::open(&root).unwrap();
+        writer.ensure_graph().unwrap();
+        writer.note_watch_ready(WatchReport {
+            dirs: 1,
+            recursive: true,
+            elapsed: Duration::ZERO,
+            git_dir: true,
+        });
+        let mut req = search_request("login");
+        if let Request::Search { stale_ok, .. } = &mut req {
+            *stale_ok = true;
+        }
+        let before = writer
+            .handle(req.clone())
+            .snapshot
+            .unwrap()
+            .dirty_count
+            .unwrap();
+        std::fs::create_dir(root.join("vendor")).unwrap();
+        std::fs::write(root.join("vendor/new.txt"), "not watched").unwrap();
+        let expired = Instant::now() - WATCHED_REF_TTL - Duration::from_secs(1);
+        writer.git_state.dirty.as_mut().unwrap().0 = expired;
+        writer
+            .published_snapshot
+            .write_or_recover()
+            .as_mut()
+            .unwrap()
+            .sampled_at = expired;
+        let mut replica = writer.read_replica();
+        let borrowed = replica.read_answer(&req, &|| None).unwrap();
+        assert_eq!(borrowed.snapshot.unwrap().dirty_count, Some(before));
+        assert_eq!(
+            writer
+                .published_snapshot
+                .read_or_recover()
+                .as_ref()
+                .unwrap()
+                .sampled_at,
+            expired
+        );
+        assert_eq!(
+            writer.handle(req).snapshot.unwrap().dirty_count,
+            Some(before + 1)
+        );
     }
 
     #[test]
