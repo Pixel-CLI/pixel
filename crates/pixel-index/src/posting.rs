@@ -93,10 +93,17 @@ where
             if children.is_empty() {
                 return all_docs(total_docs);
             }
-            let mut lists: Vec<Vec<u32>> = children
-                .iter()
-                .map(|c| resolve_query(c, total_docs, lookup))
-                .collect();
+            // Case-insensitive literals expand into many spellings. One
+            // missing gram rules out that entire spelling before we decode
+            // the rest of its posting lists.
+            let mut lists = Vec::with_capacity(children.len());
+            for child in children {
+                let list = resolve_query(child, total_docs, lookup);
+                if list.is_empty() {
+                    return list;
+                }
+                lists.push(list);
+            }
             lists.sort_by_key(Vec::len);
             let mut result = lists.swap_remove(0);
             for list in &lists {
@@ -110,7 +117,12 @@ where
         GramQuery::Or(children) => {
             let mut result: Vec<u32> = Vec::new();
             for child in children {
-                result = union_sorted(&result, &resolve_query(child, total_docs, lookup));
+                let list = resolve_query(child, total_docs, lookup);
+                if result.is_empty() {
+                    result = list;
+                } else if !list.is_empty() {
+                    result = union_sorted(&result, &list);
+                }
             }
             result
         }
@@ -156,6 +168,35 @@ mod tests {
         let q = GramQuery::Or(vec![GramQuery::Literal(2), GramQuery::Literal(3)]);
         assert_eq!(resolve_query(&q, 5, &lookup), vec![1, 2, 3, 4]);
         assert_eq!(resolve_query(&GramQuery::All, 3, &lookup), vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn missing_gram_should_stop_only_its_spelling_and_keep_other_matches() {
+        use GramQuery::{And, Literal, Or};
+        use std::cell::RefCell;
+
+        let reads = RefCell::new(Vec::new());
+        let query = Or(vec![
+            Literal(1),
+            And(vec![Literal(2), Literal(3), Literal(4)]),
+            Literal(5),
+        ]);
+        let hits = resolve_query(&query, 3, &|gram| {
+            reads.borrow_mut().push(gram);
+            match gram {
+                1 => vec![0],
+                2 | 4 => vec![1],
+                3 => Vec::new(),
+                5 => vec![2],
+                _ => unreachable!(),
+            }
+        });
+        assert_eq!(hits, [0, 2]);
+        assert_eq!(reads.into_inner(), [1, 2, 3, 5]);
+        assert_eq!(
+            resolve_query(&And(vec![]), 3, &|_| unreachable!()),
+            [0, 1, 2]
+        );
     }
 
     proptest! {
