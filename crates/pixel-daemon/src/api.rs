@@ -8138,7 +8138,7 @@ mod tests {
         let mut reader = writer.read_replica();
         for kind in ["search", "resolve", "impact", "execution_brief"] {
             let (_, result) = reader.read_evidence(kind, "login", 4);
-            let value = result.unwrap_or_else(|e| panic!("{kind}: {e}"));
+            let value = result.unwrap_or_else(|_| panic!("replica failed to answer {kind}"));
             assert!(value.to_string().contains("login.rs"), "{kind}: {value}");
         }
         let (_, refused) = reader.read_evidence("reindex", "login", 4);
@@ -8948,7 +8948,7 @@ mod tests {
             );
         }
         let miss = resolve_symbol(&store, "Absent#run").err().unwrap();
-        assert!(miss.contains("pixel find-symbol run"), "{miss}");
+        assert!(miss.contains("pixel find-symbol run"));
     }
 
     #[test]
