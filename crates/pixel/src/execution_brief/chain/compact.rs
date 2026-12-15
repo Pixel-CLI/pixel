@@ -25,6 +25,50 @@ fn location(header: &str) -> Option<&str> {
     (!path.is_empty() && first > 0 && end.parse::<u64>().ok()? >= first).then_some(path)
 }
 
+/// Keep the target and the usage label. A transitive call needs its
+/// "reaches" qualifier or the pointer would suggest a direct call.
+fn short_usage(head: &str) -> &str {
+    if let Some((_, label)) = head.split_once(" — ")
+        && let Some((_, caller)) = label.split_once(" usage in ")
+        && !caller.contains(" (reaches ")
+    {
+        return &head[..head.len() - caller.len() - " in ".len()];
+    }
+    head
+}
+
+/// Reserve every pointer the full labels would have kept. Spend savings
+/// from shortening direct usages only if another complete header fits.
+fn push_locations(out: &mut String, headers: &[String]) {
+    let start = out.len();
+    let mut kept: Vec<_> = headers.iter().map(|head| push(out, head)).collect();
+    if kept.iter().all(|&shown| shown) {
+        return;
+    }
+    let mut room = BRIEF_BYTES - out.len() - 1 - SKILL_LINE.len();
+    for (head, &shown) in headers.iter().zip(&kept) {
+        if shown {
+            room += head.len() - short_usage(head).len();
+        }
+    }
+    let mut recovered = false;
+    for (head, shown) in headers.iter().zip(&mut kept) {
+        if !*shown && short_usage(head).len() < room {
+            room -= short_usage(head).len() + 1;
+            *shown = true;
+            recovered = true;
+        }
+    }
+    if recovered {
+        out.truncate(start);
+        for (head, shown) in headers.iter().zip(kept) {
+            if shown {
+                push(out, short_usage(head));
+            }
+        }
+    }
+}
+
 /// First non-comment numbered source line within a definition block.
 fn signature(block: &str) -> Option<&str> {
     block.lines().skip(1).find(|line| {
@@ -68,30 +112,31 @@ pub(super) fn project(
     push(&mut out, NOTICE);
     let initial = out.len();
     let mut paths = Vec::new();
-    let mut blocks = text
-        .split("\n### ")
-        .skip(1)
-        .filter_map(|block| {
-            let head = format!("### {}", block.lines().next()?);
-            let definition = head.contains(" definition ");
-            Some((head, block, definition))
-        })
-        .collect::<Vec<_>>();
-    // Stable: definitions come first even if a probe prepended unrelated files.
-    blocks.sort_by_key(|(_, _, definition)| !definition);
-    for (head, block, definition) in blocks {
-        let Some(path) = location(&head) else {
+    let mut headers = Vec::new();
+    for block in text.split("\n### ").skip(1) {
+        let Some(line) = block.lines().next() else {
             continue;
         };
-        if !push(&mut out, &head) {
+        let head = format!("### {line}");
+        if location(&head).is_none() {
             continue;
         }
+        // Give definitions and their signatures first claim on the budget.
+        if head.contains(" definition ") {
+            if push(&mut out, &head)
+                && let Some(line) = signature(block)
+            {
+                push(&mut out, line);
+            }
+        } else {
+            headers.push(head);
+        }
+    }
+    push_locations(&mut out, &headers);
+    for path in out.lines().filter_map(location) {
         // Never introduce arbitrary plugin text into the feedback path journal.
         if known.iter().any(|p| p == path) && !paths.iter().any(|p| p == path) {
             paths.push(path.to_owned());
-        }
-        if definition && let Some(line) = signature(block) {
-            push(&mut out, line);
         }
     }
     if out.len() == initial {
@@ -132,6 +177,33 @@ pub(super) fn project(
 mod tests {
     use super::*;
     use crate::execution_brief::chain::STALENESS_LINE;
+
+    #[test]
+    fn caller_names_should_yield_to_more_locations_only_when_that_recovers_a_pointer() {
+        let caller = "é".repeat(490);
+        let first = format!("### usage in a.rs:2-5 — pay usage in {caller}");
+        let later = format!("### b.rs:6-9 — pay usage in {caller}");
+        let definition = "### pay.rs:1 — pay definition (function)\n1| fn pay() {}";
+        let via = "### c.rs:8 — helper usage in caller (reaches pay)";
+        let known = ["pay.rs".into(), "usage in a.rs".into(), "b.rs".into()];
+        let full = format!("{BRIEF_TAG}\n{first}\n{later}\n{via}\n{definition}");
+        let (brief, paths) = project(&full, Some(STALENESS_LINE), &known);
+        assert_eq!(
+            brief.unwrap(),
+            format!(
+                "{BRIEF_TAG}\n{STALENESS_LINE}\n{NOTICE}\n{definition}\n### usage in a.rs:2-5 — pay usage\n### b.rs:6-9 — pay usage\n{via}\n{SKILL_LINE}"
+            )
+        );
+        assert_eq!(paths, known);
+
+        // A missing unrelated block that cannot fit is no reason to drop a caller.
+        let noise = "x".repeat(BRIEF_BYTES);
+        let single = format!("{BRIEF_TAG}\n{first}\n### huge.rs:1 — {noise}");
+        assert_eq!(
+            project(&single, None, &known).0.unwrap(),
+            format!("{BRIEF_TAG}\n{NOTICE}\n{first}\n{SKILL_LINE}")
+        );
+    }
 
     #[test]
     fn history_only_briefs_should_point_to_commits_without_claiming_current_lines() {

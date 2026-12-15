@@ -1680,7 +1680,9 @@ rg, find or ls. Agents otherwise treated the skill as optional once a brief had 
 With `PIXEL_BRIEF_COMPACT=1`, the CLI and prompt hooks project oversized
 blocks after probes into at most 2,048 UTF-8 bytes including that line.
 `execution_brief/chain/compact.rs` keeps complete locations, prioritizes
-definitions and labels the result partial. Projected blocks do not mark
+definitions and labels the result partial. When another complete pointer fits
+by omitting direct callers’ names, the projection keeps all previous locations
+and adds the extra pointers in source order. Projected blocks do not mark
 source ranges as delivered. The decision records the projected size and
 feedback includes only retained paths already known to the chain.
 
