@@ -756,6 +756,10 @@ pub(crate) struct Plan {
     /// `next:` suggestion quotes.
     typed: String,
     concept: Option<String>,
+    /// History can need words such as `defined` in `is_defined` even when
+    /// the concept fallback has no terms left. Use the full prompt before
+    /// the separate limit on `typed` cuts it short.
+    history_phrase: Option<String>,
 }
 
 impl Plan {
@@ -799,6 +803,10 @@ impl Plan {
             kind,
             typed: typed.chars().take(MAX_TYPED_CHARS).collect(),
             concept: concept_phrase(typed),
+            history_phrase: match kind {
+                QuestionKind::Rationale | QuestionKind::History => search_phrase(typed, &[]),
+                _ => None,
+            },
         }
     }
 }
@@ -809,12 +817,14 @@ pub(crate) fn has_change_intent(typed: &str) -> bool {
     CHANGE_STEMS.iter().any(|stem| lower.contains(stem))
 }
 
-/// The significant words of the prompt that say what a concept search is
-/// about: deduplicated, bounded to [`MAX_CONCEPT_CHARS`] at a word edge.
-/// The resolver tokenizes the phrase itself, so stopwords and short words
-/// are still dropped here — left in, they would weaken the AND-intersection
-/// its tiers start with.
+/// Framing words weaken the resolver's word intersection and can match
+/// unrelated filenames when a symbol lookup misses.
 fn concept_phrase(typed: &str) -> Option<String> {
+    search_phrase(typed, CONCEPT_PHRASE_FRAMING_WORDS)
+}
+
+/// Deduplicate significant prompt words and stop at a word boundary.
+fn search_phrase(typed: &str, extra_stopwords: &[&str]) -> Option<String> {
     let mut phrase = String::new();
     let mut seen: Vec<String> = Vec::new();
     for word in WORD
@@ -823,7 +833,7 @@ fn concept_phrase(typed: &str) -> Option<String> {
     {
         if word.chars().count() < MIN_CONCEPT_WORD_CHARS
             || CONCEPT_STOPWORDS.contains(&word.as_str())
-            || CONCEPT_PHRASE_FRAMING_WORDS.contains(&word.as_str())
+            || extra_stopwords.contains(&word.as_str())
             || seen.contains(&word)
         {
             continue;
@@ -2579,7 +2589,7 @@ fn rationale_evidence(
     if !fresh {
         return;
     }
-    let Some(phrase) = plan.concept.clone() else {
+    let Some(phrase) = plan.history_phrase.as_deref() else {
         return;
     };
     // The history below is read through the library; the command is only the
@@ -2588,14 +2598,14 @@ fn rationale_evidence(
         edit(state, |brief| {
             brief.next = Some(format!(
                 "pixel dig-history --phrase {}",
-                super::routes::q(&phrase)
+                super::routes::q(phrase)
             ));
         });
     }
     if !spend(state, deadline) {
         return;
     }
-    match evidence.history(&phrase, HISTORY_ROWS, deadline) {
+    match evidence.history(phrase, HISTORY_ROWS, deadline) {
         Ok((hits, caps)) => edit(state, |brief| {
             brief.answered += 1;
             brief.history = hits;
@@ -5766,6 +5776,46 @@ mod tests {
         );
         let text = render(&brief).unwrap();
         assert!(!text.contains("dig-history"), "{text}");
+    }
+
+    #[test]
+    fn history_should_keep_identifier_words_that_concept_fallback_filters() {
+        for (prompt, concept, history_phrase) in [
+            ("Why do we use `is_defined`?", None, "defined"),
+            (
+                "When was `definition` introduced?",
+                Some("introduced"),
+                "definition introduced",
+            ),
+            (
+                "Who added `last_used`?",
+                Some("added last"),
+                "added last used",
+            ),
+        ] {
+            let mut fake = Fake::new();
+            fake.status = Ok(StatusProbe {
+                facts_fresh: Some(true),
+            });
+            fake.history = Ok((vec![history("abc12345", "add the symbol")], Vec::new()));
+            fake.plugins = pixel_plugin::Available::of(&["dig-history"]);
+            let brief = chain(prompt, &fake, SECOND);
+            let calls = fake.calls();
+            assert_eq!(
+                calls.iter().find_map(|call| call.strip_prefix("concept ")),
+                concept,
+                "{prompt}: {calls:?}"
+            );
+            assert!(
+                calls.contains(&format!("history {history_phrase} limit 3")),
+                "{prompt}: {calls:?}"
+            );
+            assert_eq!(
+                brief.next,
+                Some(format!("pixel dig-history --phrase '{history_phrase}'")),
+                "{prompt}"
+            );
+        }
     }
 
     #[test]
@@ -9624,6 +9674,7 @@ mod tests {
             kind,
             typed: text.to_string(),
             concept: None,
+            history_phrase: None,
         };
         let seeded_flow = seeded(plan(QuestionKind::Flow, "what calls the watchdog"), &state);
         assert_eq!(
