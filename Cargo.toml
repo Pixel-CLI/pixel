@@ -23,6 +23,8 @@ rust-version = "1.100"
 [workspace.lints.rust]
 # Every `unsafe` block is a claim about invariants; the claim goes next to it.
 unsafe_op_in_unsafe_fn = "warn"
+# `cfg(kani)` gates the Kani proofs (`cargo kani`), which no build compiles.
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }

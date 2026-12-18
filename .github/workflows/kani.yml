@@ -1,0 +1,79 @@
+# SPDX-FileCopyrightText: The Pixel contributors
+# SPDX-License-Identifier: MIT
+
+# Kani: model-checks the `#[cfg(kani)]` proofs, exhaustive over every input
+# they bound where the tests check chosen cases (#1669). Today:
+# - pixel-index `shard::proofs`: `read_varint` never panics and reads at
+#   most five bytes, every u32 round-trips through `write_varint`, and a
+#   five-byte varint never drops a bit (#1668);
+# - pixel-recall `vector::proofs`: once a segment header is accepted, every
+#   row `scan` reads lies inside the file, with no overflow (#785).
+#
+# Kani compiles each crate with its own pinned nightly; the proofs are never
+# part of a release build. pixel-recall runs without default features: the
+# proved code needs no embedding model, and fastembed's ONNX download would
+# only slow the build. Advisory: not one of the checks a merge requires.
+#
+# A failure prints the failed check and its location. Reproduce it with
+# `cargo kani -p <crate> --harness <name>` (CONTRIBUTING.md, "Kani proofs"),
+# and add `-Z concrete-playback --concrete-playback=print` for the input.
+name: Kani
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/kani.yml"
+      - "crates/pixel-index/src/shard.rs"
+      - "crates/pixel-recall/src/vector.rs"
+      - "crates/pixel-index/Cargo.toml"
+      - "crates/pixel-recall/Cargo.toml"
+      - "Cargo.toml"
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/kani.yml"
+      - "crates/pixel-index/src/shard.rs"
+      - "crates/pixel-recall/src/vector.rs"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  # Kani's release, with the toolchain and CBMC `cargo kani setup` fetches
+  # for it. Bump both together after reading its changelog.
+  KANI_VERSION: "0.68.0"
+
+jobs:
+  kani:
+    name: Kani proofs
+    runs-on: ubuntu-26.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+        with:
+          toolchain: stable
+
+      # From the crates.io source at a fixed version; `setup` then downloads
+      # that release's bundle (its nightly and CBMC) from Kani's own
+      # GitHub releases. model-checking/kani-github-action is not used: its
+      # composite step installs Rust through an unpinned action.
+      - name: Install Kani
+        run: |
+          cargo install --locked kani-verifier --version "$KANI_VERSION"
+          cargo kani setup
+
+      - name: pixel-index proofs
+        run: cargo kani -p pixel-index
+
+      - name: pixel-recall proofs
+        run: cargo kani -p pixel-recall --no-default-features

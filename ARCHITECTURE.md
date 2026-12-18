@@ -2287,7 +2287,11 @@ The allocation-budget test bounds allocations while reading request frames.
   `deny.toml`, then every cargo-fuzz target on nightly: 60 s each on a pull
   request touching `fuzz/`, `pixel-graph`, `pixel-index`, `pixel-git`, the
   root `Cargo.toml` or `deny.toml`, 600 s weekly and on demand, 120 s when
-  `release.yml` calls it on a `v*` tag, crash reproducers uploaded) and `coverage.yml` (the Test job's nextest suite
+  `release.yml` calls it on a `v*` tag, crash reproducers uploaded),
+  `kani.yml` (Kani 0.68.0 model-checks the `#[cfg(kani)]` proofs of
+  `pixel-index` and of `pixel-recall` without default features, on pull
+  requests and pushes to `main` touching `shard.rs`, `vector.rs` or their
+  manifests, and on demand; advisory, not a required check) and `coverage.yml` (the Test job's nextest suite
   under `cargo llvm-cov`, doctests aside, at 02:47 UTC on main only.
   `scripts/ci/coverage-nightly.py` skips both expensive jobs when the latest
   successful scheduled run already measured this SHA; failed or cancelled
