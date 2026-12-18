@@ -219,3 +219,129 @@ fn open_should_refuse_damaged_segments_and_knn_should_skip_them() {
         Some("bad vector segment header".to_string())
     );
 }
+
+/// Asking for no hit returns none: `k = 0` used to index `best[k - 1]`
+/// and panic on the first row scanned (#1673).
+#[test]
+fn knn_should_return_nothing_and_not_panic_for_k_zero() {
+    let (_dir, mut store) = store();
+    store
+        .append_segment("m", 2, &[(1, vec![1.0, 0.0]), (2, vec![0.0, 1.0])])
+        .unwrap();
+    assert_eq!(store.knn(&[1.0, 0.0], 0, None), Vec::new());
+}
+
+/// A NaN score is no relevance: a query that scores NaN against every row
+/// (a NaN component) matches nothing, instead of filling the k slots with
+/// NaN hits that no real score could displace (#1673).
+#[test]
+fn knn_should_skip_rows_whose_score_is_nan() {
+    let (_dir, mut store) = store();
+    store
+        .append_segment("m", 2, &[(1, vec![1.0, 0.0]), (2, vec![0.0, 1.0])])
+        .unwrap();
+    assert_eq!(store.knn(&[f32::NAN, 0.0], 2, None), Vec::new());
+}
+
+fn top_ids(rows: &[(i64, f32)], k: usize) -> Vec<i64> {
+    let mut top = TopK::new(k);
+    for &(chunk_id, score) in rows {
+        top.offer(chunk_id, score);
+    }
+    ids(&top.into_sorted())
+}
+
+/// The real best scores survive a NaN wherever it arrives: among the first
+/// `k` (where a negative NaN used to hold its slot for good), after them,
+/// positive or negative (#1673).
+#[test]
+fn top_k_should_keep_the_best_real_scores_around_a_nan() {
+    assert_eq!(
+        top_ids(&[(1, -f32::NAN), (2, 0.1), (3, 0.9), (4, 0.8)], 2),
+        [3, 4]
+    );
+    assert_eq!(
+        top_ids(&[(1, f32::NAN), (2, 0.1), (3, 0.9), (4, 0.8)], 2),
+        [3, 4]
+    );
+    assert_eq!(
+        top_ids(&[(1, 0.1), (2, 0.2), (3, f32::NAN), (4, 0.9)], 2),
+        [4, 2]
+    );
+    assert_eq!(top_ids(&[(1, f32::NAN)], 3), Vec::<i64>::new());
+}
+
+/// Admission and order use the same ranking, `total_cmp`: once the slots
+/// are full, a `0.0` outranks a kept `-0.0`, as the final sort says.
+#[test]
+fn top_k_should_rank_admission_like_the_final_sort() {
+    assert_eq!(top_ids(&[(1, -0.0), (2, 0.0)], 1), [2]);
+    assert_eq!(top_ids(&[(1, 0.5), (2, -0.0), (3, 0.0)], 2), [1, 3]);
+}
+
+/// `TopK` keeps exactly what ranking every non-NaN score by `total_cmp`
+/// and cutting at `k` keeps, ties in arrival order, for every sequence of
+/// up to four scores and every `k` up to four. `TopK` reads a score only
+/// through `is_nan` and `total_cmp`, so its result depends on which scores
+/// are NaN and on their relative order, ties included: drawing each score
+/// from six ordered values (signed zeros and infinities among them) and
+/// both NaN signs realises every such pattern, which makes this exhaustive
+/// over them (23 405 cases). The reference counts each score's rank pair
+/// by pair, sharing no code with `TopK` (#1673).
+#[test]
+fn top_k_should_keep_what_ranking_every_real_score_keeps() {
+    const SCORES: [f32; 8] = [
+        f32::NEG_INFINITY,
+        -1.0,
+        -0.0,
+        0.0,
+        1.0,
+        f32::INFINITY,
+        f32::NAN,
+        -f32::NAN,
+    ];
+    let mut cases = 0;
+    for len in 0..=4u32 {
+        for code in 0..SCORES.len().pow(len) {
+            let scores: Vec<f32> = (0..len)
+                .map(|digit| SCORES[code / SCORES.len().pow(digit) % SCORES.len()])
+                .collect();
+            for k in 0..=4 {
+                let mut top = TopK::new(k);
+                for (id, &score) in (0i64..).zip(&scores) {
+                    top.offer(id, score);
+                }
+                let kept: Vec<(i64, u32)> = top
+                    .into_sorted()
+                    .into_iter()
+                    .map(|(id, score)| (id, score.to_bits()))
+                    .collect();
+                assert_eq!(kept, ranked(&scores, k), "scores {scores:?}, k {k}");
+                cases += 1;
+            }
+        }
+    }
+    assert_eq!(cases, 23_405);
+}
+
+/// The first `k` non-NaN `scores` by `total_cmp`, best first, ties in
+/// arrival order, as `(index, bits)`: each score sits at the number of
+/// scores that outrank it.
+fn ranked(scores: &[f32], k: usize) -> Vec<(i64, u32)> {
+    let mut slots = vec![None; scores.len()];
+    for (i, score) in scores.iter().enumerate() {
+        if score.is_nan() {
+            continue;
+        }
+        let rank = scores
+            .iter()
+            .enumerate()
+            .filter(|&(j, other)| {
+                let order = other.total_cmp(score);
+                !other.is_nan() && (order.is_gt() || (order.is_eq() && j < i))
+            })
+            .count();
+        slots[rank] = Some((i64::try_from(i).unwrap(), score.to_bits()));
+    }
+    slots.into_iter().flatten().take(k).collect()
+}

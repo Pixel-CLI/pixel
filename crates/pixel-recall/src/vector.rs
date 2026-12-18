@@ -219,7 +219,7 @@ impl VectorStore {
         k: usize,
         allowed: Option<&rustc_hash::FxHashSet<i64>>,
     ) -> Vec<(i64, f32)> {
-        let mut best: Vec<(i64, f32)> = Vec::with_capacity(k + 1);
+        let mut top = TopK::new(k);
         for seg in self.open_segments() {
             seg.scan(query, |chunk_id, score| {
                 if let Some(set) = allowed
@@ -227,23 +227,56 @@ impl VectorStore {
                 {
                     return;
                 }
-                if best.len() < k {
-                    best.push((chunk_id, score));
-                    if best.len() == k {
-                        best.sort_by(|a, b| b.1.total_cmp(&a.1));
-                    }
-                } else if score > best[k - 1].1 {
-                    best[k - 1] = (chunk_id, score);
-                    let mut i = k - 1;
-                    while i > 0 && best[i].1 > best[i - 1].1 {
-                        best.swap(i, i - 1);
-                        i -= 1;
-                    }
-                }
+                top.offer(chunk_id, score);
             });
         }
-        best.sort_by(|a, b| b.1.total_cmp(&a.1));
-        best
+        top.into_sorted()
+    }
+}
+
+/// The `k` best `(chunk_id, score)` pairs offered so far, kept best first.
+/// Scores rank by `f32::total_cmp` and a tie keeps the pair offered first.
+/// A NaN score is no relevance and is never kept: with `>`, nothing could
+/// displace it once it held one of the `k` slots (#1673).
+struct TopK {
+    k: usize,
+    best: Vec<(i64, f32)>,
+}
+
+impl TopK {
+    fn new(k: usize) -> Self {
+        Self {
+            k,
+            best: Vec::with_capacity(k),
+        }
+    }
+
+    fn offer(&mut self, chunk_id: i64, score: f32) {
+        if score.is_nan() || self.k == 0 {
+            return;
+        }
+        if self.best.len() == self.k {
+            // Full: the newcomer must outrank the weakest kept pair, which
+            // it replaces at the end before moving up.
+            if score.total_cmp(&self.best[self.k - 1].1).is_le() {
+                return;
+            }
+            self.best.pop();
+        }
+        self.best.push((chunk_id, score));
+        // Move it up past every pair it outranks; a tie stops it, so the
+        // earlier pair stays ahead.
+        for i in (1..self.best.len()).rev() {
+            if self.best[i].1.total_cmp(&self.best[i - 1].1).is_le() {
+                break;
+            }
+            self.best.swap(i, i - 1);
+        }
+    }
+
+    /// The kept pairs, best first.
+    fn into_sorted(self) -> Vec<(i64, f32)> {
+        self.best
     }
 }
 
