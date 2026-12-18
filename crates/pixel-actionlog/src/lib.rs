@@ -7,9 +7,9 @@
 //! memory or shell scrollback.
 //!
 //! Writes go through an unbounded channel to a dedicated background thread:
-//! `log()` never blocks the caller on disk I/O. `ActionLog::finish()` gives
-//! the writer thread a bounded window (`SHUTDOWN_FLUSH_TIMEOUT`) to drain
-//! before the CLI exits, so a slow disk can never hang `pixel`'s exit — a
+//! `log()` never blocks the caller on disk I/O. `ActionLog::finish_flush()`
+//! gives the writer thread a bounded window (`SHUTDOWN_FLUSH_TIMEOUT`) to
+//! drain before the CLI exits, so a slow disk can never hang `pixel`'s exit — a
 //! late line is simply lost rather than blocking, which fits an
 //! observability log (not a correctness-critical journal).
 
@@ -34,10 +34,13 @@ pub const LOG_FILE_NAME: &str = "actions.jsonl";
 const MAX_LOG_BYTES: u64 = 5 * 1024 * 1024;
 const MAX_KEPT_LINES: usize = 5000;
 const ROTATE_CHECK_EVERY: u32 = 50;
-/// Upper bound `finish_flush` waits for the writer to drain — kept for the
-/// durability callers (tests, anything that reads the log right after).
+/// Upper bound `finish_flush` waits for the writer to drain — for the
+/// durability callers: the CLI, whose one record `pixel action-log` and the
+/// metrics history read back, and tests. It is a cap, not a delay: the wait
+/// ends as soon as the writer is done. 300 ms lost records on loaded CI
+/// runners (#1674); two seconds still bounds a stuck disk.
 /// `finish` itself never waits.
-const SHUTDOWN_FLUSH_TIMEOUT: Duration = Duration::from_millis(300);
+const SHUTDOWN_FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_ARGS_LEN: usize = 4000;
 const MAX_ERROR_LEN: usize = 2000;
 
@@ -423,6 +426,33 @@ mod tests {
     }
     use std::time::Duration;
     use tempfile::tempdir;
+
+    /// The CLI's one record must survive a loaded machine: 300 ms of grace
+    /// lost it on CI runners, and the next read saw the previous call's
+    /// record (#1674). The window stays bounded so a stuck disk cannot hold
+    /// `pixel`'s exit for long.
+    #[test]
+    fn finish_flush_should_wait_up_to_two_seconds_for_the_writer() {
+        assert_eq!(SHUTDOWN_FLUSH_TIMEOUT, Duration::from_secs(2));
+    }
+
+    /// The window is a cap, not a delay: with the writer already able to
+    /// drain, `finish_flush` returns as soon as the record is on disk.
+    #[test]
+    fn finish_flush_should_return_once_the_record_is_written() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("actions.jsonl");
+        let mut log = ActionLog::spawn_at(path.clone());
+        log.log(ActionEvent::new("search", "pattern=foo"));
+        let started = std::time::Instant::now();
+        log.finish_flush();
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(tail(&path, 10).unwrap().len(), 1);
+    }
 
     #[test]
     fn log_then_finish_persists_events() {

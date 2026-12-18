@@ -324,8 +324,8 @@ This is partial usage observation, not an exhaustive audit: hooks exit through
 their own feedback path, standalone `brief` writes only its decision log,
 native search fallback writes no action, and help,
 argument-parse errors or killed processes may have no record. Core, plugin and
-Pixel-backed compatibility-search actions use the existing bounded 300 ms
-`finish_flush` before exit; disk errors or a timeout may still lose records.
+Pixel-backed compatibility-search actions use the bounded `finish_flush`
+before exit (`SHUTDOWN_FLUSH_TIMEOUT`, 2 s, a cap the wait ends early on); disk errors or a timeout may still lose records.
 Retention and opt-outs are unchanged. No raw host ID, new prompt/output content
 or network telemetry is added. Producers are the three CLI action paths, brief
 `Record::line`, and feedback's prompt/part/tool/stop/turn serializers. Consumers

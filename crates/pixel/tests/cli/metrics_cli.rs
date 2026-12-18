@@ -83,6 +83,23 @@ impl Fixture {
         self.command().args(args).output().unwrap()
     }
 
+    /// The record of the invocation whose metrics block is `block`, found
+    /// by the invocation id its header ends with. The last record of a
+    /// command is not enough: a record the writer did not flush in time
+    /// left the previous call's at the end of the log (#1674).
+    fn event_of(&self, block: &str) -> Value {
+        let header = block.lines().next().unwrap();
+        let (_, id) = header
+            .rsplit_once(" ❀ #")
+            .unwrap_or_else(|| panic!("no invocation id in {header}"));
+        fs::read_to_string(self.0.join(".pixel/actions.jsonl"))
+            .unwrap_or_default()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).expect("complete JSONL record"))
+            .find(|event| event["invocation_id"] == id)
+            .unwrap_or_else(|| panic!("the action log has no record of invocation {id}"))
+    }
+
     fn events(&self, command: &str) -> Vec<Value> {
         fs::read_to_string(self.0.join(".pixel/actions.jsonl"))
             .unwrap_or_default()
@@ -192,7 +209,7 @@ fn a_stderr_that_is_not_a_terminal_gets_the_identity_header_alone() {
         if pattern == "login_user" {
             assert_eq!(output.stdout, full.stdout);
         }
-        let event = fixture.events("search-content").pop().unwrap();
+        let event = fixture.event_of(&metric_lines(&output).pop().unwrap());
         let header = format!(
             "🟩 pixel search-content ❀ {:.1}ms ❀ #{}",
             event["metrics"]["duration_us"].as_f64().unwrap() / 1000.0,
@@ -258,7 +275,7 @@ fn dual_savings_use_recorded_round_trip_policy_without_changing_search_output() 
             "{}",
             lines[0]
         );
-        let event = fixture.events("search-content").pop().unwrap();
+        let event = fixture.event_of(&lines[0]);
         let metrics = &event["metrics"];
         let time = &metrics["time_estimate"];
         assert_eq!(time["estimator_version"], "sequential-v1");
