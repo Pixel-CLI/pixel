@@ -245,7 +245,8 @@ A target states its invariants in its header comment; a new one goes in
 - **Proto invariants** (`crates/pixel-proto`) include a test that every
   `Op::op_name` matches its serde tag. Adding an op without updating it
   fails the build.
-- **Kani proofs** (`#[cfg(kani)] mod proofs`, after the test module) prove a
+- **Kani proofs** (`#[cfg(kani)] mod proofs`, just before the test module,
+  which must stay last) prove a
   property for every input they bound, where a test checks chosen cases:
   `read_varint` in `pixel-index/src/shard.rs`, the vector segment header in
   `pixel-recall/src/vector.rs`. Only Kani compiles them. Run them with

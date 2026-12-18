@@ -329,6 +329,37 @@ impl Layout {
     }
 }
 
+/// Kani proof (`cargo kani -p pixel-recall`): whatever header a segment
+/// file carries, `scan` never reads outside it. Compiled only by Kani,
+/// never into a release binary (#1669).
+#[cfg(kani)]
+mod proofs {
+    use super::{HEADER_LEN, Layout, MAGIC, VERSION};
+
+    /// Room for a few rows after the header: the overflow of #785 needs no
+    /// more, since its wrapped size was a few bytes.
+    const FILE: usize = HEADER_LEN + 40;
+
+    /// Any dimension, any row count, any file length up to `FILE`: once
+    /// `Layout::read` accepts the header, every row `scan` can ask for is
+    /// inside the file, with no arithmetic overflow on the way. The magic
+    /// and version are fixed: other values are refused before any size is
+    /// computed.
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn an_accepted_header_keeps_every_row_inside_the_file() {
+        let mut bytes: [u8; FILE] = kani::any();
+        bytes[0..8].copy_from_slice(MAGIC);
+        bytes[8..12].copy_from_slice(&VERSION.to_le_bytes());
+        let len: usize = kani::any_where(|&len| len <= FILE);
+        if let Ok(layout) = Layout::read(&bytes[..len]) {
+            let i: usize = kani::any_where(|&i| i < layout.count);
+            let (_, _, vector) = layout.row(&bytes[..len], i);
+            assert_eq!(vector.len(), layout.dim);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -516,34 +547,3 @@ mod tests {
 
 #[cfg(test)]
 mod contract_tests;
-
-/// Kani proof (`cargo kani -p pixel-recall`): whatever header a segment
-/// file carries, `scan` never reads outside it. Compiled only by Kani,
-/// never into a release binary (#1669).
-#[cfg(kani)]
-mod proofs {
-    use super::{HEADER_LEN, Layout, MAGIC, VERSION};
-
-    /// Room for a few rows after the header: the overflow of #785 needs no
-    /// more, since its wrapped size was a few bytes.
-    const FILE: usize = HEADER_LEN + 40;
-
-    /// Any dimension, any row count, any file length up to `FILE`: once
-    /// `Layout::read` accepts the header, every row `scan` can ask for is
-    /// inside the file, with no arithmetic overflow on the way. The magic
-    /// and version are fixed: other values are refused before any size is
-    /// computed.
-    #[kani::proof]
-    #[kani::unwind(10)]
-    fn an_accepted_header_keeps_every_row_inside_the_file() {
-        let mut bytes: [u8; FILE] = kani::any();
-        bytes[0..8].copy_from_slice(MAGIC);
-        bytes[8..12].copy_from_slice(&VERSION.to_le_bytes());
-        let len: usize = kani::any_where(|&len| len <= FILE);
-        if let Ok(layout) = Layout::read(&bytes[..len]) {
-            let i: usize = kani::any_where(|&i| i < layout.count);
-            let (_, _, vector) = layout.row(&bytes[..len], i);
-            assert_eq!(vector.len(), layout.dim);
-        }
-    }
-}
