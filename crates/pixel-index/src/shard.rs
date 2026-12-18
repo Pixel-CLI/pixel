@@ -1208,3 +1208,50 @@ mod tests {
         assert_eq!(shard.postings(8), [1], "the untouched gram still reads");
     }
 }
+
+/// Kani proofs (`cargo kani -p pixel-index`): exhaustive over every byte
+/// sequence they bound, where the tests above check chosen cases. Compiled
+/// only by Kani, never into a release binary (#1669).
+#[cfg(kani)]
+mod proofs {
+    use super::{read_varint, write_varint};
+
+    /// Any bytes, any start position: `read_varint` never panics, and a
+    /// value it returns consumed between one and five bytes.
+    #[kani::proof]
+    #[kani::unwind(7)]
+    fn read_varint_never_panics_and_reads_at_most_five_bytes() {
+        let bytes: [u8; 6] = kani::any();
+        let len: usize = kani::any_where(|&len| len <= bytes.len());
+        let start: usize = kani::any();
+        let mut pos = start;
+        if read_varint(&bytes[..len], &mut pos).is_some() {
+            assert!((1..=5).contains(&(pos - start)));
+        }
+    }
+
+    /// Every `u32` the writer encodes reads back to itself, consuming
+    /// exactly the bytes written.
+    #[kani::proof]
+    #[kani::unwind(7)]
+    fn every_u32_round_trips_through_the_varint() {
+        let value: u32 = kani::any();
+        let mut written = Vec::with_capacity(5);
+        write_varint(&mut written, value);
+        let mut pos = 0;
+        assert_eq!(read_varint(&written, &mut pos), Some(value));
+        assert_eq!(pos, written.len());
+    }
+
+    /// A five-byte varint is read only when its last byte fits the four
+    /// bits a `u32` has left, so no bit is ever dropped (#1668).
+    #[kani::proof]
+    #[kani::unwind(7)]
+    fn a_five_byte_varint_never_drops_a_bit() {
+        let bytes: [u8; 5] = kani::any();
+        let mut pos = 0;
+        if read_varint(&bytes, &mut pos).is_some() && pos == 5 {
+            assert!(bytes[4] <= 0x0f);
+        }
+    }
+}

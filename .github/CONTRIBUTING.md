@@ -245,6 +245,16 @@ A target states its invariants in its header comment; a new one goes in
 - **Proto invariants** (`crates/pixel-proto`) include a test that every
   `Op::op_name` matches its serde tag. Adding an op without updating it
   fails the build.
+- **Kani proofs** (`#[cfg(kani)] mod proofs`, after the test module) prove a
+  property for every input they bound, where a test checks chosen cases:
+  `read_varint` in `pixel-index/src/shard.rs`, the vector segment header in
+  `pixel-recall/src/vector.rs`. Only Kani compiles them. Run them with
+  `cargo install --locked kani-verifier --version 0.68.0`, `cargo kani setup`
+  once (about 350 MB under `~/.kani`, macOS and Linux on x86-64 or ARM),
+  then `cargo kani -p pixel-index` and
+  `cargo kani -p pixel-recall --no-default-features`; `kani.yml` runs the
+  same. A proof is no test for the mutation gate: cargo-mutants runs
+  `cargo test`, so every proved property keeps its contract test.
 
 A test must encode *why* the behaviour matters. A test that still passes
 when the business rule is deleted is not a test. Prefer asserting on the

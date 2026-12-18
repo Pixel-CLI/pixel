@@ -54,6 +54,15 @@ pub struct VectorStore {
 
 pub struct OpenSegment {
     mmap: Mmap,
+    layout: Layout,
+}
+
+/// A segment's header, checked against the bytes it was read from: every
+/// row `row` is asked for (`i < count`) then lies inside those bytes. The
+/// mapping stays with `OpenSegment`, so the check runs (and is proved, see
+/// `proofs`) over a plain byte slice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Layout {
     dim: usize,
     count: usize,
 }
@@ -245,45 +254,78 @@ impl OpenSegment {
         // (`append` above) and never modified afterwards, so the mapping cannot
         // change under us; the header and every offset are validated below.
         let mmap = unsafe { Mmap::map(&file).map_err(|e| e.to_string())? };
-        if mmap.len() < HEADER_LEN || &mmap[0..8] != MAGIC {
-            return Err("bad vector segment header".to_string());
-        }
-        let version = u32::from_le_bytes(mmap[8..12].try_into().unwrap());
-        if version != VERSION {
-            return Err(format!("vector segment version {version}"));
-        }
-        let dim = u32::from_le_bytes(mmap[12..16].try_into().unwrap()) as usize;
-        let count = u64::from_le_bytes(mmap[16..24].try_into().unwrap()) as usize;
-        let row = 16 + dim;
-        // The header is read from disk: an overflowing size wrapped past this
-        // check in release and left `scan` slicing outside the map (#785).
-        let size = count
-            .checked_mul(row)
-            .and_then(|rows| rows.checked_add(HEADER_LEN));
-        if size.is_none_or(|size| size > mmap.len()) {
-            return Err("truncated vector segment".to_string());
-        }
-        Ok(Self { mmap, dim, count })
+        let layout = Layout::read(&mmap).map_err(|e| e.to_string())?;
+        Ok(Self { mmap, layout })
     }
 
     /// Visit every row with its cosine-proportional score (dot product of
     /// the normalized query against the quantized vector).
     fn scan(&self, query: &[f32], mut visit: impl FnMut(i64, f32)) {
-        if query.len() != self.dim {
+        if query.len() != self.layout.dim {
             return;
         }
-        let row_len = 16 + self.dim;
-        for i in 0..self.count {
-            let off = HEADER_LEN + i * row_len;
-            let chunk_id = i64::from_le_bytes(self.mmap[off..off + 8].try_into().unwrap());
-            let scale = f32::from_le_bytes(self.mmap[off + 8..off + 12].try_into().unwrap());
-            let vec_bytes = &self.mmap[off + 16..off + 16 + self.dim];
+        for i in 0..self.layout.count {
+            let (chunk_id, scale, vec_bytes) = self.layout.row(&self.mmap, i);
             let mut dot = 0f32;
             for (q, b) in query.iter().zip(vec_bytes) {
                 dot += q * (*b as i8 as f32);
             }
             visit(chunk_id, dot * scale);
         }
+    }
+}
+
+/// Why a segment's header was refused. A value, not a formatted string,
+/// so the check allocates nothing (and its Kani proof explores no
+/// formatting code); `OpenSegment::open` renders it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LayoutError {
+    Header,
+    Version(u32),
+    Truncated,
+}
+
+impl std::fmt::Display for LayoutError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Header => f.write_str("bad vector segment header"),
+            Self::Version(version) => write!(f, "vector segment version {version}"),
+            Self::Truncated => f.write_str("truncated vector segment"),
+        }
+    }
+}
+
+impl Layout {
+    /// Validate the header of `bytes`, a whole segment file.
+    fn read(bytes: &[u8]) -> Result<Self, LayoutError> {
+        if bytes.len() < HEADER_LEN || &bytes[0..8] != MAGIC {
+            return Err(LayoutError::Header);
+        }
+        let version = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
+        if version != VERSION {
+            return Err(LayoutError::Version(version));
+        }
+        let dim = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
+        let count = u64::from_le_bytes(bytes[16..24].try_into().unwrap()) as usize;
+        let row = 16 + dim;
+        // The header is read from disk: an overflowing size wrapped past this
+        // check in release and left `scan` slicing outside the map (#785).
+        let size = count
+            .checked_mul(row)
+            .and_then(|rows| rows.checked_add(HEADER_LEN));
+        if size.is_none_or(|size| size > bytes.len()) {
+            return Err(LayoutError::Truncated);
+        }
+        Ok(Self { dim, count })
+    }
+
+    /// Row `i` (`i < count`) of the segment `bytes` this layout was read
+    /// from: its chunk id, its scale and its quantized vector.
+    fn row(self, bytes: &[u8], i: usize) -> (i64, f32, &[u8]) {
+        let off = HEADER_LEN + i * (16 + self.dim);
+        let chunk_id = i64::from_le_bytes(bytes[off..off + 8].try_into().unwrap());
+        let scale = f32::from_le_bytes(bytes[off + 8..off + 12].try_into().unwrap());
+        (chunk_id, scale, &bytes[off + 16..off + 16 + self.dim])
     }
 }
 
@@ -404,7 +446,7 @@ mod tests {
         let path = segment_with_count(&dir.path().join("ok"), 8, 2, 2);
         assert_eq!(std::fs::metadata(&path).unwrap().len(), 144);
         let segment = OpenSegment::open(&path).unwrap();
-        assert_eq!((segment.dim, segment.count), (8, 2));
+        assert_eq!(segment.layout, Layout { dim: 8, count: 2 });
     }
 
     /// The header alone is a valid empty segment; anything shorter, or with
@@ -416,7 +458,7 @@ mod tests {
         let bytes = std::fs::read(&path).unwrap();
         std::fs::write(&path, &bytes[..HEADER_LEN]).unwrap();
         let empty = OpenSegment::open(&path).unwrap();
-        assert_eq!((empty.dim, empty.count), (3, 0));
+        assert_eq!(empty.layout, Layout { dim: 3, count: 0 });
         std::fs::write(&path, &bytes[..10]).unwrap();
         assert_eq!(
             OpenSegment::open(&path).err().as_deref(),
@@ -474,3 +516,34 @@ mod tests {
 
 #[cfg(test)]
 mod contract_tests;
+
+/// Kani proof (`cargo kani -p pixel-recall`): whatever header a segment
+/// file carries, `scan` never reads outside it. Compiled only by Kani,
+/// never into a release binary (#1669).
+#[cfg(kani)]
+mod proofs {
+    use super::{HEADER_LEN, Layout, MAGIC, VERSION};
+
+    /// Room for a few rows after the header: the overflow of #785 needs no
+    /// more, since its wrapped size was a few bytes.
+    const FILE: usize = HEADER_LEN + 40;
+
+    /// Any dimension, any row count, any file length up to `FILE`: once
+    /// `Layout::read` accepts the header, every row `scan` can ask for is
+    /// inside the file, with no arithmetic overflow on the way. The magic
+    /// and version are fixed: other values are refused before any size is
+    /// computed.
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn an_accepted_header_keeps_every_row_inside_the_file() {
+        let mut bytes: [u8; FILE] = kani::any();
+        bytes[0..8].copy_from_slice(MAGIC);
+        bytes[8..12].copy_from_slice(&VERSION.to_le_bytes());
+        let len: usize = kani::any_where(|&len| len <= FILE);
+        if let Ok(layout) = Layout::read(&bytes[..len]) {
+            let i: usize = kani::any_where(|&i| i < layout.count);
+            let (_, _, vector) = layout.row(&bytes[..len], i);
+            assert_eq!(vector.len(), layout.dim);
+        }
+    }
+}

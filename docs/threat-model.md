@@ -679,7 +679,10 @@ boundary it crosses.
   `Shard::open` checks every section length with checked arithmetic before
   indexing into the map; the `graph_extract` fuzz target feeds arbitrary
   source to `extract_file` and `extract_concepts`, and `search_plan` checks that the query planner
-  never drops a document the verifier matches (`fuzz/`).
+  never drops a document the verifier matches (`fuzz/`). Kani proves
+  (`kani.yml`) that `read_varint` never panics nor drops a bit of a posting
+  id, and that an accepted vector segment header keeps every row `scan`
+  reads inside the file.
 - **Status**: Partial.
 - **Residual**: the tree-sitter grammars are C code outside Rust's memory
   safety, covered by fuzzing of one entry point only; `Shard::open` maps the
