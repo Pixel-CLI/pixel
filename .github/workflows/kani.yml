@@ -7,9 +7,7 @@
 #   most five bytes, every u32 round-trips through `write_varint`, and a
 #   five-byte varint never drops a bit (#1668);
 # - pixel-recall `vector::proofs`: once a segment header is accepted, every
-#   row `scan` reads lies inside the file, with no overflow (#785); KNN's
-#   top-k keeps exactly the k best non-NaN scores, ties in arrival order
-#   (#1673).
+#   row `scan` reads lies inside the file, with no overflow (#785).
 #
 # Kani compiles each crate with its own pinned nightly; the proofs are never
 # part of a release build. pixel-recall runs without default features: the
