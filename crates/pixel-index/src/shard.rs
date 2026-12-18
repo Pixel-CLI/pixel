@@ -104,6 +104,12 @@ pub fn read_varint(buf: &[u8], pos: &mut usize) -> Option<u32> {
     loop {
         let byte = *buf.get(*pos)?;
         *pos += 1;
+        // The fifth byte holds the last 4 bits of a u32 (7 * 4 = 28) and
+        // ends the varint: anything above 0x0f cannot come from
+        // `write_varint`, and its extra bits would be shifted out unseen.
+        if shift == 28 && byte > 0x0f {
+            return None;
+        }
         v |= u32::from(byte & 0x7f) << shift;
         if byte & 0x80 == 0 {
             return Some(v);
@@ -1136,5 +1142,69 @@ mod tests {
             .collect();
         assert!(leftovers.is_empty(), "leftover spill files: {leftovers:?}");
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A fifth byte has room for 4 payload bits (7 * 4 = 28 of 32). One
+    /// with a higher bit cannot come from `write_varint`: the reader must
+    /// refuse it like a truncated varint instead of dropping the extra bits
+    /// and answering another number (#1668).
+    #[test]
+    fn read_varint_should_refuse_a_fifth_byte_that_does_not_fit_a_u32() {
+        for fifth in [0x10u8, 0x40, 0x7f] {
+            let bytes = [0x80, 0x80, 0x80, 0x80, fifth];
+            let mut pos = 0;
+            assert_eq!(
+                read_varint(&bytes, &mut pos),
+                None,
+                "fifth byte {fifth:#04x}"
+            );
+        }
+    }
+
+    /// The edge of the refusal: `0x0f` is the largest fifth byte, and it is
+    /// exactly what the writer emits for `u32::MAX`.
+    #[test]
+    fn read_varint_should_read_u32_max_from_the_largest_fifth_byte() {
+        let mut written = Vec::new();
+        write_varint(&mut written, u32::MAX);
+        assert_eq!(written, [0xff, 0xff, 0xff, 0xff, 0x0f]);
+        let mut pos = 0;
+        assert_eq!(read_varint(&written, &mut pos), Some(u32::MAX));
+        assert_eq!(pos, 5);
+    }
+
+    /// Through `postings`, the path search takes: a posting run whose first
+    /// id has an over-long fifth byte (1 + 2^32 once its dropped bit is
+    /// counted) must fail open with no candidates, not name file 1, which
+    /// does not contain the gram.
+    #[test]
+    fn postings_should_fail_open_on_an_id_whose_fifth_byte_overflows() {
+        let dir_guard = tempfile::Builder::new()
+            .prefix("gpx-shard-varint-")
+            .tempdir()
+            .unwrap();
+        let path = dir_guard.path().join("forged.shard");
+        let mut builder = ShardBuilder::new("ex");
+        builder.add_file("a.rs", vec![7]);
+        builder.add_file("b.rs", vec![8]);
+        builder.write(&path).unwrap();
+        assert_eq!(Shard::open(&path).unwrap().postings(7), [0]);
+
+        // Point gram 7 (the first lookup record) at a new run appended to
+        // the postings section, which is the last one in the file.
+        let mut bytes = std::fs::read(&path).unwrap();
+        let read_u64 = |b: &[u8], at: usize| u64::from_le_bytes(b[at..at + 8].try_into().unwrap());
+        let lookup_off = usize::try_from(read_u64(&bytes, 148)).unwrap();
+        let postings_len = read_u64(&bytes, 172);
+        let run = [0x81, 0x80, 0x80, 0x80, 0x10];
+        bytes[lookup_off + 8..lookup_off + 16].copy_from_slice(&postings_len.to_le_bytes());
+        bytes[lookup_off + 16..lookup_off + 20].copy_from_slice(&5u32.to_le_bytes());
+        bytes[172..180].copy_from_slice(&(postings_len + 5).to_le_bytes());
+        bytes.extend_from_slice(&run);
+        std::fs::write(&path, &bytes).unwrap();
+
+        let shard = Shard::open(&path).unwrap();
+        assert_eq!(shard.postings(7), Vec::<u32>::new());
+        assert_eq!(shard.postings(8), [1], "the untouched gram still reads");
     }
 }
