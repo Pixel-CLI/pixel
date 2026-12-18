@@ -505,14 +505,33 @@ fn write_lookup<L: Write>(lookup: &mut L, hash: u64, start: u64, len: u32) -> io
 
 pub struct Shard {
     mmap: Mmap,
-    digest_offset: Option<usize>,
-    /// File IDs ordered by path for lookup in the immutable digest table.
-    path_order: Vec<u32>,
-    files: Vec<String>,
+    view: View,
+}
+
+/// The section layout of a shard, checked against its bytes: every section
+/// lies inside them, in order, and the counts fit their sections. It reads
+/// no string, so the reads it bounds (`postings`, `digest_at`) are proved
+/// over any header (`proofs`); the paths and ids are `View`'s.
+#[derive(Clone, Copy)]
+struct Sections {
+    file_count: u32,
     gram_count: u64,
+    files_off: usize,
+    files_len: usize,
     lookup_off: usize,
     postings_off: usize,
     postings_len: usize,
+    digest_offset: Option<usize>,
+}
+
+/// What `Shard::open` reads from a shard's bytes: its `Sections`, and the
+/// file paths, each one staying in the repository. The mapping stays with
+/// `Shard`, so the checks and the reads after them run over a byte slice.
+struct View {
+    sections: Sections,
+    /// File IDs ordered by path for lookup in the immutable digest table.
+    path_order: Vec<u32>,
+    files: Vec<String>,
     extractor_id: String,
     commit_oid: Option<String>,
 }
@@ -524,40 +543,75 @@ impl Shard {
         // SAFETY: Mmap::map is unsafe because the file could change under the
         // mapping. Shards are written to a temp path and renamed into place
         // (`Shard::write`), so a mapped file is never modified; every offset
-        // read below is checked against the mapping length first.
+        // read is checked against the mapping length first (`Sections::read`).
         let mmap = unsafe { Mmap::map(&file)? };
-        let mmap_len = mmap.len();
-        if mmap_len < HEADER_LEN {
+        let view = View::read(&mmap)?;
+        Ok(Self { mmap, view })
+    }
+
+    /// Old text shards are rebuilt under the normal build lock. Recall
+    /// segments still use the original gram-only format via `open`.
+    pub(crate) fn open_text(path: &Path) -> Result<Self, ShardError> {
+        let shard = Self::open(path)?;
+        if shard.view.sections.digest_offset.is_none() {
+            return Err(ShardError::Corrupt("text shard has no content digests"));
+        }
+        Ok(shard)
+    }
+
+    pub(crate) fn digest(&self, path: &str) -> Option<&ContentDigest> {
+        self.view.digest(&self.mmap, path)
+    }
+
+    pub fn file_count(&self) -> u32 {
+        self.view.files.len() as u32
+    }
+
+    pub fn files(&self) -> &[String] {
+        &self.view.files
+    }
+
+    pub fn path_of(&self, file_id: u32) -> Option<&str> {
+        self.view.files.get(file_id as usize).map(String::as_str)
+    }
+
+    pub fn extractor_id(&self) -> &str {
+        &self.view.extractor_id
+    }
+
+    pub fn commit_oid(&self) -> Option<&str> {
+        self.view.commit_oid.as_deref()
+    }
+
+    pub fn gram_count(&self) -> u64 {
+        self.view.sections.gram_count
+    }
+
+    /// Sorted file ids containing `hash` (empty if absent).
+    pub fn postings(&self, hash: u64) -> Vec<u32> {
+        self.view.sections.postings(&self.mmap, hash)
+    }
+}
+
+impl Sections {
+    /// Check the header and section layout of `bytes`, a whole shard file.
+    fn read(bytes: &[u8]) -> Result<Self, ShardError> {
+        let file_len = bytes.len();
+        if file_len < HEADER_LEN {
             return Err(ShardError::Corrupt("file shorter than header"));
         }
-        if &mmap[0..8] != MAGIC {
+        if &bytes[0..8] != MAGIC {
             return Err(ShardError::Corrupt("bad magic"));
         }
-        let version = u32::from_le_bytes(mmap[8..12].try_into().unwrap());
+        let version = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
         if version != VERSION && version != TEXT_VERSION {
             return Err(ShardError::VersionMismatch { found: version });
         }
         let read_u64 = |off: usize| -> usize {
-            u64::from_le_bytes(mmap[off..off + 8].try_into().unwrap()) as usize
+            u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap()) as usize
         };
-        let oid_raw = &mmap[16..56];
-        let oid_end = oid_raw.iter().position(|&b| b == 0).unwrap_or(40);
-        let commit_oid = if oid_end == 0 {
-            None
-        } else {
-            Some(
-                std::str::from_utf8(&oid_raw[..oid_end])
-                    .map_err(|_| ShardError::Corrupt("commit oid not utf8"))?
-                    .to_string(),
-            )
-        };
-        let ex_raw = &mmap[56..120];
-        let ex_end = ex_raw.iter().position(|&b| b == 0).unwrap_or(64);
-        let extractor_id = std::str::from_utf8(&ex_raw[..ex_end])
-            .map_err(|_| ShardError::Corrupt("extractor id not utf8"))?
-            .to_string();
-        let file_count = u32::from_le_bytes(mmap[120..124].try_into().unwrap());
-        let gram_count = u64::from_le_bytes(mmap[124..132].try_into().unwrap());
+        let file_count = u32::from_le_bytes(bytes[120..124].try_into().unwrap());
+        let gram_count = u64::from_le_bytes(bytes[124..132].try_into().unwrap());
         // Cap absurd header values to prevent OOM / overflow.
         if file_count > MAX_FILE_COUNT {
             return Err(ShardError::Corrupt("file_count exceeds safety cap"));
@@ -571,10 +625,10 @@ impl Shard {
         let lookup_len = read_u64(156);
         let postings_off = read_u64(164);
         let postings_len = read_u64(172);
-        // Checked section-bounds: each offset+length must fit within the mmap
+        // Checked section-bounds: each offset+length must fit within the file
         // and not wrap around. Use checked_add to reject overflow.
         let check_section = |off: usize, len: usize| -> bool {
-            off.checked_add(len).is_some_and(|end| end <= mmap_len)
+            off.checked_add(len).is_some_and(|end| end <= file_len)
         };
         if !check_section(files_off, files_len)
             || !check_section(lookup_off, lookup_len)
@@ -600,110 +654,43 @@ impl Shard {
             ));
         }
 
-        // Path table: cap allocation to file_count (already capped above).
-        let mut files = Vec::with_capacity(file_count as usize);
-        let fbuf = &mmap[files_off..files_off + files_len];
-        let mut pos = 0usize;
-        for _ in 0..file_count {
-            if pos + 4 > fbuf.len() {
-                return Err(ShardError::Corrupt("truncated file table"));
-            }
-            let len = u32::from_le_bytes(fbuf[pos..pos + 4].try_into().unwrap()) as usize;
-            pos += 4;
-            if len > MAX_PATH_LEN {
-                return Err(ShardError::Corrupt("file path exceeds safety cap"));
-            }
-            if pos.checked_add(len).is_none_or(|end| end > fbuf.len()) {
-                return Err(ShardError::Corrupt("truncated file path"));
-            }
-            let path = std::str::from_utf8(&fbuf[pos..pos + len])
-                .map_err(|_| ShardError::Corrupt("path not utf8"))?;
-            // Search joins every path to the root and reads it: a path that
-            // could leave the repository makes the whole shard untrusted.
-            if !pixel_git::repo_path::is_normal_relative(path) {
-                return Err(ShardError::Corrupt("file path leaves the repository"));
-            }
-            files.push(path.to_string());
-            pos += len;
-        }
-
         let digest_offset = (version == TEXT_VERSION).then_some(files_off + files_len);
-        let mut path_order = Vec::new();
-        if let Some(start) = digest_offset {
-            if lookup_off - start != file_count as usize * 32 {
-                return Err(ShardError::Corrupt("content digest table length mismatch"));
-            }
-            path_order.extend(0..file_count);
-            path_order.sort_unstable_by_key(|&id| &files[id as usize]);
+        if let Some(start) = digest_offset
+            && lookup_off - start != file_count as usize * 32
+        {
+            return Err(ShardError::Corrupt("content digest table length mismatch"));
         }
-
         Ok(Self {
-            digest_offset,
-            path_order,
-            mmap,
-            files,
+            file_count,
             gram_count,
+            files_off,
+            files_len,
             lookup_off,
             postings_off,
             postings_len,
-            extractor_id,
-            commit_oid,
+            digest_offset,
         })
     }
 
-    /// Old text shards are rebuilt under the normal build lock. Recall
-    /// segments still use the original gram-only format via `open`.
-    pub(crate) fn open_text(path: &Path) -> Result<Self, ShardError> {
-        let shard = Self::open(path)?;
-        if shard.digest_offset.is_none() {
-            return Err(ShardError::Corrupt("text shard has no content digests"));
-        }
-        Ok(shard)
-    }
-
-    pub(crate) fn digest(&self, path: &str) -> Option<&ContentDigest> {
+    /// The content digest of file `id` (below `file_count`) in `bytes`, the
+    /// shard these sections were read from; `None` for a gram-only shard.
+    fn digest_at<'a>(&self, bytes: &'a [u8], id: u32) -> Option<&'a ContentDigest> {
         let start = self.digest_offset?;
-        let i = self
-            .path_order
-            .binary_search_by(|&id| self.files[id as usize].as_str().cmp(path))
-            .ok()?;
-        let offset = start + self.path_order[i] as usize * 32;
-        self.mmap[offset..offset + 32].try_into().ok()
+        let offset = start + id as usize * 32;
+        bytes[offset..offset + 32].try_into().ok()
     }
 
-    pub fn file_count(&self) -> u32 {
-        self.files.len() as u32
-    }
-
-    pub fn files(&self) -> &[String] {
-        &self.files
-    }
-
-    pub fn path_of(&self, file_id: u32) -> Option<&str> {
-        self.files.get(file_id as usize).map(String::as_str)
-    }
-
-    pub fn extractor_id(&self) -> &str {
-        &self.extractor_id
-    }
-
-    pub fn commit_oid(&self) -> Option<&str> {
-        self.commit_oid.as_deref()
-    }
-
-    pub fn gram_count(&self) -> u64 {
-        self.gram_count
-    }
-
-    /// Sorted file ids containing `hash` (empty if absent).
-    pub fn postings(&self, hash: u64) -> Vec<u32> {
+    /// Sorted file ids containing `hash` in `bytes`, the shard these
+    /// sections were read from (empty if absent or corrupt: search fails
+    /// open).
+    fn postings(&self, bytes: &[u8], hash: u64) -> Vec<u32> {
         let n = self.gram_count as usize;
         // n * LOOKUP_RECORD is already validated in open(), but guard anyway.
         let lookup_len = match n.checked_mul(LOOKUP_RECORD) {
-            Some(len) if self.lookup_off + len <= self.mmap.len() => len,
+            Some(len) if self.lookup_off + len <= bytes.len() => len,
             _ => return Vec::new(),
         };
-        let lookup = &self.mmap[self.lookup_off..self.lookup_off + lookup_len];
+        let lookup = &bytes[self.lookup_off..self.lookup_off + lookup_len];
         let record_hash = |i: usize| -> u64 {
             u64::from_le_bytes(
                 lookup[i * LOOKUP_RECORD..i * LOOKUP_RECORD + 8]
@@ -736,7 +723,7 @@ impl Shard {
             None => return Vec::new(),
         };
         let run_end = self.postings_off + relative_end;
-        let run = &self.mmap[run_start..run_end];
+        let run = &bytes[run_start..run_end];
         let mut ids = Vec::new();
         let mut pos = 0usize;
         let mut prev = 0u32;
@@ -752,7 +739,7 @@ impl Shard {
                         }
                     };
                     // Sanity: file ids must be < file_count (already validated).
-                    if id >= self.files.len() as u32 {
+                    if id >= self.file_count {
                         return Vec::new();
                     }
                     ids.push(id);
@@ -765,12 +752,85 @@ impl Shard {
     }
 }
 
+impl View {
+    /// Read the sections, the header strings and the path table of `bytes`.
+    fn read(bytes: &[u8]) -> Result<Self, ShardError> {
+        let sections = Sections::read(bytes)?;
+        let oid_raw = &bytes[16..56];
+        let oid_end = oid_raw.iter().position(|&b| b == 0).unwrap_or(40);
+        let commit_oid = if oid_end == 0 {
+            None
+        } else {
+            Some(
+                std::str::from_utf8(&oid_raw[..oid_end])
+                    .map_err(|_| ShardError::Corrupt("commit oid not utf8"))?
+                    .to_string(),
+            )
+        };
+        let ex_raw = &bytes[56..120];
+        let ex_end = ex_raw.iter().position(|&b| b == 0).unwrap_or(64);
+        let extractor_id = std::str::from_utf8(&ex_raw[..ex_end])
+            .map_err(|_| ShardError::Corrupt("extractor id not utf8"))?
+            .to_string();
+        // Path table: cap allocation to file_count (already capped by `Sections`).
+        let mut files = Vec::with_capacity(sections.file_count as usize);
+        let fbuf = &bytes[sections.files_off..sections.files_off + sections.files_len];
+        let mut pos = 0usize;
+        for _ in 0..sections.file_count {
+            if pos + 4 > fbuf.len() {
+                return Err(ShardError::Corrupt("truncated file table"));
+            }
+            let len = u32::from_le_bytes(fbuf[pos..pos + 4].try_into().unwrap()) as usize;
+            pos += 4;
+            if len > MAX_PATH_LEN {
+                return Err(ShardError::Corrupt("file path exceeds safety cap"));
+            }
+            if pos.checked_add(len).is_none_or(|end| end > fbuf.len()) {
+                return Err(ShardError::Corrupt("truncated file path"));
+            }
+            let path = std::str::from_utf8(&fbuf[pos..pos + len])
+                .map_err(|_| ShardError::Corrupt("path not utf8"))?;
+            // Search joins every path to the root and reads it: a path that
+            // could leave the repository makes the whole shard untrusted.
+            if !pixel_git::repo_path::is_normal_relative(path) {
+                return Err(ShardError::Corrupt("file path leaves the repository"));
+            }
+            files.push(path.to_string());
+            pos += len;
+        }
+
+        let mut path_order = Vec::new();
+        if sections.digest_offset.is_some() {
+            path_order.extend(0..sections.file_count);
+            path_order.sort_unstable_by_key(|&id| &files[id as usize]);
+        }
+
+        Ok(Self {
+            sections,
+            path_order,
+            files,
+            extractor_id,
+            commit_oid,
+        })
+    }
+
+    /// The content digest of `path` in `bytes`, the shard this view was
+    /// read from.
+    fn digest<'a>(&self, bytes: &'a [u8], path: &str) -> Option<&'a ContentDigest> {
+        let i = self
+            .path_order
+            .binary_search_by(|&id| self.files[id as usize].as_str().cmp(path))
+            .ok()?;
+        self.sections.digest_at(bytes, self.path_order[i])
+    }
+}
+
 /// Kani proofs (`cargo kani -p pixel-index`): exhaustive over every byte
 /// sequence they bound, where the tests above check chosen cases. Compiled
 /// only by Kani, never into a release binary (#1669).
 #[cfg(kani)]
 mod proofs {
-    use super::{read_varint, write_varint};
+    use super::{HEADER_LEN, MAGIC, Sections, TEXT_VERSION, VERSION, read_varint, write_varint};
 
     /// Any bytes, any start position: `read_varint` never panics, and a
     /// value it returns consumed between one and five bytes.
@@ -808,6 +868,64 @@ mod proofs {
         let mut pos = 0;
         if read_varint(&bytes, &mut pos).is_some() && pos == 5 {
             assert!(bytes[4] <= 0x0f);
+        }
+    }
+
+    /// The most bytes after the header a proof lets vary: a file table, a
+    /// digest, two lookup records and a short posting run.
+    const TAIL: usize = 64;
+
+    /// A shard of at most `HEADER_LEN + room` bytes (`room` up to `TAIL`)
+    /// whose counts, section offsets and lengths and section contents are
+    /// any value. Fixed: the magic and version, since any other is refused
+    /// before an offset is read. CBMC's cost grows with `room`, through the
+    /// posting run the varint loop walks byte by byte.
+    fn any_shard(room: usize) -> ([u8; HEADER_LEN + TAIL], usize) {
+        let mut bytes = [0u8; HEADER_LEN + TAIL];
+        bytes[0..8].copy_from_slice(MAGIC);
+        let version = if kani::any() { VERSION } else { TEXT_VERSION };
+        bytes[8..12].copy_from_slice(&version.to_le_bytes());
+        let counts_and_sections: [u8; 60] = kani::any();
+        bytes[120..180].copy_from_slice(&counts_and_sections);
+        let tail: [u8; TAIL] = kani::any();
+        bytes[HEADER_LEN..].copy_from_slice(&tail);
+        let len: usize = kani::any_where(|&len| len <= HEADER_LEN + room);
+        (bytes, len)
+    }
+
+    /// Whatever its header says, a shard whose sections `Sections::read`
+    /// accepts answers every posting lookup without panicking, overflowing
+    /// or reading outside the file, and names only ids below its file
+    /// count, in order (#1672).
+    #[kani::proof]
+    #[kani::unwind(30)]
+    #[kani::solver(cadical)]
+    fn accepted_sections_answer_postings_inside_the_file() {
+        // One lookup record (20 bytes) and a run of up to 8 bytes.
+        let (bytes, len) = any_shard(28);
+        let bytes = &bytes[..len];
+        if let Ok(sections) = Sections::read(bytes) {
+            let ids = sections.postings(bytes, kani::any());
+            for &id in &ids {
+                assert!(id < sections.file_count);
+            }
+            for pair in ids.windows(2) {
+                assert!(pair[0] <= pair[1]);
+            }
+        }
+    }
+
+    /// The content digest of every file id lies inside the file.
+    #[kani::proof]
+    #[kani::unwind(70)]
+    fn accepted_sections_keep_every_digest_inside_the_file() {
+        let (bytes, len) = any_shard(TAIL);
+        let bytes = &bytes[..len];
+        if let Ok(sections) = Sections::read(bytes) {
+            let id: u32 = kani::any_where(|&id| id < sections.file_count);
+            if sections.digest_offset.is_some() {
+                assert!(sections.digest_at(bytes, id).is_some());
+            }
         }
     }
 }

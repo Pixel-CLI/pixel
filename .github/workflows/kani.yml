@@ -5,7 +5,10 @@
 # they bound where the tests check chosen cases (#1669). Today:
 # - pixel-index `shard::proofs`: `read_varint` never panics and reads at
 #   most five bytes, every u32 round-trips through `write_varint`, and a
-#   five-byte varint never drops a bit (#1668);
+#   five-byte varint never drops a bit (#1668); and, whatever a shard's
+#   header says, once `Sections::read` accepts it, `postings` and
+#   `digest_at` read only inside the file and name only ids below its
+#   file count (#1672; the path table is left to the tests);
 # - pixel-recall `vector::proofs`: once a segment header is accepted, every
 #   row `scan` reads lies inside the file, with no overflow (#785).
 #
