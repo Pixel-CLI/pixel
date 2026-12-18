@@ -248,7 +248,8 @@ A target states its invariants in its header comment; a new one goes in
 - **Kani proofs** (`#[cfg(kani)] mod proofs`, just before the test module,
   which must stay last) prove a
   property for every input they bound, where a test checks chosen cases:
-  `read_varint` in `pixel-index/src/shard.rs`, the vector segment header in
+  `read_varint` and the shard section layout in `pixel-index/src/shard.rs`,
+  the vector segment header in
   `pixel-recall/src/vector.rs`. Only Kani compiles them. Run them with
   `cargo install --locked kani-verifier --version 0.68.0`, `cargo kani setup`
   once (about 350 MB under `~/.kani`, macOS and Linux on x86-64 or ARM),

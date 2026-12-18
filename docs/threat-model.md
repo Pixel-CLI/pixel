@@ -681,8 +681,11 @@ boundary it crosses.
   source to `extract_file` and `extract_concepts`, and `search_plan` checks that the query planner
   never drops a document the verifier matches (`fuzz/`). Kani proves
   (`kani.yml`) that `read_varint` never panics nor drops a bit of a posting
-  id, and that an accepted vector segment header keeps every row `scan`
-  reads inside the file.
+  id, that once a shard's section layout is accepted (`Sections::read`) a
+  posting or digest lookup reads only inside the file, and that an accepted
+  vector segment header keeps every row `scan` reads inside the file. The
+  shard's path table (UTF-8, `is_normal_relative`) is too costly for Kani and
+  stays covered by tests only.
 - **Status**: Partial.
 - **Residual**: the tree-sitter grammars are C code outside Rust's memory
   safety, covered by fuzzing of one entry point only; `Shard::open` maps the
