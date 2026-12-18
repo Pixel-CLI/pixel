@@ -219,7 +219,7 @@ impl VectorStore {
         k: usize,
         allowed: Option<&rustc_hash::FxHashSet<i64>>,
     ) -> Vec<(i64, f32)> {
-        let mut best: Vec<(i64, f32)> = Vec::with_capacity(k + 1);
+        let mut top = TopK::new(k);
         for seg in self.open_segments() {
             seg.scan(query, |chunk_id, score| {
                 if let Some(set) = allowed
@@ -227,23 +227,56 @@ impl VectorStore {
                 {
                     return;
                 }
-                if best.len() < k {
-                    best.push((chunk_id, score));
-                    if best.len() == k {
-                        best.sort_by(|a, b| b.1.total_cmp(&a.1));
-                    }
-                } else if score > best[k - 1].1 {
-                    best[k - 1] = (chunk_id, score);
-                    let mut i = k - 1;
-                    while i > 0 && best[i].1 > best[i - 1].1 {
-                        best.swap(i, i - 1);
-                        i -= 1;
-                    }
-                }
+                top.offer(chunk_id, score);
             });
         }
-        best.sort_by(|a, b| b.1.total_cmp(&a.1));
-        best
+        top.into_sorted()
+    }
+}
+
+/// The `k` best `(chunk_id, score)` pairs offered so far, kept best first.
+/// Scores rank by `f32::total_cmp` and a tie keeps the pair offered first.
+/// A NaN score is no relevance and is never kept: with `>`, nothing could
+/// displace it once it held one of the `k` slots (#1673).
+struct TopK {
+    k: usize,
+    best: Vec<(i64, f32)>,
+}
+
+impl TopK {
+    fn new(k: usize) -> Self {
+        Self {
+            k,
+            best: Vec::with_capacity(k),
+        }
+    }
+
+    fn offer(&mut self, chunk_id: i64, score: f32) {
+        if score.is_nan() || self.k == 0 {
+            return;
+        }
+        if self.best.len() == self.k {
+            // Full: the newcomer must outrank the weakest kept pair, which
+            // it replaces at the end before moving up.
+            if score.total_cmp(&self.best[self.k - 1].1).is_le() {
+                return;
+            }
+            self.best.pop();
+        }
+        self.best.push((chunk_id, score));
+        // Move it up past every pair it outranks; a tie stops it, so the
+        // earlier pair stays ahead.
+        for i in (1..self.best.len()).rev() {
+            if self.best[i].1.total_cmp(&self.best[i - 1].1).is_le() {
+                break;
+            }
+            self.best.swap(i, i - 1);
+        }
+    }
+
+    /// The kept pairs, best first.
+    fn into_sorted(self) -> Vec<(i64, f32)> {
+        self.best
     }
 }
 
@@ -334,7 +367,7 @@ impl Layout {
 /// never into a release binary (#1669).
 #[cfg(kani)]
 mod proofs {
-    use super::{HEADER_LEN, Layout, MAGIC, VERSION};
+    use super::{HEADER_LEN, Layout, MAGIC, TopK, VERSION};
 
     /// Room for a few rows after the header: the overflow of #785 needs no
     /// more, since its wrapped size was a few bytes.
@@ -356,6 +389,52 @@ mod proofs {
             let i: usize = kani::any_where(|&i| i < layout.count);
             let (_, _, vector) = layout.row(&bytes[..len], i);
             assert_eq!(vector.len(), layout.dim);
+        }
+    }
+
+    /// `TopK` keeps exactly what ranking every non-NaN score by
+    /// `total_cmp` and cutting at `k` keeps, ties in arrival order, for
+    /// every sequence of up to three scores (NaN, infinities and signed
+    /// zeros included) and every `k` up to three (#1673). The reference
+    /// places each score at its rank, counted pair by pair, so it shares no
+    /// code with `TopK`.
+    #[kani::proof]
+    #[kani::unwind(5)]
+    #[kani::solver(cadical)]
+    fn top_k_keeps_what_ranking_every_real_score_keeps() {
+        const N: usize = 3;
+        let scores: [f32; N] = kani::any();
+        let n: usize = kani::any_where(|&n| n <= N);
+        let k: usize = kani::any_where(|&k| k <= N);
+        let mut top = TopK::new(k);
+        for (id, &score) in (0i64..).zip(&scores[..n]) {
+            top.offer(id, score);
+        }
+        let mut expected: [Option<(i64, u32)>; N] = [None; N];
+        let mut real = 0;
+        for i in 0..n {
+            if scores[i].is_nan() {
+                continue;
+            }
+            real += 1;
+            let mut rank = 0;
+            for j in 0..n {
+                if j == i || scores[j].is_nan() {
+                    continue;
+                }
+                let order = scores[j].total_cmp(&scores[i]);
+                if order.is_gt() || (order.is_eq() && j < i) {
+                    rank += 1;
+                }
+            }
+            if rank < k {
+                expected[rank] = Some((i as i64, scores[i].to_bits()));
+            }
+        }
+        let kept = top.into_sorted();
+        assert_eq!(kept.len(), real.min(k));
+        for (slot, &(id, score)) in kept.iter().enumerate() {
+            assert_eq!(expected[slot], Some((id, score.to_bits())));
         }
     }
 }

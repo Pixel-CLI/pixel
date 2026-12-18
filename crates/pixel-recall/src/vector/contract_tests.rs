@@ -219,3 +219,62 @@ fn open_should_refuse_damaged_segments_and_knn_should_skip_them() {
         Some("bad vector segment header".to_string())
     );
 }
+
+/// Asking for no hit returns none: `k = 0` used to index `best[k - 1]`
+/// and panic on the first row scanned (#1673).
+#[test]
+fn knn_should_return_nothing_and_not_panic_for_k_zero() {
+    let (_dir, mut store) = store();
+    store
+        .append_segment("m", 2, &[(1, vec![1.0, 0.0]), (2, vec![0.0, 1.0])])
+        .unwrap();
+    assert_eq!(store.knn(&[1.0, 0.0], 0, None), Vec::new());
+}
+
+/// A NaN score is no relevance: a query that scores NaN against every row
+/// (a NaN component) matches nothing, instead of filling the k slots with
+/// NaN hits that no real score could displace (#1673).
+#[test]
+fn knn_should_skip_rows_whose_score_is_nan() {
+    let (_dir, mut store) = store();
+    store
+        .append_segment("m", 2, &[(1, vec![1.0, 0.0]), (2, vec![0.0, 1.0])])
+        .unwrap();
+    assert_eq!(store.knn(&[f32::NAN, 0.0], 2, None), Vec::new());
+}
+
+fn top_ids(rows: &[(i64, f32)], k: usize) -> Vec<i64> {
+    let mut top = TopK::new(k);
+    for &(chunk_id, score) in rows {
+        top.offer(chunk_id, score);
+    }
+    ids(&top.into_sorted())
+}
+
+/// The real best scores survive a NaN wherever it arrives: among the first
+/// `k` (where a negative NaN used to hold its slot for good), after them,
+/// positive or negative (#1673).
+#[test]
+fn top_k_should_keep_the_best_real_scores_around_a_nan() {
+    assert_eq!(
+        top_ids(&[(1, -f32::NAN), (2, 0.1), (3, 0.9), (4, 0.8)], 2),
+        [3, 4]
+    );
+    assert_eq!(
+        top_ids(&[(1, f32::NAN), (2, 0.1), (3, 0.9), (4, 0.8)], 2),
+        [3, 4]
+    );
+    assert_eq!(
+        top_ids(&[(1, 0.1), (2, 0.2), (3, f32::NAN), (4, 0.9)], 2),
+        [4, 2]
+    );
+    assert_eq!(top_ids(&[(1, f32::NAN)], 3), Vec::<i64>::new());
+}
+
+/// Admission and order use the same ranking, `total_cmp`: once the slots
+/// are full, a `0.0` outranks a kept `-0.0`, as the final sort says.
+#[test]
+fn top_k_should_rank_admission_like_the_final_sort() {
+    assert_eq!(top_ids(&[(1, -0.0), (2, 0.0)], 1), [2]);
+    assert_eq!(top_ids(&[(1, 0.5), (2, -0.0), (3, 0.0)], 2), [1, 3]);
+}
