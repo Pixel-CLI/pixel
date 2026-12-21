@@ -2097,6 +2097,11 @@ fn unseen_tests(tests: Vec<Candidate>) -> Vec<Candidate> {
 pub(crate) fn block_range(block: &Block) -> Option<(String, u64, u64)> {
     let place = block.head.split(" — ").next()?;
     let (path, range) = place.rsplit_once(':')?;
+    // A compact declaration contains exactly the numbered source line.
+    if block.head.ends_with(" declaration") && block.body.len() == 1 {
+        let line = range.parse().ok()?;
+        return Some((path.to_owned(), line, line));
+    }
     let (first, last) = range.split_once('-')?;
     Some((path.to_string(), first.parse().ok()?, last.parse().ok()?))
 }

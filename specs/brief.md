@@ -48,7 +48,8 @@ makes no coverage claim, keeps any staleness warning and records no
 full pack or excerpt as sent. It changes delivery size only. Retrieval
 still uses the normal window and budget.
 
-For a direct location question, the brief can show just one declaration
+For an explicit file-and-line lookup or a direct caller question, the brief
+can show just one declaration
 line or a list of incoming graph edges with the enclosing names, call lines
 and confidence tiers. A file named in a caller question scopes the callers.
 The list covers indexed edges only. When the target is ambiguous, no sites

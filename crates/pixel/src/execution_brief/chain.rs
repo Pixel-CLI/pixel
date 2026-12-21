@@ -1723,6 +1723,13 @@ fn location_pack(
         return None;
     }
     if let Some(caps) = DEFINITION.captures(question) {
+        // A general "where is X defined?" still gets the ordinary source
+        // pack, including session deduplication and host-controlled projection.
+        if caps.name("defined").is_some()
+            && !(tail.contains("line") && (tail.contains("file") || tail.contains("path")))
+        {
+            return None;
+        }
         let name = caps
             .name("start")
             .or_else(|| caps.name("defined"))?
@@ -1796,8 +1803,14 @@ fn pack_evidence(plan: &Plan, evidence: &dyn Evidence, state: &Mutex<Brief>, dea
         return;
     }
     let named: Vec<String> = plan.anchors.names().map(ToString::to_string).collect();
-    if let Some(pack) =
-        location_pack(&plan.typed, evidence, deadline, brief.pack_limit).or_else(|| {
+    if let Some(pack) = location_pack(&plan.typed, evidence, deadline, brief.pack_limit)
+        .filter(|pack| {
+            !pack
+                .ranges()
+                .iter()
+                .any(|(path, first, last)| brief.seen.overlaps(path, *first, *last))
+        })
+        .or_else(|| {
             test_call_sites(
                 plan.kind,
                 &plan.typed,
@@ -10403,10 +10416,16 @@ mod tests {
         let deadline = Instant::now() + SECOND;
         let mut repo = pack_source();
         let limit = region_pack::Limit::of(1);
-        let prompt = "Where is handleError defined?";
+        let prompt = "Where is handleError defined? Return only path:line.";
         repo.source = Some("export function handleError(e: Error) {".into());
         let pack = location_pack(prompt, &repo, deadline, limit).unwrap();
         assert!(pack.location_only);
+        assert_eq!(
+            pack.ranges(),
+            [("src/ui.ts".to_string(), 1, 1)],
+            "remember just the declaration, never the omitted body"
+        );
+        assert!(location_pack("Where is handleError defined?", &repo, deadline, limit).is_none());
         let text = pack.text();
         assert!(text.contains("src/ui.ts:1"), "{text}");
         assert!(text.contains("1| export function handleError"), "{text}");
