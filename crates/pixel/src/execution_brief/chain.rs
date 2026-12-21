@@ -2751,6 +2751,7 @@ pub(crate) fn declined_record(declined: Declined, prompt: &str) -> Record {
         features: None,
         tier: None,
         model: gate_model_source(),
+        judge_unavailable: false,
         judge: None,
         kind: None,
         ops: 0,
@@ -2892,6 +2893,7 @@ const COMMAND_MAX_BYTES: usize = 3_990;
 
 /// A brief on its way: the worker is running, the deadline is fixed.
 pub(crate) struct Pending {
+    unavailable: Arc<std::sync::atomic::AtomicBool>,
     state: Arc<Mutex<Brief>>,
     done: Receiver<()>,
     deadline: Instant,
@@ -3092,6 +3094,7 @@ impl Pending {
                 .relevance
                 .as_ref()
                 .map(|verdict| verdict.features.clone()),
+            judge_unavailable: self.unavailable.load(std::sync::atomic::Ordering::Relaxed),
             judge: brief
                 .judged
                 .as_ref()
@@ -3231,12 +3234,14 @@ fn try_start_as(
             cap: pack.parts.max(1) * pack.chars,
             max_bytes: (command && pack.parts <= 1).then_some(COMMAND_MAX_BYTES),
         });
+    let unavailable = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let marker = Arc::clone(&unavailable);
     let result = try_start_with(
         prompt,
         gate,
         window,
         move |deadline| super::evidence::open(&root, deadline, deadlines.map(|(_, daemon)| daemon)),
-        super::intent::judge,
+        move |typed, deadline| super::intent::judge(typed, deadline, &marker),
         relevance::judge,
         Around {
             directory,
@@ -3267,7 +3272,10 @@ fn try_start_as(
         auto_start,
         lazy_index,
     );
-    result
+    result.map(|mut pending| {
+        pending.unavailable = unavailable;
+        pending
+    })
 }
 
 fn kick_index(
@@ -3437,6 +3445,7 @@ where
         })
         .map_err(|_| Declined::NoWorker)?;
     Ok(Pending {
+        unavailable: Arc::default(),
         state,
         done,
         deadline,
@@ -11127,6 +11136,7 @@ mod tests {
             send.send(()).unwrap();
             let started = Instant::now();
             let pending = Pending {
+                unavailable: Arc::default(),
                 state: Arc::new(Mutex::new(Brief {
                     admission,
                     silenced,
@@ -11214,6 +11224,7 @@ mod tests {
             send.send(()).unwrap();
             let started = Instant::now();
             let finished = Pending {
+                unavailable: Arc::default(),
                 state: Arc::new(Mutex::new(Brief::default())),
                 done,
                 deadline: started + SECOND,
@@ -11282,6 +11293,7 @@ mod tests {
             send.send(()).unwrap();
             let started = Instant::now();
             Pending {
+                unavailable: Arc::default(),
                 state: Arc::new(Mutex::new(Brief::default())),
                 done,
                 deadline: started + window,
