@@ -588,7 +588,8 @@ Its result carries the same `envelope` (`lower_bound`, `unresolved_same_name`):
 it counts unresolved call sites once per distinct affected name, including
 deleted symbols. A positive count opens `envelope_note` with `lower bound:`
 and sets `epistemics.lower_bound`. Both commands raise assessed risk one
-step for plausible unresolved callers. For multi-file diffs both commands share a per-report cache of up to 16 MiB
+step for plausible unresolved callers. Both commands disable Git text conversion so hunk ranges refer to source lines.
+For multi-file diffs both commands share a per-report cache of up to 16 MiB
 of base blobs read through `git cat-file`. Both extraction passes retain
 their own file limits. Uncached paths use individual Git reads against
 the same base or index. On a modified file with base symbols,

@@ -265,7 +265,7 @@ impl GitRunner {
 
     /// `git diff --unified=0 [--end-of-options <base_ref>] -- .` with the
     /// header shape pinned (`a/`/`b/` prefixes whatever `diff.noprefix` says,
-    /// unquoted non-ASCII paths, no external diff driver or colour), validating
+    /// unquoted non-ASCII paths, no external diff, text conversion or colour), validating
     /// `base_ref` via `validate_ref` first when given (port of
     /// `pixel-graph::changes::detect`'s diff invocation).
     ///
@@ -284,6 +284,9 @@ impl GitRunner {
             "--src-prefix=a/",
             "--dst-prefix=b/",
             "--no-ext-diff",
+            // Hunk coordinates must refer to the indexed source. A textconv
+            // helper can boot an application and produce unrelated lines.
+            "--no-textconv",
             "--no-color",
         ];
         if let Some(r) = base_ref {
@@ -629,6 +632,25 @@ mod tests {
         init_repo(&root);
         let runner = GitRunner::new(&root);
         assert!(runner.show_blob("--upload-pack=/bin/sh", "f.txt").is_none());
+    }
+
+    #[test]
+    fn diff_unified0_keeps_source_lines_even_with_a_textconv_driver() {
+        let dir = tmpdir("plumbing-raw-diff");
+        let root = dir.path();
+        init_repo(root);
+        std::fs::write(root.join(".gitattributes"), "source.txt diff=display\n").unwrap();
+        std::fs::write(root.join("source.txt"), "old\n").unwrap();
+        git(root, &["add", ".gitattributes", "source.txt"]);
+        git(root, &["commit", "-qm", "source"]);
+        // A display helper that fails would abort the diff if it ran.
+        git(root, &["config", "diff.display.textconv", "false"]);
+        std::fs::write(root.join("source.txt"), "new\n").unwrap();
+        let runner = GitRunner::new(root);
+        for base in [None, Some("HEAD")] {
+            let diff = runner.diff_unified0(base).unwrap();
+            assert!(String::from_utf8_lossy(&diff).contains("-old\n+new\n"));
+        }
     }
 
     #[test]
