@@ -48,6 +48,13 @@ makes no coverage claim, keeps any staleness warning and records no
 full pack or excerpt as sent. It changes delivery size only. Retrieval
 still uses the normal window and budget.
 
+For a direct location question, the brief can show just one declaration
+line or a list of incoming graph edges with the enclosing names, call lines
+and confidence tiers. A file named in a caller question scopes the callers.
+The list covers indexed edges only. When the target is ambiguous, no sites
+match or the full list exceeds the budget, the usual retrieval path remains
+available. General exploration steps leave compact location answers alone.
+
 When a caller question names a nested function, its enclosing function and one
 source file (which may be quoted), the brief gives the declaration and exact indexed call sites as
 `path:line`. It marks omitted sites when the list reaches the output limit.

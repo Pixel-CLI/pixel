@@ -233,6 +233,7 @@ struct Candidate {
 /// The pack: blocks of exact source under a header and a directive.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Pack {
+    pub(super) location_only: bool,
     searched: String,
     blocks: Vec<Block>,
     complete: bool,
@@ -255,17 +256,21 @@ impl Pack {
     /// Keep a countable roster whole. The usual region summary counts
     /// usage excerpts, which would misleadingly report zero sites here.
     pub(crate) fn call_sites(name: &str, rows: Vec<String>, limit: Limit) -> Option<Self> {
+        Self::location(
+            format!("direct call sites of {name} (graph candidates)"),
+            rows,
+            limit,
+        )
+    }
+
+    pub(super) fn location(head: String, rows: Vec<String>, limit: Limit) -> Option<Self> {
         if rows.is_empty() {
             return None;
         }
-        let block = Block {
-            head: format!("direct call sites of {name}"),
-            body: rows,
-        };
+        let block = Block { head, body: rows };
         let pack = Self {
-            searched:
-                "region pack — graph candidates by call line, enclosing symbol and confidence"
-                    .into(),
+            location_only: true,
+            searched: "region pack — source locations".into(),
             blocks: vec![block],
             complete: true,
             anchored: true,
@@ -556,7 +561,6 @@ impl Declaration {
 
 /// The kind of declaration `text` makes of `name`, `None` when it makes none.
 /// A strong match names its keyword; an assignment is a `value`.
-#[cfg(test)]
 pub(crate) fn classify_definition(text: &str, name: &str) -> Option<&'static str> {
     Declaration::of(name)?.classify(text).map(|(kind, _)| kind)
 }
@@ -2649,6 +2653,7 @@ fn assemble(
         return None;
     }
     let mut pack = Pack {
+        location_only: false,
         searched: String::new(),
         blocks: Vec::new(),
         complete,

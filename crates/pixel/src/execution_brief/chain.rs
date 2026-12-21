@@ -446,7 +446,12 @@ pub(crate) trait Evidence: Sync {
     fn callers(&self, target: &str, deadline: Instant) -> Result<Vec<CallerHit>, String>;
     /// One row per incoming call edge, including the site rather than the
     /// caller's declaration. No partial lists for questions about counts.
-    fn call_sites(&self, _name: &str, _deadline: Instant) -> Option<Vec<String>> {
+    fn call_sites(
+        &self,
+        _name: &str,
+        _file: Option<&str>,
+        _deadline: Instant,
+    ) -> Option<Vec<String>> {
         None
     }
     /// The bounded body of `hit`'s declaration (`pack-context`), plus the
@@ -1677,6 +1682,80 @@ pub(crate) fn run(plan: &Plan, evidence: &dyn Evidence, state: &Mutex<Brief>, de
     pack_evidence(plan, evidence, state, deadline);
 }
 
+/// Only a standalone location question can dispense with surrounding context.
+/// Capture the target directly: the file stem may itself be a symbol anchor.
+fn location_pack(
+    prompt: &str,
+    evidence: &dyn Evidence,
+    deadline: Instant,
+    limit: region_pack::Limit,
+) -> Option<region_pack::Pack> {
+    static DEFINITION: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"(?i)^(?:(?:at )?(?:which|what) file and line does (?:the )?(?:function |method )?",
+            r"`?(?<start>[a-z_]\w*)`? (?:start|begin)|where is (?:the )?(?:function |method )?",
+            r"`?(?<defined>[a-z_]\w*)`? (?:defined|declared))$"
+        ))
+        .expect("definition question")
+    });
+    static CALLERS: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"(?i)^(?:in `?(?<file>[\w./-]+)`?,? )?",
+            r"(?:who calls|(?:which|what) (?:functions|methods) (?:directly )?call|callers of) ",
+            r"`?(?<target>[a-z_]\w*(?:::[a-z_]\w*)?)`?(?: in `?(?<path>[\w./-]+)`?)?$"
+        ))
+        .expect("caller question")
+    });
+    let (question, tail) = prompt.trim().split_once('?').unwrap_or((prompt.trim(), ""));
+    let tail = tail.trim().to_ascii_lowercase();
+    if !tail.is_empty()
+        && (!tail.starts_with("return only ") && !tail.starts_with("list ")
+            || tail.contains('?')
+            || tail.contains("explain")
+            || tail.contains("why")
+            || tail.contains("behavior")
+            || tail.contains("body")
+            || tail.contains("example")
+            || tail.contains("implementation")
+            || tail.contains("tests")
+            || tail.contains("callers"))
+    {
+        return None;
+    }
+    if let Some(caps) = DEFINITION.captures(question) {
+        let name = caps
+            .name("start")
+            .or_else(|| caps.name("defined"))?
+            .as_str();
+        let hits = evidence.symbols(name, deadline).ok()?;
+        let [hit] = hits.as_slice() else { return None };
+        if hit.name != name
+            || hit.start_line == 0
+            || pixel_index::index::credential_path(Path::new(&hit.path))
+        {
+            return None;
+        }
+        let line = evidence.line_at(&hit.path, hit.start_line, deadline).ok()?;
+        region_pack::classify_definition(&line, name)?;
+        return region_pack::Pack::location(
+            format!("{}:{} — {name} declaration", hit.path, hit.start_line),
+            vec![format!("{}| {}", hit.start_line, clean(&line))],
+            limit,
+        );
+    }
+    let caps = CALLERS.captures(question)?;
+    let file = match (caps.name("file"), caps.name("path")) {
+        (None, None) => None,
+        (Some(m), None) | (None, Some(m)) if has_source_extension(m.as_str()) => {
+            Some(m.as_str().strip_prefix("./").unwrap_or(m.as_str()))
+        }
+        _ => return None,
+    };
+    let name = &caps["target"];
+    let rows = evidence.call_sites(name, file, deadline)?;
+    region_pack::Pack::call_sites(name, rows, limit)
+}
+
 /// Topic matches for "call" can hide the actual tests of a named function.
 /// Prefer its graph sites only for a single, explicit caller question.
 fn test_call_sites(
@@ -1698,7 +1777,7 @@ fn test_call_sites(
     {
         return None;
     }
-    let rows = evidence.call_sites(name, deadline)?;
+    let rows = evidence.call_sites(name, None, deadline)?;
     region_pack::Pack::call_sites(name, rows, limit)
 }
 
@@ -1717,14 +1796,18 @@ fn pack_evidence(plan: &Plan, evidence: &dyn Evidence, state: &Mutex<Brief>, dea
         return;
     }
     let named: Vec<String> = plan.anchors.names().map(ToString::to_string).collect();
-    if let Some(pack) = test_call_sites(
-        plan.kind,
-        &plan.typed,
-        &named,
-        evidence,
-        deadline,
-        brief.pack_limit,
-    ) {
+    if let Some(pack) =
+        location_pack(&plan.typed, evidence, deadline, brief.pack_limit).or_else(|| {
+            test_call_sites(
+                plan.kind,
+                &plan.typed,
+                &named,
+                evidence,
+                deadline,
+                brief.pack_limit,
+            )
+        })
+    {
         edit(state, |brief| {
             brief.pack = Some(pack);
             brief.answered = brief.answered.max(1);
@@ -3011,7 +3094,8 @@ impl Pending {
             prompt: &self.task,
             kind,
             gate_closed,
-            explore: brief.scoped_calls.is_none(),
+            explore: brief.scoped_calls.is_none()
+                && !brief.pack.as_ref().is_some_and(|p| p.location_only),
             deadline: self.deadline,
             cap: setup.cap.saturating_sub(footer_reserve),
             max_bytes,
@@ -5156,7 +5240,11 @@ mod tests {
             self.note(format!("symbols {name}"));
             self.symbols.clone()
         }
-        fn call_sites(&self, name: &str, _: Instant) -> Option<Vec<String>> {
+        fn call_sites(&self, name: &str, scope: Option<&str>, _: Instant) -> Option<Vec<String>> {
+            if let Some(path) = scope {
+                self.note(format!("sites {name} in {path}"));
+                return Some(vec![format!("{path}:89 _run [exact]")]);
+            }
             (name == "_read_config").then(|| {
                 vec![
                     "src/main.py:87 load [exact]".into(),
@@ -10308,6 +10396,70 @@ mod tests {
         let with = packed(pack_source(), 1).record;
         let without = packed(pack_source(), 0).record;
         assert_eq!((with.ops, with.answered), (without.ops, without.answered));
+    }
+
+    #[test]
+    fn location_questions_should_require_one_confirmed_declaration() {
+        let deadline = Instant::now() + SECOND;
+        let mut repo = pack_source();
+        let limit = region_pack::Limit::of(1);
+        let prompt = "Where is handleError defined?";
+        repo.source = Some("export function handleError(e: Error) {".into());
+        let pack = location_pack(prompt, &repo, deadline, limit).unwrap();
+        assert!(pack.location_only);
+        let text = pack.text();
+        assert!(text.contains("src/ui.ts:1"), "{text}");
+        assert!(text.contains("1| export function handleError"), "{text}");
+        assert!(
+            !text.contains("boom"),
+            "the body wastes input on a line lookup"
+        );
+        for mixed in [
+            "Where is handleError defined? Explain its behavior.",
+            "Where is handleError defined and who calls it?",
+        ] {
+            assert!(location_pack(mixed, &repo, deadline, limit).is_none());
+        }
+        repo.source = Some("handleError(err);".into());
+        assert!(
+            location_pack(prompt, &repo, deadline, limit).is_none(),
+            "a stale line may now be a use"
+        );
+        repo.source = Some("export function handleError(e: Error) {".into());
+        repo.symbols
+            .as_mut()
+            .unwrap()
+            .push(symbol("src/api.ts", "handleError"));
+        assert!(
+            location_pack(prompt, &repo, deadline, limit).is_none(),
+            "do not choose between homonyms"
+        );
+    }
+
+    #[test]
+    fn the_file_in_a_caller_question_should_scope_the_sites_instead_of_becoming_an_anchor() {
+        let repo = pack_source();
+        let deadline = Instant::now() + SECOND;
+        let limit = region_pack::Limit::of(1);
+        let pack = location_pack(
+            "In src/worker_pool.py, which functions directly call _read_config?",
+            &repo,
+            deadline,
+            limit,
+        )
+        .unwrap();
+        assert!(pack.text().contains("direct call sites of _read_config"));
+        assert!(pack.text().contains("src/worker_pool.py:89 _run [exact]"));
+        assert!(!pack.text().contains("test_load"));
+        assert!(
+            location_pack(
+                "In src/a.py, who calls _read_config in src/b.py?",
+                &repo,
+                deadline,
+                limit
+            )
+            .is_none()
+        );
     }
 
     #[test]
