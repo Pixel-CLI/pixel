@@ -223,7 +223,15 @@ stays within `CLI_CHARS` (3,900 characters).
 | `PIXEL_BRIEF_CONTEXT=0` | ignore the session's files |
 | `PIXEL_BRIEF_RECEIPT=0`, `PIXEL_BRIEF_ANSWER=0` | drop the search receipt, the excerpts |
 | `PIXEL_BRIEF_FRENCH=0`, `PIXEL_BRIEF_BM25=0`, `PIXEL_BRIEF_ZERO=0`, `PIXEL_BRIEF_PROBES=0` | French rewriting, plain-word leads, the zero-call rule, brief probes |
+| `PIXEL_BRIEF_METHOD_EXCERPT=1` | Experimental, off by default. With probes enabled, lead a region pack with one Ruby or Rust method selected by English name terms. Unset to disable. |
 | `PIXEL_BRIEF_LOG=0` | write no decision, feedback or central-store line |
+
+The method excerpt step checks up to 12 matching tracked files under `lib/`, `src/` or
+`crates/` (500,000 bytes each). Files match a shown path or a basename in the search
+receipt. The selector skips ties and requires a closing line within 12 lines of the
+declaration and a block of at most 512 source bytes. This is a lexical hint. An unrelated
+method can match the question. The normal merge limits apply, so an excerpt can increase
+the prompt size or displace trailing context. No tokenizer runs in the hook.
 
 ## The decision record
 

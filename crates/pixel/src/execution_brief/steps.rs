@@ -84,7 +84,7 @@ mod text;
 // Not steps: what two of them share.
 mod commit_lookup;
 
-register_post!(prune_noise);
+register_post!(prune_noise, method_excerpt);
 mod walk;
 
 /// A brief probe in Rust.

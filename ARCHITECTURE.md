@@ -2079,9 +2079,11 @@ step takes the place of the user-tier script of its name, which is not started (
 same name is another plugin and still runs); `pixel plugin disable <name>` switches the step off; each run is
 logged under the step's name like a script's. While `pixel setup` still installs the script of a ported probe, the
 host skips it. A step whose probe manifest says `stage = "post"` is listed in `register_post!` (`steps::POST`)
-instead: it runs after the others, one by one, on the brief they produced (`prune-noise`, which only shrinks it), only
-where its probe is installed in `~/.pixel/plugins/` (`pixel setup` does not install `prune-noise`), and
-`Ctx::kind` gives it the question kind the stage settled on. The string rules the steps share, spelled as Python
+instead. Post steps run in order on the merged brief. `prune-noise` requires its user probe in
+`~/.pixel/plugins/`. The experimental `method-excerpt` step requires `PIXEL_BRIEF_METHOD_EXCERPT=1`
+and runs without an installed script. It reads up to twelve tracked Ruby or Rust files named by
+a region pack, using the shared file list and the remaining deadline. A unique short method can
+lead the pack within its existing limits. `Ctx::kind` gives each step the settled question kind. The string rules the steps share, spelled as Python
 spells them so a step prints its script's bytes (`splitlines`, `universal_newlines`, `re.escape`, character slices,
 `subwords`, the two stems, `Path.suffix`), live once in `steps/text.rs`; reciprocal-rank and BM25 terms come from
 `pixel-rank` (`reciprocal_rank`, `bm25_idf`, `BM25_K1`, `BM25_B`). `scripts/bench/step-parity.py <name>` judges the script and the step with `probe-test.py` on the same

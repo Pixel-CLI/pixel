@@ -1,0 +1,126 @@
+#!/usr/bin/env python3
+# SPDX-FileCopyrightText: The Pixel contributors
+# SPDX-License-Identifier: MIT
+
+"""Parity oracle for the optional method-excerpt step."""
+
+import json
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+decl = re.compile(r"^ *(?:(?:pub )?fn |def )([a-z][a-z_0-9]*[?!]?)(?:\s|\(|$)")
+
+
+def select(q, b, files):
+    if not b.startswith("[PIXEL:BRIEF]\nregion pack — searched "):
+        return ""
+    words = re.findall("[a-z]+", q.lower())
+
+    def covers(s):
+        if s in words or (s == "set" and any(w in words for w in ("setting", "setter", "sets"))):
+            return True
+        if len(s) < 4:
+            return False
+        return any(
+            w.startswith(s.rstrip("e"))
+            and w[len(s.rstrip("e")) :] in ("s", "es", "ing", "ed", "ion", "ation", "er", "ting", "tions")
+            for w in words
+        )
+
+    paths = re.findall(r"^### ([^:]+):", b, re.M)
+    names = b.splitlines()[1].split("searched ")[1].split(" in the ")[0].split(", ")
+    hits = []
+    for p, ll in files(paths, names):
+        for i, l in enumerate(ll):
+            m = decl.match(l)
+            if not m or l.strip() in b:
+                continue
+            name = m[1]
+            keys = [
+                s
+                for s in name.rstrip("?!").split("_")
+                if len(s) > 2 and s not in ("get", "new", "the", "for", "from", "with")
+            ]
+            if (
+                not keys
+                or any(
+                    len(s) < 3
+                    for s in name.rstrip("?!").split("_")
+                    if s not in ("by", "is", "to", "of", "in")
+                )
+                or not all(covers(s) for s in keys)
+            ):
+                continue
+            if " = " in l or "test_" in name or "#[test]" in "".join(ll[max(i - 3, 0) : i]):
+                continue
+            if len(keys) == 1 and name.endswith("?") and keys[0] not in words:
+                continue
+            if len(keys) == 1 and not (
+                name.endswith(("?", "!"))
+                or name.startswith("get_")
+                or any(w == keys[0] + "ing" for w in words)
+            ):
+                continue
+            if "fn " in l and "self" not in l and not name.startswith(("get_", "is_")):
+                continue
+            n = len(l) - len(l.lstrip())
+            end = "end" if p.endswith(".rb") else "}"
+            j = next((k for k in range(i + 1, min(i + 13, len(ll))) if ll[k] == " " * n + end), None)
+            if j is None or j == i + 1:
+                continue
+            chunk = "\n".join(ll[i : j + 1])
+            if len(chunk.encode()) > 512:
+                continue
+            adjacent = any(
+                all(w.startswith(k.rstrip("e")) for w, k in zip(words[n : n + len(keys)], keys))
+                for n in range(len(words) - len(keys) + 1)
+            )
+            hits.append(
+                ((len(keys), adjacent, sum(s in words for s in keys), name.endswith("?")), p, i, j, chunk)
+            )
+    if not hits:
+        return ""
+    hits.sort(reverse=True)
+    if len(hits) > 1 and hits[0][0] == hits[1][0]:
+        return ""
+    for name in re.findall(r"(?m)^\d+\| +(?:def |(?:pub )?fn )([a-z][a-z_0-9]*)", b):
+        ks = [s for s in name.split("_") if len(s) > 2]
+        if len(ks) >= 2 and len(ks) >= hits[0][0][0] and all(s in words for s in ks):
+            return ""
+    _, p, i, j, chunk = hits[0]
+    return f"### {p}:{i + 1}-{j + 1} — method\n" + "\n".join(
+        f"{k}| {l}" for k, l in enumerate(chunk.splitlines(), i + 1)
+    )
+
+
+def loader(root):
+    paths = subprocess.check_output(["git", "ls-files", "-z"], cwd=root).decode().split("\0")
+
+    def files(seen, names):
+        found = 0
+        for p in paths:
+            if not p.startswith(("lib/", "src/", "crates/")) or not p.endswith((".rb", ".rs")):
+                continue
+            if p not in seen and p.split("/")[-1] not in names:
+                continue
+            name = p.split("/")[-1].lower()
+            if "secrets" in p.lower().split("/") or "secret" in name or name.startswith((".env", "credentials.")):
+                continue
+            if any(ord(c) < 32 or ord(c) == 127 for c in p):
+                continue
+            f = root / p
+            if f.resolve() != f or not f.is_file() or f.stat().st_size > 500000:
+                continue
+            yield p, f.read_text().splitlines()
+            found += 1
+            if found >= 12:
+                break
+
+    return files
+
+
+if __name__ == "__main__":
+    x = json.load(sys.stdin)
+    sys.stdout.write(select(x["prompt"], x["brief"], loader(Path(x["repo_root"]).resolve())))
