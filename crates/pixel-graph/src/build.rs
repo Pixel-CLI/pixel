@@ -306,7 +306,7 @@ pub struct BuildPhases {
     pub peak_rss_kb: u64,
 }
 
-const MAX_FILE_BYTES: u64 = 4 * 1024 * 1024;
+pub(crate) const MAX_FILE_BYTES: u64 = 4 * 1024 * 1024;
 
 /// The bytes the graph indexes for `path`: a regular file (not a symlink)
 /// within `MAX_FILE_BYTES`, the same file from stat to read. `None` for
