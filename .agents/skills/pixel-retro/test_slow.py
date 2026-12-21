@@ -51,6 +51,25 @@ class Copies(unittest.TestCase):
         self.assertEqual({r[2] for r in rows}, {"/repo", "/wt/1"})
         self.assertEqual((skipped, copies), (0, 2))
 
+    def test_profile_keeps_fast_controls_and_sums_steps_once_per_call(self):
+        def read(uid, duration, times):
+            event = json.loads(line(uid, "/repo", duration, "what-changed"))
+            event["serve"] = [{"route": "daemon", "request_ms": t} for t in times]
+            return json.dumps(event)
+
+        slow_read = read("a", 8100, [7000, 1000])
+        tests = json.loads(read("c", 30, [25]))
+        tests["args"] = "what-changed . --tests"
+        paths = self.logs([slow_read, read("b", 20, [10]), json.dumps(tests)], [slow_read])
+        profiles = {}
+        groups, _, copies = slow.collect(paths, 0, 5000, profiles)
+        self.assertEqual((len(groups[("what-changed", "daemon", "-", "request_ms")]), copies), (1, 1))
+        phases = profiles[("what-changed", "daemon", "-", "unknown")]
+        self.assertEqual(profiles[("what-changed --tests", "daemon", "-", "unknown")]["request_ms"], [25])
+        self.assertEqual(phases["duration_ms"], [8100, 20])
+        self.assertNotIn("start_ms", phases)
+        self.assertEqual(slow.distribution(phases["request_ms"]), "n=2 p50=10 p95=8000 max=8000")
+
     def test_lines_without_an_id_are_told_apart_by_pid_time_and_args(self):
         bare = json.loads(line(None, "/repo"))
         other = dict(bare, args="find-symbol y")
