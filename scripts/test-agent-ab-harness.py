@@ -40,6 +40,7 @@ import filter_hooks  # noqa: E402
 import scenario  # noqa: E402
 import score  # noqa: E402
 import host_reached  # noqa: E402
+import hybrid_excerpts  # noqa: E402
 import report  # noqa: E402
 
 ARMS = ["baseline", "quiet", "full"]
@@ -72,6 +73,40 @@ def pixel_hook(verb, matcher=None):
     if matcher:
         group["matcher"] = matcher
     return group
+
+
+class HybridExcerptTest(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name).resolve()
+        (self.root / "lib").mkdir()
+        self.path = "lib/response.rb"
+        (self.root / self.path).write_text("def redirect_status\n  [301, 302]\nend\ndef other\nend\n")
+        git("init", "-q", cwd=self.root)
+        git("add", "lib", cwd=self.root)
+        self.brief = ("[PIXEL:BRIEF]\nregion pack — searched status in the symbol graph and text index: "
+                      "1 definition(s), 0 usage block(s) of 0 code site(s) found, 0 test(s) listed. "
+                      "Lines are exact source, numbered.\n" + "context " * 60 + "\nlead\nskill")
+
+    def render(self, order, question="Which redirect status?", brief=None):
+        # A character codec exercises exact fitting without downloading a vocabulary in CI.
+        return hybrid_excerpts.variant(hybrid_excerpts.index(self.root), order, question,
+                                       brief or self.brief, list, "".join)
+
+    def test_excerpt_stops_at_method_end_and_keeps_budget_and_footer(self):
+        result = self.render([self.path])
+        self.assertIn("Lead lib/response.rb:1 def redirect_status\n  [301, 302]\nend", result)
+        self.assertNotIn("def other", result)
+        self.assertEqual(len(result), len(self.brief))
+        self.assertTrue(result.endswith("\nlead\nskill"))
+
+    def test_abstain_on_low_rank_duplicate_and_untracked_source(self):
+        self.assertEqual(self.render(["missing"] * 4 + [self.path]), self.brief)
+        seen = self.brief.replace("context", "def redirect_status", 1)
+        self.assertEqual(self.render([self.path], brief=seen), seen)
+        (self.root / "lib/private.rb").write_text("def redirect_status\n  secret\nend")
+        self.assertEqual(self.render(["lib/private.rb", "../outside.rb"]), self.brief)
 
 
 class UnitContracts(unittest.TestCase):
