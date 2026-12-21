@@ -90,7 +90,12 @@ they were served:
 python3 .agents/skills/pixel-retro/slow.py $W <root>/.pixel/actions.jsonl ...   # --min-ms 5000 by default
 ```
 
-It keeps read ops (`search-*`, `find-*`, `impact`, `who-calls`,
+Add `--profile` to compare each slow group with all reads on the same
+build and dominant route. Pass one checkout at a time for per-root baselines.
+Phase sums include all steps, even on mixed routes. A missing phase has no
+measurement. Replaying a warm call cannot explain an earlier cold start.
+
+It keeps read ops (`what-changed`, `search-*`, `find-*`, `impact`, `who-calls`,
 `call-path`, `scope-task`, `pack-context`, `status`, `repo-state`, and
 `recall` only for `search`/`ask`/`context`/`show`/`sessions`/`status`: a slow
 `recall index` is an ingest, not an answer) over the threshold, leaves the
