@@ -3311,7 +3311,7 @@ pub(crate) fn claim_prepare(root: &Path) -> Option<std::fs::File> {
     if !eligible(root) {
         return None;
     }
-    nofollow::write_replace(&dir.join("auto-prepare.last"), b"").ok()?;
+    nofollow::write_replace(&dir.join("auto-prepare.last"), b"", 0o600).ok()?;
     Some(lock)
 }
 
