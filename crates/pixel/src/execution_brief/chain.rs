@@ -3286,9 +3286,42 @@ fn kick_index(
     }
 }
 
+const INDEX_RETRY: Duration = Duration::from_secs(60);
+
+fn eligible(root: &Path) -> bool {
+    root.join(".git").exists()
+        && !root
+            .join(".pixel/auto-prepare.last")
+            .symlink_metadata()
+            .and_then(|meta| meta.modified())
+            .is_ok_and(|time| time.elapsed().is_ok_and(|age| age < INDEX_RETRY))
+}
+
+/// Hold the lease through the detached build, including builds longer than the retry window.
+pub(crate) fn claim_prepare(root: &Path) -> Option<std::fs::File> {
+    use pixel_git::{nofollow, sidecar};
+    if !eligible(root) {
+        return None;
+    }
+    sidecar::check(root).ok()?;
+    let dir = sidecar::dir(root);
+    sidecar::private_dir(&dir).ok()?;
+    let lock = nofollow::open_lock(&dir.join("auto-prepare.lock")).ok()?;
+    lock.try_lock().ok()?;
+    if !eligible(root) {
+        return None;
+    }
+    nofollow::write_replace(&dir.join("auto-prepare.last"), b"", 0o600).ok()?;
+    Some(lock)
+}
+
 fn lazy_index(root: &Path) {
+    if !eligible(root) {
+        return;
+    }
     let args = [
         std::ffi::OsString::from("prepare-repo"),
+        std::ffi::OsString::from("--automatic"),
         root.as_os_str().to_os_string(),
     ];
     let _ = crate::spawn_detached(&args);
@@ -7699,6 +7732,27 @@ mod tests {
             assert_eq!(admission.label(), label);
             assert_eq!(admission.reason(), reason);
         }
+    }
+
+    #[test]
+    fn automatic_preparation_should_skip_non_repos_and_serialize_retries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        assert!(!eligible(root));
+        assert!(claim_prepare(root).is_none());
+        assert!(!root.join(".pixel").exists());
+        std::fs::write(root.join(".git"), "gitdir: ../worktree").unwrap();
+        let lease = claim_prepare(root).unwrap();
+        assert!(!eligible(root));
+        assert!(claim_prepare(root).is_none());
+        std::fs::File::open(root.join(".pixel/auto-prepare.last"))
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH)
+            .unwrap();
+        assert!(eligible(root));
+        assert!(claim_prepare(root).is_none());
+        drop(lease);
+        assert!(claim_prepare(root).is_some());
     }
 
     #[test]
