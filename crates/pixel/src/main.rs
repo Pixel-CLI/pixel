@@ -735,6 +735,8 @@ enum Command {
     },
     /// Make a repository ready for agent work: index, graph, and warm daemon.
     PrepareRepo {
+        #[arg(long, hide = true)]
+        automatic: bool,
         #[arg(default_value = ".")]
         path: PathBuf,
         /// Build indexes only; do not start or use the background daemon.
@@ -5591,11 +5593,22 @@ fn run_command(
             Ok(())
         }
         Command::PrepareRepo {
+            automatic,
             path,
             no_daemon,
             rebuild_graph,
             json,
-        } => ready(path, no_daemon, rebuild_graph, json),
+        } => {
+            let _lease = if automatic {
+                let Some(lock) = execution_brief::chain::claim_prepare(&path) else {
+                    return Ok(());
+                };
+                Some(lock)
+            } else {
+                None
+            };
+            ready(path, no_daemon, rebuild_graph, json)
+        }
         Command::Evidence { path, jsonl } => {
             if !jsonl {
                 return Err("evidence requires --jsonl".into());

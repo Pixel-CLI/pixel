@@ -689,3 +689,14 @@ fn test_bodies_finds_body_only_subject_in_e2e_and_uppercase_tests_dirs_across_pa
     assert_eq!(daemon.requests().len(), 2);
     assert_eq!(daemon.requests()[1]["offset"], json!(1));
 }
+
+#[test]
+fn named_files_filling_the_budget_skip_content_search() {
+    let names: Vec<_> = (0..MAX_FILES).map(|i| format!("tests/test_case{i}.py")).collect();
+    let files: Vec<_> = names.iter().map(|name| (name.as_str(), PY_TESTS)).collect();
+    let dir = repo(&files);
+    let daemon = FakeGraph::serve(dir.path(), |_| json!({"matches": [], "truncated": false}));
+    let out = ask(dir.path(), "which tests cover redirect location?", &names.join("\n"));
+    assert!(out.contains("test_follows_a_redirect"), "{out}");
+    assert!(daemon.requests().is_empty());
+}

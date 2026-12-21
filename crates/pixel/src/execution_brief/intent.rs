@@ -154,9 +154,13 @@ pub(crate) fn judge_when(
 }
 
 #[cfg_attr(test, mutants::skip)] // Runtime adapter: the global switch and this executable; the policy is tested on `judge_when`.
-pub(crate) fn judge(typed: &str, deadline: Instant) -> Option<Verdict> {
+pub(crate) fn judge(
+    typed: &str,
+    deadline: Instant,
+    unavailable: &std::sync::atomic::AtomicBool,
+) -> Option<Verdict> {
     judge_when(
-        crate::config_cmd::classify_enabled(),
+        admission(crate::classify::readiness(), unavailable),
         typed,
         deadline,
         || {
@@ -174,6 +178,21 @@ pub(crate) fn judge(typed: &str, deadline: Instant) -> Option<Verdict> {
             Some(command)
         },
     )
+}
+
+fn admission(
+    status: pixel_setup::doctor::ClassifyReadiness,
+    unavailable: &std::sync::atomic::AtomicBool,
+) -> Result<bool, String> {
+    use pixel_setup::doctor::ClassifyReadiness;
+    match status {
+        ClassifyReadiness::Ready(_) => Ok(true),
+        ClassifyReadiness::Off => Ok(false),
+        ClassifyReadiness::Unusable(error) => {
+            unavailable.store(true, std::sync::atomic::Ordering::Relaxed);
+            Err(error)
+        }
+    }
 }
 
 /// Run `command` with `input` as its one stdin line and read its verdict.
@@ -466,6 +485,23 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[test]
+    fn unavailable_engine_skips_the_child_without_conflating_opt_out() {
+        use pixel_setup::doctor::ClassifyReadiness::{Off, Ready, Unusable};
+        let flag = std::sync::atomic::AtomicBool::new(false);
+        assert_eq!(admission(Off, &flag), Ok(false));
+        assert_eq!(admission(Ready("keyless".into()), &flag), Ok(true));
+        assert!(!flag.load(std::sync::atomic::Ordering::Relaxed));
+        let setting = admission(Unusable("missing key".into()), &flag);
+        assert_eq!(
+            judge_when(setting, "x", Instant::now() + SECOND, || panic!(
+                "unexpected child"
+            )),
+            None
+        );
+        assert!(flag.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
     #[test]
     fn judge_when_should_never_start_the_engine_unless_the_classifier_is_on() {
         let answer =

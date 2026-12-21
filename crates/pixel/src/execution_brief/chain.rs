@@ -2751,6 +2751,7 @@ pub(crate) fn declined_record(declined: Declined, prompt: &str) -> Record {
         features: None,
         tier: None,
         model: gate_model_source(),
+        judge_unavailable: false,
         judge: None,
         kind: None,
         ops: 0,
@@ -2892,6 +2893,7 @@ const COMMAND_MAX_BYTES: usize = 3_990;
 
 /// A brief on its way: the worker is running, the deadline is fixed.
 pub(crate) struct Pending {
+    unavailable: Arc<std::sync::atomic::AtomicBool>,
     state: Arc<Mutex<Brief>>,
     done: Receiver<()>,
     deadline: Instant,
@@ -3092,6 +3094,7 @@ impl Pending {
                 .relevance
                 .as_ref()
                 .map(|verdict| verdict.features.clone()),
+            judge_unavailable: self.unavailable.load(std::sync::atomic::Ordering::Relaxed),
             judge: brief
                 .judged
                 .as_ref()
@@ -3231,12 +3234,14 @@ fn try_start_as(
             cap: pack.parts.max(1) * pack.chars,
             max_bytes: (command && pack.parts <= 1).then_some(COMMAND_MAX_BYTES),
         });
+    let unavailable = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let marker = Arc::clone(&unavailable);
     let result = try_start_with(
         prompt,
         gate,
         window,
         move |deadline| super::evidence::open(&root, deadline, deadlines.map(|(_, daemon)| daemon)),
-        super::intent::judge,
+        move |typed, deadline| super::intent::judge(typed, deadline, &marker),
         relevance::judge,
         Around {
             directory,
@@ -3267,7 +3272,10 @@ fn try_start_as(
         auto_start,
         lazy_index,
     );
-    result
+    result.map(|mut pending| {
+        pending.unavailable = unavailable;
+        pending
+    })
 }
 
 fn kick_index(
@@ -3286,9 +3294,42 @@ fn kick_index(
     }
 }
 
+const INDEX_RETRY: Duration = Duration::from_secs(60);
+
+fn eligible(root: &Path) -> bool {
+    root.join(".git").exists()
+        && !root
+            .join(".pixel/auto-prepare.last")
+            .symlink_metadata()
+            .and_then(|meta| meta.modified())
+            .is_ok_and(|time| time.elapsed().is_ok_and(|age| age < INDEX_RETRY))
+}
+
+/// Hold the lease through the detached build, including builds longer than the retry window.
+pub(crate) fn claim_prepare(root: &Path) -> Option<std::fs::File> {
+    use pixel_git::{nofollow, sidecar};
+    if !eligible(root) {
+        return None;
+    }
+    sidecar::check(root).ok()?;
+    let dir = sidecar::dir(root);
+    sidecar::private_dir(&dir).ok()?;
+    let lock = nofollow::open_lock(&dir.join("auto-prepare.lock")).ok()?;
+    lock.try_lock().ok()?;
+    if !eligible(root) {
+        return None;
+    }
+    nofollow::write_replace(&dir.join("auto-prepare.last"), b"", 0o600).ok()?;
+    Some(lock)
+}
+
 fn lazy_index(root: &Path) {
+    if !eligible(root) {
+        return;
+    }
     let args = [
         std::ffi::OsString::from("prepare-repo"),
+        std::ffi::OsString::from("--automatic"),
         root.as_os_str().to_os_string(),
     ];
     let _ = crate::spawn_detached(&args);
@@ -3437,6 +3478,7 @@ where
         })
         .map_err(|_| Declined::NoWorker)?;
     Ok(Pending {
+        unavailable: Arc::default(),
         state,
         done,
         deadline,
@@ -7702,6 +7744,27 @@ mod tests {
     }
 
     #[test]
+    fn automatic_preparation_should_skip_non_repos_and_serialize_retries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        assert!(!eligible(root));
+        assert!(claim_prepare(root).is_none());
+        assert!(!root.join(".pixel").exists());
+        std::fs::write(root.join(".git"), "gitdir: ../worktree").unwrap();
+        let lease = claim_prepare(root).unwrap();
+        assert!(!eligible(root));
+        assert!(claim_prepare(root).is_none());
+        std::fs::File::open(root.join(".pixel/auto-prepare.last"))
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH)
+            .unwrap();
+        assert!(eligible(root));
+        assert!(claim_prepare(root).is_none());
+        drop(lease);
+        assert!(claim_prepare(root).is_some());
+    }
+
+    #[test]
     fn kick_index_should_launch_once_for_an_unindexed_code_prompt() {
         let root = Path::new("/repo");
         let mut launched = Vec::new();
@@ -11127,6 +11190,7 @@ mod tests {
             send.send(()).unwrap();
             let started = Instant::now();
             let pending = Pending {
+                unavailable: Arc::default(),
                 state: Arc::new(Mutex::new(Brief {
                     admission,
                     silenced,
@@ -11214,6 +11278,7 @@ mod tests {
             send.send(()).unwrap();
             let started = Instant::now();
             let finished = Pending {
+                unavailable: Arc::default(),
                 state: Arc::new(Mutex::new(Brief::default())),
                 done,
                 deadline: started + SECOND,
@@ -11282,6 +11347,7 @@ mod tests {
             send.send(()).unwrap();
             let started = Instant::now();
             Pending {
+                unavailable: Arc::default(),
                 state: Arc::new(Mutex::new(Brief::default())),
                 done,
                 deadline: started + window,

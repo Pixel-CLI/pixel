@@ -364,7 +364,7 @@ fn can_read_test_cases(path: &str) -> bool {
 
 /// The files whose cases compete, best pool first: tests the brief names, then
 /// those whose path names the subject, then those whose text carries it.
-fn pool(ctx: &Ctx, tracked: &[String], words: &[String]) -> Vec<String> {
+fn pool<'a>(ctx: &'a Ctx<'_>, tracked: &'a [String], words: &'a [String]) -> impl Iterator<Item = String> + 'a {
     let tests: BTreeSet<&str> = tracked
         .iter()
         .map(String::as_str)
@@ -410,8 +410,8 @@ fn pool(ctx: &Ctx, tracked: &[String], words: &[String]) -> Vec<String> {
             .filter(|path| names_subject(path))
             .map(ToString::to_string),
     );
-    pool.extend(carrying(ctx, &tests, &pathy));
-    pool
+    // Only search file contents when the earlier candidates did not fill MAX_FILES.
+    pool.into_iter().chain(std::iter::once_with(move || carrying(ctx, &tests, &pathy)).flatten())
 }
 
 /// Globs restricting daemon search to test paths before file verification so
