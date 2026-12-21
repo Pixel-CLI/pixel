@@ -167,8 +167,9 @@ The same decision shape is `classify.md`.
 
 ## The region pack
 
-When a pack can be built it replaces the packet: line-numbered blocks of exact
-lines read at HEAD, under one header that says what was searched, ending on
+When available, a pack replaces the packet with numbered source lines read
+at HEAD. Its header names the search and counts definitions, retrieved
+regions (including whole-file chunks) and text matches separately. It ends on
 `DIRECTIVE` ("Answer from this context. Use a tool only if something you need
 is not shown above.") or, when only regions near the question back it, on
 `LEAD` ("… not a verified answer. …"); a pack the window cut says so.
