@@ -46,6 +46,8 @@ impl Doc {
 pub(super) struct Walk<'a, 'b> {
     ctx: &'a Ctx<'b>,
     paths: Option<Vec<String>>,
+    /// Complete single-page counts can supply the rare seed lines in this walk.
+    counted: HashMap<(String, Vec<String>), Vec<Hit>>,
     docs: HashMap<String, Option<Rc<Doc>>>,
     cached: usize,
     /// Where `cached` stops growing; a field so a test sets a small one.
@@ -81,6 +83,7 @@ impl<'a, 'b> Walk<'a, 'b> {
         Self {
             ctx,
             paths: None,
+            counted: HashMap::new(),
             docs: HashMap::new(),
             cached: 0,
             cache_cap: MAX_CACHED_BYTES,
@@ -327,7 +330,7 @@ impl<'a, 'b> Walk<'a, 'b> {
         }
     }
 
-    fn daemon_count_needle(&self, needle: &str, globs: &[String]) -> DaemonOutcome<usize> {
+    fn daemon_count_needle(&mut self, needle: &str, globs: &[String]) -> DaemonOutcome<usize> {
         let pattern = format!("(?i){}", regex::escape(needle));
         let mut total = 0_usize;
         let mut offset = 0_usize;
@@ -349,6 +352,17 @@ impl<'a, 'b> Walk<'a, 'b> {
             };
             total += page.matches.len();
             if !page.truncated {
+                // Keep at most eight daemon pages. A truncated prefix or a final
+                // page on its own cannot answer a subsequent seed query.
+                const MAX_PAGES: usize = 8;
+                if offset == 0 && self.counted.len() < MAX_PAGES {
+                    let hits = page
+                        .matches
+                        .into_iter()
+                        .map(|(path, line, text)| Hit { path, line, text })
+                        .collect();
+                    self.counted.insert((pattern, globs.to_vec()), hits);
+                }
                 return DaemonOutcome::Done(total);
             }
             if self.ctx.timed_out() {
@@ -362,7 +376,7 @@ impl<'a, 'b> Walk<'a, 'b> {
     }
 
     fn daemon_count_ci(
-        &self,
+        &mut self,
         needles: &[String],
         alternatives: &[String],
         globs: &[String],
@@ -466,6 +480,9 @@ impl<'a, 'b> Walk<'a, 'b> {
         }
         let pattern = format!("(?i){}", regex::escape(needle));
         let globs = ext_globs(exts);
+        if let Some(hits) = self.counted.get(&(pattern.clone(), globs.clone())) {
+            return Some(hits.iter().take(limit).cloned().collect());
+        }
         match self.daemon_grep_ci(limit, &pattern, &globs) {
             DaemonOutcome::Done(hits) => return Some(hits),
             DaemonOutcome::TimedOut => return None,
@@ -765,8 +782,15 @@ mod tests {
         let mut walk = Walk::new(&ctx);
         let needles = ["common", "rare"].map(str::to_owned);
         assert_eq!(walk.count_ci(&[".rs"], &needles), Some(vec![3, 2]));
+        let seed = walk.grep_ci(&[".rs"], 1, "rare").unwrap();
+        assert_eq!(seed.len(), 1);
+        assert_eq!(seed[0].line, 9);
         // 1 combined truncated query + 2 pages for common + 1 page for rare.
         assert_eq!(daemon.requests().len(), 4);
+        assert_eq!(walk.grep_ci(&[".rs"], 3, "common").unwrap().len(), 3);
+        assert_eq!(daemon.requests().len(), 6);
+        walk.grep_ci(&[".py"], 1, "rare").unwrap();
+        assert_eq!(daemon.requests().len(), 7);
     }
 
     #[test]
