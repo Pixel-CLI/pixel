@@ -90,6 +90,21 @@ fn searched_symbols(tool: &str, input: &Value) -> Vec<String> {
     text.map_or_default(|text| symbol_names(&text))
 }
 
+/// Detect native searches even when their pattern names no code symbol.
+pub(crate) fn native_search(tool: &str, input: &Value) -> bool {
+    match tool {
+        "Grep" | "Glob" => true,
+        "Bash" | "bash" | "shell" | "local_shell" | "exec_command" | "unified_exec" => {
+            command_text(input).is_some_and(|text| {
+                command_heads(text)
+                    .into_iter()
+                    .any(|head| search_stage(head).is_some())
+            })
+        }
+        _ => false,
+    }
+}
+
 /// The shell text of a command call; Codex's `["bash", "-lc", "<script>"]`
 /// form gives its last word.
 fn command_text(input: &Value) -> Option<&str> {
