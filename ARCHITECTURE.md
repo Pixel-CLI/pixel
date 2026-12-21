@@ -1693,9 +1693,10 @@ feedback includes only retained paths already known to the chain.
 
 **The region pack** (`execution_brief/region_pack.rs`, built by `pack_evidence`
 after the packet is complete) replaces the packet with the source an agent
-reads before it answers, as line-numbered blocks of exact lines under one
-header that says what was searched and one directive ("Answer from this
-context. Use a tool only if something you need is not shown above."). Its
+reads before it answers. The header counts definitions, retrieved regions
+(including whole-file chunks) and text matches separately. Numbered blocks
+of exact source follow, ending with a directive ("Answer from this context.
+Use a tool only if something you need is not shown above."). Its
 targets, at most three symbols: the identifiers of the prompt (graph lookup,
 else the text search's declarations when the graph is stale, unbuilt or
 outdated, marked `graph stale: text fallback`), else the passage it quotes

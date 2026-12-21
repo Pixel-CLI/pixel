@@ -177,6 +177,32 @@ class UnitContracts(unittest.TestCase):
         self.assertEqual(stripped["enabledPlugins"], {"other@market": True})
         self.assertNotIn("SessionStart", stripped.get("hooks", {}))
 
+    def test_full_credit_cost_charges_failures_and_pairs_each_arm(self):
+        rows = []
+        for rep, quality, cost in [(1, 1, 3), (2, 0.9, 5), (3, 0, 7)]:
+            row = dict(cli="codex", scenario="s", rep=rep, task_class="concept",
+                       quality=quality, cost_usd=cost, total_input_tokens=90, gen_tokens=10)
+            rows.extend([dict(row, arm="on"), dict(row, arm="base", quality=1)])
+        rows.append(dict(rows[0], arm="other"))
+        result = report.compare(rows, "base", 0.2)
+        cell = result["codex"]["all"]["on"]["full_credit"]
+        self.assertEqual(cell["arm"], dict(correct=1, attempts=3, tokens=300, usd=15))
+        self.assertEqual(cell["baseline"], dict(correct=3, attempts=3, tokens=100, usd=5))
+        self.assertEqual(result["codex"]["all"]["other"]["full_credit"]["baseline"]["attempts"], 1)
+        self.assertIn("1/3", report.render(result, {}, "base", 0.2))
+
+    def test_missing_cost_or_quality_cannot_make_an_arm_look_cheaper(self):
+        hit = dict(quality=1, cost_usd=1, input_tokens=8, gen_tokens=2)
+        miss = dict(hit, quality=0, cost_usd=None)
+        self.assertEqual(report.full_credit([hit, miss]),
+                         dict(correct=1, attempts=2, tokens=20, usd=None))
+        self.assertIsNone(report.full_credit([hit, dict(hit, quality=None)])["tokens"])
+        self.assertIsNone(report.full_credit([hit, dict(miss, gen_tokens=None)])["tokens"])
+        self.assertIsNone(report.full_credit([miss])["tokens"])
+        partial = dict(hit, total_input_tokens=None)
+        self.assertEqual(report.full_credit([partial]),
+                         dict(correct=1, attempts=1, tokens=None, usd=1))
+
     def test_the_report_names_runs_that_share_a_cell(self):
         row = {"cli": "claude", "scenario": "s", "rep": None, "arm": "on", "task_class": "concept",
                "score": 1, "max": 1}

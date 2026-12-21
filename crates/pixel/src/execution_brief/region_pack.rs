@@ -208,6 +208,8 @@ impl Block {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Part {
     Definition,
+    Region,
+    Match,
     Usage,
     Tests,
     TestBody,
@@ -238,7 +240,7 @@ pub(crate) struct Pack {
     /// behind the blocks, not only the best-matching regions.
     anchored: bool,
     targets: usize,
-    definitions: usize,
+    has_primary: bool,
     /// Blocks a locator contributed.
     locators: usize,
     fallback: bool,
@@ -276,10 +278,10 @@ impl Pack {
             .then_some(pack)
     }
 
-    /// At least one definition or usage block: a pack of facts alone is not
+    /// At least one primary, locator or usage block: a pack of facts alone is not
     /// the regions an agent would have read.
     pub(crate) fn has_evidence(&self) -> bool {
-        self.definitions > 0
+        self.has_primary
             || self.locators > 0
             || self.blocks.iter().any(|b| b.head.contains(" usage"))
     }
@@ -2165,7 +2167,7 @@ fn whole_file_blocks(index: usize, path: &str, lines: &[String]) -> Vec<Candidat
                     MAX_TARGETS + 4 + chunk * MAX_TARGETS
                 },
                 order: (index, 0, first),
-                part: Part::Definition,
+                part: Part::Region,
                 block,
             })
         })
@@ -2270,7 +2272,7 @@ fn definition_candidates(
             vec![Candidate {
                 priority: MAX_TARGETS + index,
                 order: (index, 0, first),
-                part: Part::Definition,
+                part: Part::Region,
                 block,
             }]
         });
@@ -2312,7 +2314,7 @@ fn match_candidates(index: usize, target: &Target, by: u64, files: &mut Files) -
         out.push(Candidate {
             priority: index + out.len(),
             order: (index, 0, first),
-            part: Part::Definition,
+            part: Part::Match,
             block,
         });
     }
@@ -2654,7 +2656,7 @@ fn assemble(
         anchored: targets.iter().any(|target| target.region.is_none())
             || !input.locators.is_empty(),
         targets: targets.len(),
-        definitions: 0,
+        has_primary: false,
         locators: 0,
         fallback,
         roster: None,
@@ -2683,10 +2685,9 @@ fn assemble(
             all = false;
         }
     }
-    pack.definitions = chosen
+    pack.has_primary = chosen
         .iter()
-        .filter(|held| held.part == Part::Definition)
-        .count();
+        .any(|held| matches!(held.part, Part::Definition | Part::Region | Part::Match));
     pack.locators = chosen
         .iter()
         .filter(|held| held.part == Part::Locator)
@@ -2723,6 +2724,22 @@ fn header(
     } else {
         "symbol graph and text index"
     };
+    let mut primary = Vec::new();
+    for (part, label) in [
+        (Part::Definition, "definition(s)"),
+        (Part::Region, "region(s)"),
+        (Part::Match, "match(es)"),
+    ] {
+        let n = count(part);
+        if n > 0 {
+            primary.push(format!("{n} {label}"));
+        }
+    }
+    let primary = if primary.is_empty() {
+        String::new()
+    } else {
+        format!("{}, ", primary.join(", "))
+    };
     let located = match count(Part::Locator) {
         0 => String::new(),
         blocks => format!(", {blocks} located block(s)"),
@@ -2733,8 +2750,7 @@ fn header(
         names.join(", ")
     };
     format!(
-        "region pack — searched {searched} in the {source}: {} definition(s), {} usage block(s) of {found_sites} code site(s) found, {tests} test(s) listed{located}. Lines are exact source, numbered.",
-        count(Part::Definition),
+        "region pack — searched {searched} in the {source}: {primary}{} usage block(s) of {found_sites} code site(s) found, {tests} test(s) listed{located}. Lines are exact source, numbered.",
         count(Part::Usage),
     )
 }
@@ -4339,6 +4355,12 @@ mod tests {
         let pack = built(&regions, &repo()).unwrap();
         assert!(pack.text().ends_with(LEAD), "{}", pack.text());
         assert!(!pack.text().contains(DIRECTIVE));
+        assert!(
+            pack.has_evidence(),
+            "retrieved regions must still reach the agent"
+        );
+        assert!(pack.searched.contains("1 region(s)"), "{}", pack.searched);
+        assert!(!pack.searched.contains("definition(s)"));
         // A short file is shown whole, the way the best file is.
         assert!(pack.text().contains("1| //! The wire contract."));
         assert_eq!(split_parts(&pack.text(), PART_CHARS).len(), 1);
@@ -4936,6 +4958,21 @@ mod tests {
                 .collect::<Vec<_>>(),
             [(2, (2, 0, 5), Part::Definition)]
         );
+        let mut region = target.clone();
+        region.definition = None;
+        region.region = Some(ReadRegion {
+            path: "src/api.rs".into(),
+            first: 9,
+            last: 12,
+            symbol: None,
+        });
+        region.whole_file = false;
+        let regions = definition_candidates(1, &region, 0, &mut files);
+        let receipt = header(&input, &targets, &[&definitions[0], &regions[0]], 0, false);
+        assert!(
+            receipt.contains("1 definition(s), 1 region(s)"),
+            "{receipt}"
+        );
         assert!(definitions[0].block.head.ends_with("definition (const)"));
         let mut context = Context {
             input: &input,
@@ -5040,6 +5077,15 @@ mod tests {
         };
         let mut files = Files::new(&evidence, Instant::now() + Duration::from_secs(5));
         let found = match_candidates(2, &target, 0, &mut files);
+        let receipt = header(
+            &input(1),
+            &[target],
+            &found.iter().collect::<Vec<_>>(),
+            0,
+            false,
+        );
+        assert!(receipt.contains("2 match(es)"), "{receipt}");
+        assert!(!receipt.contains("definition(s)"));
         assert_eq!(
             found
                 .iter()

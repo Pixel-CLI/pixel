@@ -39,11 +39,25 @@ def sign_test(wins: int, losses: int):
 
 
 def tokens(row):
-    total = row.get("total_input_tokens")
-    if total is None:
-        total = row.get("input_tokens")
+    # An explicit null means cache usage was incomplete. Only legacy rows omit the key.
+    total = row.get("total_input_tokens", row.get("input_tokens"))
     gen = row.get("gen_tokens")
     return None if total is None or gen is None else total + gen
+
+
+def full_credit(rows):
+    """Charge all paired attempts, including failures, to full-score answers."""
+    correct = sum(row.get("quality") == 1 for row in rows)
+    known = all(row.get("quality") is not None for row in rows)
+
+    def per_correct(values):
+        if not known or not correct or None in values:
+            return None
+        return sum(values) / correct
+
+    return {"correct": correct, "attempts": len(rows),
+            "tokens": per_correct([tokens(row) for row in rows]),
+            "usd": per_correct([row.get("cost_usd") for row in rows])}
 
 
 def ratio(a, b):
@@ -108,7 +122,10 @@ def compare(rows, baseline, margin):
                     verdict = "loss"
                 else:
                     verdict = "tie"
+                matched = [(row, base) for row, base in pairs if base is not None]
                 out[host][cls][arm] = {
+                    "full_credit": {"arm": full_credit([row for row, _ in matched]),
+                                    "baseline": full_credit([base for _, base in matched])},
                     "n": len(deltas), "wins": w, "ties": t, "losses": l,
                     "unknown": unknown, "unpaired": unpaired,
                     "mean_delta": mean,
@@ -169,6 +186,18 @@ def render(verdicts, adopt, baseline, margin):
                     f"{fmt(c['mean_delta'])} [{fmt(c['min_delta'])}, {fmt(c['max_delta'])}] | "
                     f"{fmt(c['sign_p'], '{:.2f}')} | {fmt_ratio(c['wall_ratio'])} | {fmt_ratio(c['token_ratio'])} | "
                     f"{fmt_ratio(c['tool_ratio'])} | {c['unknown']}/{c['unpaired']} |")
+        lines += ["", "Cost per full-score answer, including failed attempts. "
+                  "Each cell shows baseline → arm on the same pairs.", "",
+                  "| task_class | arm | full/paired | tokens/full | USD/full |",
+                  "| --- | --- | --- | --- | --- |"]
+        for cls in classes:
+            for arm, cell in sorted(verdicts[host].get(cls, {}).items()):
+                cost = cell["full_credit"]
+                sides = [cost["baseline"], cost["arm"]]
+                counts = " → ".join(f"{s['correct']}/{s['attempts']}" for s in sides)
+                tok = " → ".join(fmt(s["tokens"], "{:.1f}") for s in sides)
+                usd = " → ".join(fmt(s["usd"], "{:.6f}") for s in sides)
+                lines.append(f"| {cls} | {arm} | {counts} | {tok} | {usd} |")
         lines += ["", f"Pixel adoption on {host}:", "",
                   "| arm | runs | runs using pixel | pixel calls (mean) | native searches (mean) | pixel share | reads after a hit | full-file | median lines |",
                   "| --- | --- | --- | --- | --- | --- | --- | --- | --- |"]
