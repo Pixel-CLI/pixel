@@ -233,6 +233,7 @@ struct Candidate {
 /// The pack: blocks of exact source under a header and a directive.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Pack {
+    pub(super) location_only: bool,
     searched: String,
     blocks: Vec<Block>,
     complete: bool,
@@ -255,17 +256,26 @@ impl Pack {
     /// Keep a countable roster whole. The usual region summary counts
     /// usage excerpts, which would misleadingly report zero sites here.
     pub(crate) fn call_sites(name: &str, rows: Vec<String>, limit: Limit) -> Option<Self> {
+        let head = format!("direct call sites of {name} (graph candidates)");
+        let sites = rows
+            .iter()
+            .map(|row| {
+                row.split_once('\n')
+                    .map_or(row.as_str(), |(site, _)| site)
+                    .to_owned()
+            })
+            .collect();
+        Self::location(head.clone(), rows, limit).or_else(|| Self::location(head, sites, limit))
+    }
+
+    pub(super) fn location(head: String, rows: Vec<String>, limit: Limit) -> Option<Self> {
         if rows.is_empty() {
             return None;
         }
-        let block = Block {
-            head: format!("direct call sites of {name}"),
-            body: rows,
-        };
+        let block = Block { head, body: rows };
         let pack = Self {
-            searched:
-                "region pack — graph candidates by call line, enclosing symbol and confidence"
-                    .into(),
+            location_only: true,
+            searched: "region pack — source locations".into(),
             blocks: vec![block],
             complete: true,
             anchored: true,
@@ -556,7 +566,6 @@ impl Declaration {
 
 /// The kind of declaration `text` makes of `name`, `None` when it makes none.
 /// A strong match names its keyword; an assignment is a `value`.
-#[cfg(test)]
 pub(crate) fn classify_definition(text: &str, name: &str) -> Option<&'static str> {
     Declaration::of(name)?.classify(text).map(|(kind, _)| kind)
 }
@@ -2093,6 +2102,11 @@ fn unseen_tests(tests: Vec<Candidate>) -> Vec<Candidate> {
 pub(crate) fn block_range(block: &Block) -> Option<(String, u64, u64)> {
     let place = block.head.split(" — ").next()?;
     let (path, range) = place.rsplit_once(':')?;
+    // A compact declaration contains exactly the numbered source line.
+    if block.head.ends_with(" declaration") && block.body.len() == 1 {
+        let line = range.parse().ok()?;
+        return Some((path.to_owned(), line, line));
+    }
     let (first, last) = range.split_once('-')?;
     Some((path.to_string(), first.parse().ok()?, last.parse().ok()?))
 }
@@ -2649,6 +2663,7 @@ fn assemble(
         return None;
     }
     let mut pack = Pack {
+        location_only: false,
         searched: String::new(),
         blocks: Vec::new(),
         complete,
@@ -2844,6 +2859,27 @@ mod tests {
         // An explicit part count is the host saying what it takes.
         assert_eq!(limit_for(None, Some("2"), true, 3), Limit::of(2));
         assert_eq!(limit_for(Some("off"), None, true, 3), Limit::default());
+    }
+
+    #[test]
+    fn caller_quotes_must_never_displace_a_site() {
+        let sites = ["src/a.rs:7 first [exact]", "src/a.rs:14 second [exact]"];
+        let rows = sites
+            .iter()
+            .map(|site| format!("{site}\n7| {}", "x".repeat(220)))
+            .collect();
+        let text = Pack::call_sites(
+            "run",
+            rows,
+            Limit {
+                parts: 1,
+                chars: 400,
+            },
+        )
+        .unwrap()
+        .text();
+        assert!(text.contains(&sites.join("\n")), "{text}");
+        assert!(!text.contains("7|"), "{text}");
     }
 
     #[test]

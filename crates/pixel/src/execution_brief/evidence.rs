@@ -145,6 +145,24 @@ impl Live {
         crate::unwrap_response(response)
     }
 
+    /// Never label new working-tree text with an old graph location.
+    fn caller_source(&self, store: &GraphStore, path: &str, deadline: Instant) -> Option<String> {
+        if Instant::now() >= deadline {
+            return None;
+        }
+        let file = store.file_by_path(path).ok()??;
+        let bytes = pixel_index::index::read_regular_bounded(
+            &self.root.join(path),
+            pixel_index::index::MAX_FILE_BYTES,
+        )
+        .ok()?;
+        if pixel_graph::build::content_oid(&bytes) != file.blob_oid {
+            self.staleness.mark();
+            return None;
+        }
+        String::from_utf8(bytes).ok()
+    }
+
     /// Run `read` on the graph once it is open and valid for this route:
     /// on the daemon route, trust the published graph signature (no full-tree
     /// stat walk inside the hook); on the local route, verify the working tree
@@ -894,13 +912,45 @@ impl Evidence for Live {
         })
     }
 
-    fn call_sites(&self, name: &str, deadline: Instant) -> Option<Vec<String>> {
+    fn call_sites(
+        &self,
+        name: &str,
+        scope: Option<&str>,
+        deadline: Instant,
+    ) -> Option<Vec<String>> {
         const MAX_SITES: usize = 32;
+        const MAX_CALL_LINE_BYTES: usize = 240;
         self.with_graph(|store| {
             if Instant::now() >= deadline {
                 return Err("out of time".into());
             }
-            let uid = resolve_uid(store, name)?;
+            let uid = if let Some((module, function)) = name.split_once("::") {
+                // A Rust child module adjacent to mod.rs, lib.rs or main.rs.
+                let parent = Path::new(scope.ok_or("no module scope")?);
+                if !matches!(
+                    parent.file_name().and_then(|s| s.to_str()),
+                    Some("mod.rs" | "lib.rs" | "main.rs")
+                ) {
+                    return Err("unknown module layout".into());
+                }
+                let path = parent.with_file_name(format!("{module}.rs"));
+                let file = store
+                    .file_by_path(path.to_str().ok_or("invalid path")?)
+                    .map_err(|e| e.to_string())?
+                    .ok_or("missing module")?;
+                let mut matches = store
+                    .symbols_in_file(file.id)
+                    .map_err(|e| e.to_string())?
+                    .into_iter()
+                    .filter(|s| s.name == function);
+                let found = matches.next().ok_or("missing function")?;
+                if matches.next().is_some() {
+                    return Err("ambiguous function".into());
+                }
+                found.uid
+            } else {
+                resolve_uid(store, name)?
+            };
             let target = store
                 .symbol_by_uid(&uid)
                 .map_err(|e| e.to_string())?
@@ -930,13 +980,29 @@ impl Evidence for Live {
                     .map_err(|e| e.to_string())?
                     .ok_or("missing caller")?;
                 let path = path_for(caller.file_id).ok_or("unavailable caller")?;
-                rows.push((path, edge.site_line, caller.qualified, edge.tier.as_str()));
+                if scope.is_none_or(|file| file == path) {
+                    rows.push((path, edge.site_line, caller.qualified, edge.tier.as_str()));
+                }
             }
             rows.sort();
-            Ok(rows
-                .into_iter()
-                .map(|(path, line, caller, tier)| format!("{path}:{line} {caller} [{tier}]"))
-                .collect())
+            // The roster is the answer. Read each caller file once and
+            // quote only whole lines, leaving long generated lines out.
+            let mut shown = Vec::with_capacity(rows.len());
+            for group in rows.chunk_by(|a, b| a.0 == b.0) {
+                let source = self.caller_source(store, &group[0].0, deadline);
+                for (path, line, caller, tier) in group {
+                    let mut row = format!("{path}:{line} {caller} [{tier}]");
+                    if let Some(text) = source
+                        .as_deref()
+                        .and_then(|s| s.lines().nth(*line as usize - 1))
+                        .filter(|s| !s.trim().is_empty() && s.len() <= MAX_CALL_LINE_BYTES)
+                    {
+                        row.push_str(&format!("\n{line}| {text}"));
+                    }
+                    shown.push(row);
+                }
+            }
+            Ok(shown)
         })
         .ok()
     }
@@ -3083,7 +3149,18 @@ mod tests {
     fn the_graph_reads_should_answer_on_both_routes_from_the_published_graph() {
         use pixel_graph::store::{EdgeRow, SymbolKind, Tier};
         let mut store = GraphStore::open_in_memory().unwrap();
-        let a = store.replace_file("src/a.ts", "oid", "ts").unwrap();
+        let (_temp, root) = scratch("caller-source");
+        let text =
+            "function onDrop() {\n  prepare();\n  check();\n  insertImage();\n  finish();\n}";
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/a.ts"), text).unwrap();
+        let a = store
+            .replace_file(
+                "src/a.ts",
+                &pixel_graph::build::content_oid(text.as_bytes()),
+                "ts",
+            )
+            .unwrap();
         let b = store.replace_file("src/b.ts", "oid", "ts").unwrap();
         let on_drop = store
             .insert_symbol(
@@ -3132,16 +3209,40 @@ mod tests {
                     .is_empty()
             );
         }
-        let live = Live::new(Path::new("/nowhere"), Route::Local);
+        let live = Live::new(&root, Route::Local);
         *live.graph.lock().unwrap() = Some(Ok(store));
         let deadline = Instant::now() + WINDOW;
         assert_eq!(
-            live.call_sites("insertImage", deadline).unwrap(),
-            ["src/a.ts:4 onDrop [exact]"],
+            live.call_sites("insertImage", None, deadline).unwrap(),
+            ["src/a.ts:4 onDrop [exact]\n4|   insertImage();"],
             "a caller declaration starts at 1 but the invocation is on line 4"
         );
-        assert!(live.call_sites("onDrop", deadline).is_none());
-        assert!(live.call_sites("insertImage", Instant::now()).is_none());
+        assert_eq!(
+            live.call_sites("insertImage", Some("src/a.ts"), deadline)
+                .unwrap(),
+            ["src/a.ts:4 onDrop [exact]\n4|   insertImage();"]
+        );
+        assert!(
+            live.call_sites("insertImage", Some("src/b.ts"), deadline)
+                .unwrap()
+                .is_empty(),
+            "a file scope selects the caller file, never the declaration file"
+        );
+        std::fs::write(
+            root.join("src/a.ts"),
+            text.replace("insertImage", "unrelated"),
+        )
+        .unwrap();
+        assert_eq!(
+            live.call_sites("insertImage", None, deadline).unwrap(),
+            ["src/a.ts:4 onDrop [exact]"],
+            "a changed line cannot corroborate an indexed call"
+        );
+        assert!(live.call_sites("onDrop", None, deadline).is_none());
+        assert!(
+            live.call_sites("insertImage", None, Instant::now())
+                .is_none()
+        );
         let map = live.repo_map(deadline).unwrap();
         assert_eq!(map.files.len(), 2);
         assert_eq!(map.symbols, 2);
