@@ -35,3 +35,6 @@ paid several times.
   it to `crates/pixel/src/execution_brief/steps/<name>.rs` (one file, one name in `register!`), prove it with
   `scripts/bench/step-parity.py <name>` (same coverage, same merged briefs as the script) and the brief's latency lane,
   and keep the script as the oracle that parity runs against. Not as a change to the brief's chain.
+- Verified 2026-12. `stage = "post"` belongs to the parity harness. The plugin
+  manifest parser rejects that key. Test a post step through the real hook with
+  its activation path, even when `step-parity.py` matches.

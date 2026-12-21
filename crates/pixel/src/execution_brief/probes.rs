@@ -37,6 +37,16 @@ use super::steps::{self, Ctx, SharedTracked, Step};
 
 /// Environment opt-out: `0`, `false` or `off` runs no probe.
 pub(crate) const PROBES_ENV: &str = "PIXEL_BRIEF_PROBES";
+const METHOD_EXCERPT_ENV: &str = "PIXEL_BRIEF_METHOD_EXCERPT";
+
+fn post_enabled(name: &str, installed: bool, opt_in: Option<&str>) -> bool {
+    if name == "method-excerpt" {
+        opt_in == Some("1")
+    } else {
+        installed
+    }
+}
+
 /// Most bytes of a probe's output that are read; the rest is dropped.
 const MAX_OUTPUT_BYTES: u64 = 1 << 20;
 /// Lines that close a brief and stay last whatever is merged before them.
@@ -145,14 +155,17 @@ fn apply_staged<'a>(
             .collect()
     };
     let due_steps = due_in(steps);
-    // A post step runs only where its probe is installed: `pixel setup` never
-    // installed `prune-noise`, so a brief that did not run it before still does not.
+    // The excerpt experiment has no installed script. All post steps
+    // still pass the relevance gate and the explicit disable list above.
+    let opt_in = std::env::var(METHOD_EXCERPT_ENV).ok();
     let due_post: Vec<&Step> = due_in(post)
         .into_iter()
         .filter(|step| {
-            set.probes
+            let installed = set
+                .probes
                 .iter()
-                .any(|probe| probe.place == Place::User && probe.name == step.name)
+                .any(|probe| probe.place == Place::User && probe.name == step.name);
+            post_enabled(step.name, installed, opt_in.as_deref())
         })
         .collect();
     if due.is_empty() && due_steps.is_empty() && due_post.is_empty() {
@@ -660,6 +673,19 @@ mod tests {
                 usize::try_from(case["cap"].as_u64().unwrap()).unwrap(),
             );
             assert_eq!(got, case["expected"].as_str().unwrap(), "{}", case["name"]);
+        }
+    }
+
+    #[test]
+    fn method_excerpts_require_explicit_consent_without_enabling_other_post_steps() {
+        for installed in [false, true] {
+            for value in [None, Some(""), Some("0"), Some("true"), Some("1")] {
+                assert_eq!(
+                    post_enabled("method-excerpt", installed, value),
+                    value == Some("1")
+                );
+                assert_eq!(post_enabled("prune-noise", installed, value), installed);
+            }
         }
     }
 
