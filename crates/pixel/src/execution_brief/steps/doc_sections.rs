@@ -59,7 +59,7 @@ static SKIP: LazyLock<Regex> = LazyLock::new(|| {
     .expect("the skipped-path pattern is a literal")
 });
 static SOURCE_INTENT: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b(?:constants?|callers?|callees?)\b|\b[a-z][a-z0-9]*(?:_[a-z0-9]+)+\b")
+    Regex::new(r"(?i)\b(?:constants?|callers?|callees?)\b|\b_*[a-z][a-z0-9]*(?:_[a-z0-9]+)+\b")
         .expect("the source-intent pattern is a literal")
 });
 static LETTERS: LazyLock<Regex> =

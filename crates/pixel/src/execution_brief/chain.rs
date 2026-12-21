@@ -444,6 +444,11 @@ pub(crate) trait Evidence: Sync {
     }
     /// Direct callers (impact depth 1) of a uid, or of a bare name.
     fn callers(&self, target: &str, deadline: Instant) -> Result<Vec<CallerHit>, String>;
+    /// One row per incoming call edge, including the site rather than the
+    /// caller's declaration. No partial lists for questions about counts.
+    fn call_sites(&self, _name: &str, _deadline: Instant) -> Option<Vec<String>> {
+        None
+    }
     /// The bounded body of `hit`'s declaration (`pack-context`), plus the
     /// cap or advisory strings the op carried verbatim. An `Err` only
     /// means the body stays absent — the one-line `line_at` read still
@@ -1672,6 +1677,31 @@ pub(crate) fn run(plan: &Plan, evidence: &dyn Evidence, state: &Mutex<Brief>, de
     pack_evidence(plan, evidence, state, deadline);
 }
 
+/// Topic matches for "call" can hide the actual tests of a named function.
+/// Prefer its graph sites only for a single, explicit caller question.
+fn test_call_sites(
+    kind: QuestionKind,
+    typed: &str,
+    names: &[String],
+    evidence: &dyn Evidence,
+    deadline: Instant,
+    limit: region_pack::Limit,
+) -> Option<region_pack::Pack> {
+    let [name] = names else { return None };
+    let lower = typed.to_lowercase();
+    let words = || lower.split(|c: char| !c.is_alphanumeric() && c != '_');
+    if !matches!(kind, QuestionKind::Flow | QuestionKind::Tests)
+        || !(lower.contains("how many") || words().any(|w| matches!(w, "count" | "number")))
+        || !super::locator::asks(typed).tests
+        || !typed.contains(name)
+        || !words().any(|word| matches!(word, "call" | "calls" | "calling" | "caller" | "callers"))
+    {
+        return None;
+    }
+    let rows = evidence.call_sites(name, deadline)?;
+    region_pack::Pack::call_sites(name, rows, limit)
+}
+
 /// The region pack: the source the agent would read before answering, for
 /// the symbols of the prompt (or, for plain words, the regions the chain
 /// picked). Nothing is spent from the op budget — the pack is an extra, its
@@ -1684,6 +1714,21 @@ fn pack_evidence(plan: &Plan, evidence: &dyn Evidence, state: &Mutex<Brief>, dea
         || Instant::now() >= deadline
         || (!brief.history.is_empty() && plan.kind != QuestionKind::History)
     {
+        return;
+    }
+    let named: Vec<String> = plan.anchors.names().map(ToString::to_string).collect();
+    if let Some(pack) = test_call_sites(
+        plan.kind,
+        &plan.typed,
+        &named,
+        evidence,
+        deadline,
+        brief.pack_limit,
+    ) {
+        edit(state, |brief| {
+            brief.pack = Some(pack);
+            brief.answered = brief.answered.max(1);
+        });
         return;
     }
     // A routed kind that reads no ranges of its own (a rationale whose
@@ -1732,7 +1777,6 @@ fn pack_evidence(plan: &Plan, evidence: &dyn Evidence, state: &Mutex<Brief>, dea
                 .map(|symbol| (symbol, lead.path.clone()))
         })
         .collect();
-    let named: Vec<String> = plan.anchors.names().map(ToString::to_string).collect();
     let mut located = kinds::blocks(
         &KindInput {
             kind: plan.kind,
@@ -5112,6 +5156,16 @@ mod tests {
             self.note(format!("symbols {name}"));
             self.symbols.clone()
         }
+        fn call_sites(&self, name: &str, _: Instant) -> Option<Vec<String>> {
+            (name == "_read_config").then(|| {
+                vec![
+                    "src/main.py:87 load [exact]".into(),
+                    "tests/test_config.py:12 test_load [probable]".into(),
+                    "tests/test_config.py:15 test_load [probable]".into(),
+                ]
+            })
+        }
+
         fn callers(&self, target: &str, _: Instant) -> Result<Vec<CallerHit>, String> {
             self.note(format!("callers {target}"));
             self.callers.clone()
@@ -10254,6 +10308,46 @@ mod tests {
         let with = packed(pack_source(), 1).record;
         let without = packed(pack_source(), 0).record;
         assert_eq!((with.ops, with.answered), (without.ops, without.answered));
+    }
+
+    #[test]
+    fn counting_test_calls_should_keep_repeated_sites_and_the_production_caller() {
+        let prompt = "What is the enclosing production Python function calling _read_config, its call line and the number of test calls?";
+        let plan = Plan::from_prompt(prompt).unwrap();
+        let on = Mutex::new(Brief {
+            pack_limit: region_pack::Limit::of(1),
+            answered: 1,
+            ..Brief::default()
+        });
+        let repo = pack_source();
+        let deadline = Instant::now() + SECOND;
+        pack_evidence(&plan, &repo, &on, deadline);
+        let text = fit(&on.into_inner().unwrap()).unwrap().0;
+        assert!(text.contains("src/main.py:87 load [exact]"), "{text}");
+        assert!(
+            text.contains("tests/test_config.py:12 test_load [probable]"),
+            "{text}"
+        );
+        assert!(
+            text.contains("tests/test_config.py:15 test_load [probable]"),
+            "{text}"
+        );
+        assert!(!text.contains("tests matching"), "{text}");
+        let roster = |typed, names: &[String], limit| {
+            test_call_sites(plan.kind, typed, names, &repo, deadline, limit)
+        };
+        let names = ["_read_config".to_owned()];
+        let full = region_pack::Limit::of(1);
+        assert!(roster("Which tests call _read_config?", &names, full).is_none());
+        assert!(roster(prompt, &[], full).is_none());
+        let small = region_pack::Limit {
+            parts: 1,
+            chars: 100,
+        };
+        assert!(
+            roster(prompt, &names, small).is_none(),
+            "never present a partial count"
+        );
     }
 
     #[test]

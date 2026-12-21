@@ -158,6 +158,7 @@ fn config_and_overview_keep_documentation_with_exact_source_rows() {
 fn the_weak_kinds_are_vetoed_only_by_a_source_word() {
     for prompt in [
         "which callers load environment variables",
+        "function calling _load_config and the number of test calls",
         "what is the loading constant of the environment",
         "does the callee read environment variables",
         "trace environment variable loading through load_config",

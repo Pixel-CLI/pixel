@@ -894,6 +894,53 @@ impl Evidence for Live {
         })
     }
 
+    fn call_sites(&self, name: &str, deadline: Instant) -> Option<Vec<String>> {
+        const MAX_SITES: usize = 32;
+        self.with_graph(|store| {
+            if Instant::now() >= deadline {
+                return Err("out of time".into());
+            }
+            let uid = resolve_uid(store, name)?;
+            let target = store
+                .symbol_by_uid(&uid)
+                .map_err(|e| e.to_string())?
+                .ok_or("missing target")?;
+            let path_for = |id| {
+                let file = store.file_by_id(id).ok()??;
+                if !self.file_matches_graph(store, &file.path) {
+                    self.staleness.mark();
+                    return None;
+                }
+                (!pixel_index::index::credential_path(Path::new(&file.path))).then_some(file.path)
+            };
+            path_for(target.file_id).ok_or("unavailable target")?;
+            let edges = store
+                .edges_to(target.id, Some(pixel_graph::EdgeKind::Calls))
+                .map_err(|e| e.to_string())?;
+            if edges.is_empty() || edges.len() > MAX_SITES {
+                return Err("no bounded roster".into());
+            }
+            let mut rows = Vec::new();
+            for edge in edges {
+                if Instant::now() >= deadline || edge.site_line == 0 {
+                    return Err("incomplete call sites".into());
+                }
+                let caller = store
+                    .symbol_by_id(edge.src_id)
+                    .map_err(|e| e.to_string())?
+                    .ok_or("missing caller")?;
+                let path = path_for(caller.file_id).ok_or("unavailable caller")?;
+                rows.push((path, edge.site_line, caller.qualified, edge.tier.as_str()));
+            }
+            rows.sort();
+            Ok(rows
+                .into_iter()
+                .map(|(path, line, caller, tier)| format!("{path}:{line} {caller} [{tier}]"))
+                .collect())
+        })
+        .ok()
+    }
+
     fn callers(&self, target: &str, deadline: Instant) -> Result<Vec<CallerHit>, String> {
         let data = match self.route {
             Route::Daemon => self.ask(
@@ -3088,6 +3135,13 @@ mod tests {
         let live = Live::new(Path::new("/nowhere"), Route::Local);
         *live.graph.lock().unwrap() = Some(Ok(store));
         let deadline = Instant::now() + WINDOW;
+        assert_eq!(
+            live.call_sites("insertImage", deadline).unwrap(),
+            ["src/a.ts:4 onDrop [exact]"],
+            "a caller declaration starts at 1 but the invocation is on line 4"
+        );
+        assert!(live.call_sites("onDrop", deadline).is_none());
+        assert!(live.call_sites("insertImage", Instant::now()).is_none());
         let map = live.repo_map(deadline).unwrap();
         assert_eq!(map.files.len(), 2);
         assert_eq!(map.symbols, 2);

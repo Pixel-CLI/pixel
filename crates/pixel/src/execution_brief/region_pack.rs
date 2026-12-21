@@ -250,6 +250,32 @@ pub(crate) struct Pack {
 }
 
 impl Pack {
+    /// Keep a countable roster whole. The usual region summary counts
+    /// usage excerpts, which would misleadingly report zero sites here.
+    pub(crate) fn call_sites(name: &str, rows: Vec<String>, limit: Limit) -> Option<Self> {
+        if rows.is_empty() {
+            return None;
+        }
+        let block = Block {
+            head: format!("direct call sites of {name}"),
+            body: rows,
+        };
+        let pack = Self {
+            searched:
+                "region pack — graph candidates by call line, enclosing symbol and confidence"
+                    .into(),
+            blocks: vec![block],
+            complete: true,
+            anchored: true,
+            targets: 1,
+            locators: 1,
+            limit,
+            ..Self::default()
+        };
+        (pack.blocks[0].text().len() <= MAX_BLOCK_CHARS && fits(&pack.text_hedged(false), limit))
+            .then_some(pack)
+    }
+
     /// At least one definition or usage block: a pack of facts alone is not
     /// the regions an agent would have read.
     pub(crate) fn has_evidence(&self) -> bool {
