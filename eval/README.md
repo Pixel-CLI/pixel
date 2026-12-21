@@ -535,3 +535,36 @@ PIXEL_EVAL_DOCKER_TEST_IMAGE=alpine@sha256:294b683cb724975bec92580e1e685676bd4b5
 
 Without those two optional test-image variables, the unit fixtures run and
 Docker cases are explicitly skipped. No test sends a request to a model API.
+
+### Replay hybrid excerpts at the same token budget
+
+Use a frozen, trusted public checkout and an offline capture of its Codex region
+pack. Run once per checkout with Python 3.10+ and optional `tiktoken==0.14.0`
+(cache the o200k_base vocabulary before offline use).
+
+```sh
+python3 eval/hybrid_excerpts.py /path/to/fixture < captures.jsonl > pairs.jsonl
+```
+
+Each input line contains the original question (`q`), unmodified hook context
+(`base`) and fused paths (`order`, highest first). For a trace build only, in a
+disposable source copy, insert this line immediately after the final
+`ranked.sort_by` in `execution_brief/chain.rs::fuse_with` before the file cap.
+
+```rust
+eprintln!("PX order {}", serde_json::to_string(&ranked.iter().map(|(hit, _)| &hit.path).collect::<Vec<_>>()).unwrap());
+```
+
+Use the first such array on stderr (empty array if absent). Compare
+`hookSpecificOutput.additionalContext` against the uninstrumented binary on
+the same question in a fresh session. Discard mismatches. Output contains
+`base`, `excerpt` and their common token count. Keep identical pairs as
+controls. Recheck token equality after wrapping either arm in a prompt.
+
+The experiment scores declarations within the first twelve paths by intent
+and admits a winner only from the first four. It trades header and trailing
+context for up to twelve following lines (512 bytes) before the final two
+footer lines. Inspect displaced evidence and wrong leads alongside task
+correctness and tool calls. The lexical index scans tracked source files,
+can include test code, and does no secret redaction. Restrict it to public
+fixtures. It is built once per invocation and never runs on prompt submit.
