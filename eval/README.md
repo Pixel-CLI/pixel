@@ -179,6 +179,14 @@ python3 scripts/test-agent-ab-harness.py
 
 ### Reading the report
 
+The full-score table compares each arm with its own matched baseline runs.
+It divides all paired tokens and recorded USD, including partial answers and
+failures, by the number of runs with quality exactly 1. The tie margin has
+no effect on that count. For answer tasks this measures rubric completion.
+For edit tasks it measures verifier passes. A dash means no full scores,
+unknown quality, or missing usage for that measure. Unpaired runs stay out.
+The JSON field `full_credit` contains both sides of each comparison.
+
 For each host, one row per (task class, arm): `n` paired runs, wins / ties /
 losses against the baseline run of the same scenario and repetition (tie
 margin ±0.05 quality, `--tie-margin`), the mean quality difference with its
