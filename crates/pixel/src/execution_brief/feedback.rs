@@ -118,7 +118,7 @@ pub(crate) fn tool_line(
     ts_ms: u64,
     session: &str,
     provider: &str,
-    tool: &str,
+    (tool, input): (&str, &Value),
     write: bool,
     paths: &[String],
     worktree: Option<String>,
@@ -127,6 +127,7 @@ pub(crate) fn tool_line(
         "provenance": crate::usage_journal::provenance("hook"),
         "t": "tool", "ts": ts_ms, "session": session_key(session), "provider": provider,
         "tool": tool.chars().take(MAX_TOOL_CHARS).collect::<String>(),
+        "native_search": super::graph_hint::native_search(tool, input),
         "write": write, "paths": paths.iter().take(MAX_PATHS).collect::<Vec<_>>(),
     });
     if let Some(worktree) = worktree {
@@ -211,6 +212,13 @@ pub(crate) fn turn_summary(existing: &str, key: &str, provider: &str, ts_ms: u64
             .iter()
             .for_each(|path| push_unique(target, path));
     }
+    let searches = tools.iter().filter(|tool| tool["native_search"] == true);
+    let known = tools.iter().all(|tool| tool["native_search"].is_boolean());
+    let shared = searches.clone().any(|tool| {
+        strings(tool, "paths")
+            .iter()
+            .any(|path| injected.contains(path))
+    });
     let overlap: Vec<&String> = injected
         .iter()
         .filter(|path| read.contains(path) || edited.contains(path))
@@ -224,6 +232,8 @@ pub(crate) fn turn_summary(existing: &str, key: &str, provider: &str, ts_ms: u64
         "bytes": prompt["bytes"],
         "injected": injected, "read": read, "edited": edited, "overlap": overlap,
         "calls": tools.len(),
+        "native_searches": known.then(|| searches.count()),
+        "search_path_overlap": known.then_some(shared),
     }))
 }
 
@@ -345,6 +355,42 @@ mod tests {
     }
 
     #[test]
+    fn search_overlap_requires_a_search_call_naming_an_injected_file() {
+        let injected = vec!["src/a.rs".to_string()];
+        for (command, path, count, shared) in [
+            ("rg private_pattern src/a.rs", "src/a.rs", 1, true),
+            ("git grep private_pattern src/z.rs", "src/z.rs", 1, false),
+            ("cat src/a.rs | grep private_pattern", "src/a.rs", 0, false),
+        ] {
+            let existing = log(&[
+                prompt_line(1, &briefed("s", &injected, 900)),
+                tool_line(
+                    2,
+                    "s",
+                    "codex",
+                    ("exec_command", &json!({"cmd":command})),
+                    false,
+                    &[path.to_owned()],
+                    None,
+                ),
+                tool_line(
+                    3,
+                    "s",
+                    "codex",
+                    ("Read", &Value::Null),
+                    false,
+                    &injected,
+                    None,
+                ),
+            ]);
+            assert!(!existing.contains("private_pattern"));
+            let turn = turn_summary(&existing, &session_key("s"), "codex", 9).unwrap();
+            assert_eq!(turn["native_searches"], count);
+            assert_eq!(turn["search_path_overlap"], shared);
+        }
+    }
+
+    #[test]
     fn a_turn_should_join_the_injected_paths_to_the_paths_read_before_the_answer() {
         let injected = vec!["src/a.rs".to_string(), "src/b.rs".to_string()];
         let existing = log(&[
@@ -353,7 +399,7 @@ mod tests {
                 2,
                 "s",
                 "codex",
-                "Read",
+                ("Read", &Value::Null),
                 false,
                 &["src/a.rs".to_string()],
                 None,
@@ -362,12 +408,12 @@ mod tests {
                 3,
                 "s",
                 "codex",
-                "Edit",
+                ("Edit", &Value::Null),
                 true,
                 &["src/c.rs".to_string()],
                 None,
             ),
-            tool_line(4, "s", "codex", "Bash", false, &[], None),
+            tool_line(4, "s", "codex", ("Bash", &Value::Null), false, &[], None),
         ]);
         let turn = turn_summary(&existing, &session_key("s"), "codex", 9).unwrap();
         assert_eq!(turn["t"], "turn");
@@ -423,7 +469,7 @@ mod tests {
                 3,
                 "two",
                 "codex",
-                "Read",
+                ("Read", &Value::Null),
                 false,
                 &["src/a.rs".to_string()],
                 None,
@@ -432,7 +478,7 @@ mod tests {
                 4,
                 "two",
                 "codex",
-                "Read",
+                ("Read", &Value::Null),
                 false,
                 &["src/z.rs".to_string()],
                 None,
@@ -455,7 +501,7 @@ mod tests {
                 2,
                 "s",
                 "codex",
-                "Read",
+                ("Read", &Value::Null),
                 false,
                 &["src/a.rs".to_string()],
                 None,
@@ -471,7 +517,15 @@ mod tests {
 
     #[test]
     fn a_line_holds_the_hashed_session_and_never_the_raw_id() {
-        let line = tool_line(1, "raw-session-id", "claude", "Read", false, &[], None);
+        let line = tool_line(
+            1,
+            "raw-session-id",
+            "claude",
+            ("Read", &Value::Null),
+            false,
+            &[],
+            None,
+        );
         assert!(!line.contains("raw-session-id"));
         assert!(line.contains(&session_key("raw-session-id")));
         let part = part_line(1, "raw-session-id", "codex", "p", (2, 3), (0, true));

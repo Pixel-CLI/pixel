@@ -1465,7 +1465,7 @@ fn note_event(
                 ts,
                 session,
                 provider_name,
-                tool,
+                (tool, input),
                 mutation(tool, input),
                 &feedback::tool_targets(&root, &cwd, input),
                 sibling.as_ref().map(|_| decision_log::project_id(&root)),

@@ -11,6 +11,9 @@ the number of tool calls in between. This script aggregates them:
 
 * the zero-call rate: turns that were answered with no tool call, of the briefed turns and of the
   turns that got no brief;
+* follow-up signals (overlapping): reuse of an injected path and native search calls
+  naming an injected path. A shared path is a proxy for topic, including mixed shell calls.
+  Zero calls alone cannot establish that the answer was correct.
 * precision: of the paths the brief injected, how many the agent then read (``overlap / injected``);
 * recall: of the paths the agent read, how many the brief had injected (``overlap / read``);
 * delivery: the briefed prompts whose hook parts printed no byte to the host ("brief not delivered").
@@ -66,6 +69,7 @@ def summarize(lines):
     def zero(group):
         return sum(1 for t in group if t.get("calls") == 0)
 
+    measured = [t for t in briefed if t.get("native_searches") is not None]
     inj = sum(len(t.get("injected") or []) for t in briefed)
     read = sum(len(set(t.get("read") or []) | set(t.get("edited") or [])) for t in briefed)
     hit = sum(len(t.get("overlap") or []) for t in briefed)
@@ -92,6 +96,10 @@ def summarize(lines):
         "zero_call_rate_unbriefed": ratio(zero(plain), len(plain)),
         "mean_calls_briefed": mean([t.get("calls") for t in briefed]),
         "mean_calls_unbriefed": mean([t.get("calls") for t in plain]),
+        "path_reuse_turns": sum(bool(t.get("overlap")) for t in briefed),
+        "search_measured_turns": len(measured),
+        "native_search_turns": sum(t["native_searches"] > 0 for t in measured),
+        "search_on_injected_path_turns": sum(bool(t.get("search_path_overlap")) for t in measured),
         "injected_paths": inj,
         "read_paths": read,
         "overlap_paths": hit,
@@ -119,6 +127,9 @@ def render(summary):
         f"zero-call rate  briefed {percent(s['zero_call_rate_briefed'])} "
         f"({s['zero_call_briefed']}/{s['briefed_turns']})  not briefed {percent(s['zero_call_rate_unbriefed'])} "
         f"({s['zero_call_unbriefed']}/{s['unbriefed_turns']})",
+        f"briefed turns reusing paths {s['path_reuse_turns']}/{s['briefed_turns']}  "
+        f"native search {s['native_search_turns']}/{s['search_measured_turns']} measured  "
+        f"search call naming an injected path {s['search_on_injected_path_turns']}",
         f"mean tool calls before the first answer  briefed {number(s['mean_calls_briefed'])}  "
         f"not briefed {number(s['mean_calls_unbriefed'])}",
         f"precision (injected paths the agent read)  pooled {percent(s['precision_pooled'])} "
@@ -151,6 +162,13 @@ def _turn(briefed, calls, injected, read, edited=()):
 
 
 class SelfTest(unittest.TestCase):
+    def test_follow_up_excludes_unknown_legacy_searches_and_unbriefed_turns(self):
+        def event(briefed, shared):
+            return dict(_turn(briefed, 2, ["a"], ["a"]), native_searches=1, search_path_overlap=shared)
+        s = summarize([_turn(True, 0, ["a"], []), event(True, False), event(True, True), event(False, True)])
+        self.assertEqual((s["path_reuse_turns"], s["search_measured_turns"], s["native_search_turns"],
+                          s["search_on_injected_path_turns"]), (2, 2, 2, 1))
+
     def test_rates_pool_and_average_over_briefed_turns_only(self):
         lines = [
             _turn(True, 0, ["a", "b"], []),
