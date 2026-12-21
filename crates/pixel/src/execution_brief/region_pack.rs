@@ -256,11 +256,16 @@ impl Pack {
     /// Keep a countable roster whole. The usual region summary counts
     /// usage excerpts, which would misleadingly report zero sites here.
     pub(crate) fn call_sites(name: &str, rows: Vec<String>, limit: Limit) -> Option<Self> {
-        Self::location(
-            format!("direct call sites of {name} (graph candidates)"),
-            rows,
-            limit,
-        )
+        let head = format!("direct call sites of {name} (graph candidates)");
+        let sites = rows
+            .iter()
+            .map(|row| {
+                row.split_once('\n')
+                    .map_or(row.as_str(), |(site, _)| site)
+                    .to_owned()
+            })
+            .collect();
+        Self::location(head.clone(), rows, limit).or_else(|| Self::location(head, sites, limit))
     }
 
     pub(super) fn location(head: String, rows: Vec<String>, limit: Limit) -> Option<Self> {
@@ -2854,6 +2859,27 @@ mod tests {
         // An explicit part count is the host saying what it takes.
         assert_eq!(limit_for(None, Some("2"), true, 3), Limit::of(2));
         assert_eq!(limit_for(Some("off"), None, true, 3), Limit::default());
+    }
+
+    #[test]
+    fn caller_quotes_must_never_displace_a_site() {
+        let sites = ["src/a.rs:7 first [exact]", "src/a.rs:14 second [exact]"];
+        let rows = sites
+            .iter()
+            .map(|site| format!("{site}\n7| {}", "x".repeat(220)))
+            .collect();
+        let text = Pack::call_sites(
+            "run",
+            rows,
+            Limit {
+                parts: 1,
+                chars: 400,
+            },
+        )
+        .unwrap()
+        .text();
+        assert!(text.contains(&sites.join("\n")), "{text}");
+        assert!(!text.contains("7|"), "{text}");
     }
 
     #[test]

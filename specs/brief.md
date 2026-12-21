@@ -52,7 +52,9 @@ For an explicit file-and-line lookup or a direct caller question, the brief
 can show just one declaration
 line or a list of incoming graph edges with the enclosing names, call lines
 and confidence tiers. A file named in a caller question scopes the callers.
-The list covers indexed edges only. When the target is ambiguous, no sites
+The list covers indexed edges only. Each site can include the exact call
+line from the indexed file when it fits in 240 bytes. If quoting lines
+would displace a site, the brief keeps just the complete list. When the target is ambiguous, no sites
 match or the full list exceeds the budget, the usual retrieval path remains
 available. General exploration steps leave compact location answers alone.
 
