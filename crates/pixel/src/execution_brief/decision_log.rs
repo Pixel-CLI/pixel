@@ -73,6 +73,7 @@ pub(crate) struct Record {
     pub(crate) best_file: Option<String>,
     /// What the relevance decision weighed, when the probe answered.
     pub(crate) features: Option<relevance::Features>,
+    pub(crate) judge_unavailable: bool,
     /// The intent judge's label and probability, when it answered.
     pub(crate) judge: Option<(String, f64)>,
     /// The question kind the plan routed to.
@@ -305,6 +306,9 @@ impl Record {
             "typed": self.typed,
             "sha256": self.sha256,});
         // Only a prompt a probe ran for carries the key: the log keeps its shape for every other.
+        if self.judge_unavailable {
+            value["judge_fallback"] = json!("engine_unavailable");
+        }
         if !self.probes.is_empty() {
             value["probes"] = json!(self
                 .probes
@@ -513,6 +517,7 @@ mod tests {
                 informative: 4,
                 shared: 3,
             }),
+            judge_unavailable: false,
             judge: Some(("question".into(), 0.9)),
             kind: Some("lookup"),
             ops: 3,
@@ -619,6 +624,14 @@ mod tests {
                 "typed": "how does the daemon start",
                 "sha256": sha256_hex("how does the daemon start"),
             })
+        );
+        assert_eq!(
+            Record {
+                judge_unavailable: true,
+                ..record()
+            }
+            .to_json()["judge_fallback"],
+            "engine_unavailable"
         );
         let bare = Record {
             signal: None,
