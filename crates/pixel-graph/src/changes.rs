@@ -39,10 +39,11 @@ const SUGGESTED_TESTS_MAX_DEPTH: u8 = 3;
 const UNCOVERED_CAP: usize = 200;
 
 /// Cap on the files whose base content is fetched and re-extracted to
-/// judge the diff's old side. Each one costs a `git show` and a parse;
+/// judge the diff's old side. Each one costs a parse;
 /// beyond the cap the old side is reported as uncovered rather than
 /// assumed anchored, which abstains instead of over-claiming.
 const BASE_EXTRACTION_CAP: usize = 200;
+const BASE_CACHE_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ChangedSymbol {
@@ -435,13 +436,61 @@ fn absent_motif(root: &Path, rel: &str, file_cap_hit: bool) -> UncoveredMotif {
     }
 }
 
-/// The base-side content of `rel`, read from the same side the diff used:
+/// The base-side contents, read from the same side the diff used:
 /// a commit when `--base` named one, the index otherwise (a plain
 /// `git diff` compares the working tree against the index).
-fn base_blob(runner: &GitRunner, base_ref: Option<&str>, rel: &str) -> Option<Vec<u8>> {
-    match base_ref {
-        Some(r) => runner.show_blob(r, rel),
-        None => runner.show_index_blob(rel),
+struct BaseBlobs<'a> {
+    runner: &'a GitRunner,
+    base: Option<&'a str>,
+    cached: HashMap<&'a str, Vec<u8>>,
+}
+
+impl<'a> BaseBlobs<'a> {
+    /// Share the old side across signature and coverage passes. Bound retained
+    /// bytes independently of the per-file and per-pass extraction limits.
+    fn load(
+        runner: &'a GitRunner,
+        base: Option<&'a str>,
+        paths: impl Iterator<Item = &'a str>,
+        mut remaining: usize,
+    ) -> Self {
+        let mut blobs = Self {
+            runner,
+            base,
+            cached: HashMap::default(),
+        };
+        let paths: Vec<_> = paths.collect::<BTreeSet<_>>().into_iter().collect();
+        // Two git processes for a batch. Keep the cheaper single-file path.
+        if paths.len() < 2 || base.is_some_and(|r| pixel_git::validate_ref(r).is_err()) {
+            return blobs;
+        }
+        let prefix = base.unwrap_or_default();
+        let specs: Vec<_> = paths
+            .iter()
+            .map(|path| format!("{prefix}:{path}"))
+            .collect();
+        // Partial failures, unrepresentable names and over-budget files
+        // retain the original individual read and its failure semantics.
+        let _ = runner.cat_file_blobs(&specs, crate::build::MAX_FILE_BYTES, |i, object| {
+            if let pixel_git::BatchObject::Blob(bytes) = object
+                && bytes.len() <= remaining
+            {
+                remaining -= bytes.len();
+                blobs.cached.insert(paths[i], bytes.to_vec());
+            }
+        });
+        blobs
+    }
+
+    fn get(&self, rel: &str) -> Option<std::borrow::Cow<'_, [u8]>> {
+        if let Some(bytes) = self.cached.get(rel) {
+            return Some(std::borrow::Cow::Borrowed(bytes));
+        }
+        match self.base {
+            Some(r) => self.runner.show_blob(r, rel),
+            None => self.runner.show_index_blob(rel),
+        }
+        .map(std::borrow::Cow::Owned)
     }
 }
 
@@ -546,8 +595,7 @@ struct Uncovered<'diff> {
 fn scan_uncovered<'diff>(
     store: &GraphStore,
     root: &Path,
-    runner: &GitRunner,
-    base_ref: Option<&str>,
+    blobs: &BaseBlobs<'_>,
     file_diffs: &'diff [FileDiff],
 ) -> Result<Uncovered<'diff>, BoxError> {
     let mut changes = UncoveredRanges::default();
@@ -623,7 +671,7 @@ fn scan_uncovered<'diff>(
             continue;
         }
         base_reads += 1;
-        let Some(content) = base_blob(runner, base_ref, &fd.old_path) else {
+        let Some(content) = blobs.get(&fd.old_path) else {
             unexamined(&mut changes, UncoveredMotif::NotIndexed);
             continue;
         };
@@ -775,12 +823,8 @@ fn containers<'a>(
 }
 
 /// Base signatures and direct membership, captured in one extraction.
-fn base_signatures(
-    runner: &GitRunner,
-    base_ref: Option<&str>,
-    fd: &FileDiff,
-) -> Option<BaseSymbols> {
-    let content = base_blob(runner, base_ref, &fd.old_path)?;
+fn base_signatures(blobs: &BaseBlobs<'_>, fd: &FileDiff) -> Option<BaseSymbols> {
+    let content = blobs.get(&fd.old_path)?;
     let extraction = extract_file(&fd.old_path, &content)?;
     let containers = containers(
         extraction
@@ -1026,17 +1070,36 @@ pub(crate) fn detect_diffs(
     let mut consumers: BTreeSet<Consumer> = BTreeSet::new();
     let mut base_reads = 0usize;
 
+    let mut indexed = Vec::new();
     for fd in file_diffs {
-        let file = match store.file_by_path(&fd.path)? {
-            Some(f) => f,
-            None => continue, // not indexed (e.g. new file before re-index)
-        };
+        if let Some(file) = store.file_by_path(&fd.path)? {
+            indexed.push((fd, file));
+        }
+    }
+    let signatures = indexed
+        .iter()
+        .filter(|(fd, _)| fd.status == FileStatus::Modified)
+        .map(|(fd, _)| fd.old_path.as_str())
+        .take(BASE_EXTRACTION_CAP);
+    let coverage = file_diffs
+        .iter()
+        .filter(|fd| fd.text && !fd.old_ranges.is_empty())
+        .map(|fd| fd.old_path.as_str())
+        .take(BASE_EXTRACTION_CAP);
+    let blobs = BaseBlobs::load(
+        &runner,
+        base_ref,
+        signatures.chain(coverage),
+        BASE_CACHE_BYTES,
+    );
+
+    for (fd, file) in indexed {
         let in_file = store.symbols_in_file(file.id)?;
         // Same cap as the uncovered scan: past it a symbol is judged by its
         // file status, which `change_basis: "file"` says.
         let mut base = if fd.status == FileStatus::Modified && base_reads < BASE_EXTRACTION_CAP {
             base_reads += 1;
-            base_signatures(&runner, base_ref, fd)
+            base_signatures(&blobs, fd)
         } else {
             None
         };
@@ -1157,7 +1220,7 @@ pub(crate) fn detect_diffs(
         }
     }
 
-    let uncovered = scan_uncovered(store, root, &runner, base_ref, file_diffs)?;
+    let uncovered = scan_uncovered(store, root, &blobs, file_diffs)?;
     // A deleted symbol has no edges left; its former callers are the
     // unresolved sites that still write its name.
     let mut file_symbols: HashMap<i64, Vec<SymbolRow>> = HashMap::default();
@@ -1858,6 +1921,36 @@ mod tests {
         assert_eq!(innermost(&overlapping, 2).map(|s| s.id), Some(6));
         let inner_late = vec![row(7, 1, 10), row(8, 8, 9)];
         assert_eq!(innermost(&inner_late, 8).map(|s| s.id), Some(8));
+    }
+
+    #[test]
+    fn base_batch_preserves_index_commit_and_fallback_reads() {
+        use crate::testutil::{git, init_repo};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let paths = ["a space.rs", "b.rs", "line\nbreak.rs"];
+        init_repo(
+            root,
+            &[(paths[0], "old"), (paths[1], "two"), (paths[2], "three")],
+        );
+        std::fs::write(root.join(paths[0]), "new").unwrap();
+        git(root, &["add", "."]);
+        let runner = GitRunner::new(root);
+        for (base, expected) in [(None, b"new"), (Some("HEAD"), b"old")] {
+            let blobs = BaseBlobs::load(&runner, base, paths.into_iter(), 6);
+            assert_eq!(blobs.cached.len(), 2);
+            assert!(
+                matches!(blobs.get(paths[0]), Some(std::borrow::Cow::Borrowed(bytes)) if bytes == expected)
+            );
+            assert_eq!(blobs.cached[paths[0]].as_slice(), expected);
+            assert_eq!(blobs.cached[paths[1]].as_slice(), b"two");
+            assert_eq!(&*blobs.get(paths[2]).unwrap(), b"three");
+            assert!(blobs.get("absent.rs").is_none());
+            let bounded = BaseBlobs::load(&runner, base, paths.into_iter(), 5);
+            assert_eq!(bounded.cached.len(), 1);
+            assert_eq!(&*bounded.get(paths[0]).unwrap(), expected);
+            assert_eq!(&*bounded.get(paths[1]).unwrap(), b"two");
+        }
     }
 
     #[test]
