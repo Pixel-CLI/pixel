@@ -494,7 +494,9 @@ mod tests {
         assert!(!flag.load(std::sync::atomic::Ordering::Relaxed));
         let setting = admission(Unusable("missing key".into()), &flag);
         assert_eq!(
-            judge_when(setting, "x", deadline(), || panic!("unexpected child")),
+            judge_when(setting, "x", Instant::now() + SECOND, || panic!(
+                "unexpected child"
+            )),
             None
         );
         assert!(flag.load(std::sync::atomic::Ordering::Relaxed));
