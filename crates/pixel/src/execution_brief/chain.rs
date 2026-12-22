@@ -5009,6 +5009,7 @@ mod tests {
             "<command-name>/review</command-name> `fetchUser`",
             "<ci-monitor-event>CI failed on `fetchUser`</ci-monitor-event>",
             "<create-pr-command>open a PR for `fetchUser`</create-pr-command>",
+            "Another Claude session sent a message while you were working:\n<agent-message from=\"a1\">where is fetchUser</agent-message>",
             delegation.as_str(),
             reply.as_str(),
             reminded.as_str(),

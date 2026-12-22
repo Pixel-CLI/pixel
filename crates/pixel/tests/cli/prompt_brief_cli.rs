@@ -295,6 +295,30 @@ fn a_prompt_that_asks_nothing_about_code_should_get_no_brief() {
     }
 }
 
+/// A subagent's report names the code it worked on, and is not a question.
+#[test]
+fn a_message_from_another_agent_should_get_no_brief_unless_a_prompt_quotes_it() {
+    let root = indexed("agent-message");
+    let message = format!(
+        "Another Claude session sent a message while you were working:\n<agent-message from=\"a1\">\n{RENAME}\n</agent-message>"
+    );
+    for envelope in [
+        message.clone(),
+        format!("<system-reminder>ctx</system-reminder>\n{message}"),
+        format!("<system-reminder id=\"r1\">\n{message}\n</system-reminder>"),
+        format!("<agent-message from=\"a1\">\n{RENAME}\n</agent-message>"),
+    ] {
+        assert_eq!(
+            hook(&root, "claude", &envelope, &[]),
+            json!({}),
+            "{envelope}"
+        );
+    }
+    let quoted = format!("{RENAME} The report I got was:\n{message}");
+    let output = hook(&root, "claude", &quoted, &[]);
+    assert!(context(&output).starts_with("[PIXEL:BRIEF]"), "{output}");
+}
+
 #[test]
 fn the_environment_and_the_repository_setting_should_each_switch_the_brief_off() {
     let root = indexed("opt-out");
