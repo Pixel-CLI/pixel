@@ -155,6 +155,18 @@ pub fn daemons_serving(root: &Path) -> Vec<String> {
         .collect()
 }
 
+/// Wait, up to 30 s, for the daemon serving `root` to leave the process
+/// table. `pixel daemon stop` returns once the daemon acknowledged the
+/// request, before its process has exited, so a test that stops a daemon
+/// waits here before its fixture drops. Expiry is silent on purpose: the
+/// fixture's leak scan then reports and terminates a daemon that is still up.
+pub fn wait_for_daemon_exit(root: &Path) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !daemons_serving(root).is_empty() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
 /// Fail the calling test when a daemon serves `root`; the daemon is
 /// terminated first so a red test does not also heat the machine.
 pub fn assert_no_daemon(root: &Path) {

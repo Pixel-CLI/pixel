@@ -83,6 +83,13 @@ impl Fixture {
         self.command().args(args).output().unwrap()
     }
 
+    /// Stop the daemon and wait for its process to exit, so the leak scan on
+    /// drop cannot see one that is still shutting down (#1710).
+    fn stop_daemon(&self) {
+        assert_success(&self.run(&["daemon", "stop"]));
+        crate::support::wait_for_daemon_exit(&self.0);
+    }
+
     /// The record of the invocation whose metrics block is `block`, found
     /// by the invocation id its header ends with. The last record of a
     /// command is not enough: a record the writer did not flush in time
@@ -1188,7 +1195,7 @@ fn daemon_reindex_reports_actual_nested_index_counts() {
     let reindexed = fixture.run(&["build-index"]);
     let status = fixture.run(&["status", "--json"]);
     // Stop before assertions so a failed count assertion never leaves a daemon.
-    assert_success(&fixture.run(&["daemon", "stop"]));
+    fixture.stop_daemon();
     assert_success(&reindexed);
     assert_success(&status);
     let value: Value = serde_json::from_slice(&status.stdout).unwrap();
@@ -1213,7 +1220,7 @@ fn json_daemon_report_should_only_account_for_the_json_answer() {
     let fixture = Fixture::new();
     assert_success(&fixture.run(&["daemon", "start"]));
     let out = fixture.run(&["prepare-repo", "--json", "."]);
-    assert_success(&fixture.run(&["daemon", "stop"]));
+    fixture.stop_daemon();
     assert_success(&out);
     assert!(out.stderr.is_empty(), "{out:?}");
     let data: Value = serde_json::from_slice(&out.stdout).unwrap();
@@ -1251,7 +1258,7 @@ fn action_log_records_how_each_request_was_served() {
     }
     let served = fixture.run(&["search-content", "login_user", "."]);
     // Stop before assertions so a failed one never leaves a daemon behind.
-    assert_success(&fixture.run(&["daemon", "stop"]));
+    fixture.stop_daemon();
     assert_success(&started);
     assert_success(&served);
 
