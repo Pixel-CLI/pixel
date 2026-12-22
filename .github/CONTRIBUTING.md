@@ -174,7 +174,7 @@ scripts/dev/pixel-smoke-test.sh     # exercises the installed pixel (command -v 
 
 The `Cross-build` workflow (`.github/workflows/cross-build.yml`) builds the
 three release lanes (musl x86_64 and aarch64 through `cross`,
-`aarch64-apple-darwin` natively) on every push to `main`, saving the cache
+`aarch64-apple-darwin` on an Intel Mac runner) on every push to `main`, saving the cache
 the tag's build restores. Ordinary pull requests run only the two Linux lanes;
 maintenance PRs into `release/*` also run macOS. These jobs run for changes
 that touch a Rust-affecting path (`crates/`, `Cargo.*`, `.cargo/`,
@@ -188,8 +188,10 @@ commands, each in its own job and cache entry (`release-<target>`, which
 the tag's build restores, and `dev-release-<target>`, which pull requests
 restore).
 Homebrew source validation runs on Linux for relevant PRs and on both Linux
-and macOS weekly or through manual dispatch. Native macOS failures can therefore
+and macOS weekly or through manual dispatch. macOS failures can therefore
 first surface after an ordinary PR merges; the main release build must pass before tagging.
+When GitHub has no machine for a job, `.github/workflows/rerun-unassigned.yml`
+reruns the failed jobs, up to eight attempts; it never retries a job that ran.
 To reproduce it locally:
 
 ```bash

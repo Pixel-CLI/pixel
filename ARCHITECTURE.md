@@ -2229,7 +2229,8 @@ The allocation-budget test bounds allocations while reading request frames.
   performance claim. Raw profiles, counts, logs and both SHAs are retained.
   The opt-in `instruction-counts` feature keeps Valgrind out of ordinary tests),
   `cross-build.yml` (Linux on relevant PRs; all three release targets on main,
-  with macOS only in `release`; maintenance release PRs retain macOS),
+  with macOS only in `release`, its arm64 binary built on an Intel runner as
+  `release-build.yml` does; maintenance release PRs retain macOS),
   `perf.yml` (Mondays at 04:23 UTC and on demand: `pixel prepare-repo
   --json` on the pinned `excalidraw/excalidraw` corpus from nothing, then
   after one appended line, each receipt judged by `scripts/ci/check-perf.py`
@@ -2277,6 +2278,9 @@ The allocation-budget test bounds allocations while reading request frames.
   Changes to the receiver on main also reconcile existing open stacks),
   `cancel-stale.yml` (immediate cleanup when a PR closes, plus an hourly
   fallback at minute 17; a sweep is limited to five minutes),
+  `rerun-unassigned.yml` (after a failed run of a workflow with a macOS lane,
+  `scripts/ci/rerun-unassigned.py` reruns the failed jobs when GitHub gave one
+  of them no runner and no job really failed, up to eight attempts),
   `release-prepare-scope.yml`, `pages.yml` (the website) and `scorecard.yml`
   (OpenSSF Scorecard on every push to `main` and weekly: publishes the score
   to `api.scorecard.dev` and the findings to code scanning) and `codeql.yml`
