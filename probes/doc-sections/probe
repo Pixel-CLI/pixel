@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: MIT
 
 """Quote matching Markdown/reStructuredText sections for explanatory questions. Source navigation is left to code
-packs. Rank by prompt overlap, keep the top two sections, omit already quoted rows and mark excerpt truncation.
+packs. Rank by BM25 over whole sections, keep the top two, omit already quoted rows and mark excerpt truncation.
 Read-only and deterministic (score, path, line). Issues #906, #1200, #1234.
 
 The brief runs the Rust step of the same name (crates/pixel/src/execution_brief/steps/doc_sections.rs) and does not start
@@ -15,6 +15,7 @@ import re
 import stat
 import subprocess
 import sys
+from collections import Counter
 from pathlib import Path
 
 STOP = {"what", "where", "which", "that", "this", "with", "from", "does", "the", "and", "how", "is", "a", "of", "it",
@@ -23,6 +24,7 @@ STOP = {"what", "where", "which", "that", "this", "with", "from", "does", "the",
         "its", "are", "not", "you", "can", "any", "all", "but", "was", "has", "our", "your", "into", "than"}
 GENERIC = {"file", "files", "code", "line", "thing", "error", "work", "works", "time", "name", "value"}
 SKIP = re.compile(r"(^|/)(CHANGELOG|HISTORY|LICENSE|NOTICE|CODE_OF_CONDUCT|node_modules|vendor|website|bench)", re.I)
+MIN_SHARE, TITLE_WEIGHT, BM25_K1, BM25_B = 0.25, 3, 1.2, 0.75
 MAX_FILES, MAX_BYTES, MIN_WORDS, SHOWN, WINDOW, BODY_LINES, LINE_CHARS = 60, 400_000, 2, 2, 40, 80, 160
 
 
@@ -34,8 +36,32 @@ def stem(word):
     return word
 
 
+def word_list(text):
+    split = re.sub(r"([a-z])([A-Z])", r"\1 \2", text)
+    return [stem(w) for w in re.findall(r"[A-Za-z]{3,}", split) if w.lower() not in STOP and w.lower() not in GENERIC]
+
+
 def words(text):
-    return {stem(w) for w in re.findall(r"[A-Za-z]{3,}", text) if w.lower() not in STOP | GENERIC}
+    return set(word_list(text))
+
+
+def ranked(want, docs):
+    """``[(score, doc)]`` of the sections that carry enough of the question; a doc ends on its word counts and length."""
+    count = len(docs)
+    weight = {}
+    for word in sorted(want):
+        holders = sum(word in doc[4] for doc in docs)
+        weight[word] = math.log(1 + (count - holders + 0.5) / (holders + 0.5))
+    asked, average = sum(weight.values()), sum(doc[5] for doc in docs) / max(count, 1)
+    out = []
+    for doc in docs:
+        counts, length = doc[4], doc[5]
+        if len(counts) < MIN_WORDS or sum(weight[w] for w in sorted(counts)) < MIN_SHARE * asked:
+            continue
+        held_back = BM25_K1 * (1 - BM25_B + BM25_B * length / average)
+        score = sum(weight[w] * counts[w] * (BM25_K1 + 1) / (counts[w] + held_back) for w in sorted(counts))
+        out.append((round(score, 3), doc))
+    return out
 
 
 RST_RULE = re.compile(r"""^([=\-~^*+#"'`:.])\1{2,}\s*$""")
@@ -61,11 +87,13 @@ def sections(lines, path=""):
 def source_question(req):
     """A source-navigation intent vetoes docs; weak kinds can still ask about code."""
     kind = req.get("kind")
-    if kind in ("lookup", "tests", "impact", None):
+    if kind in ("tests", "impact", None):
         return True
     if kind in ("overview", "config"):
         return False
-    return bool(re.search(r"\b(?:constants?|callers?|callees?)\b|\b[a-z][a-z0-9]*(?:_[a-z0-9]+)+\b",
+    if kind == "lookup" and not re.search(r"\b(?:how|why|what (?:happens|stops|prevents))\b", req["prompt"], re.I):
+        return True
+    return bool(re.search(r"\b(?:constants?|callers?|callees?)\b|\b_*[a-z][a-z0-9]*(?:_[a-z0-9]+)+\b",
                           req["prompt"], re.I))
 
 
@@ -119,26 +147,15 @@ def main():
     tracked = subprocess.run(["git", "-C", root, "ls-files", "-z", "--", "*.md", "*.mdx", "*.rst"], capture_output=True,
                              text=True, timeout=10).stdout.split("\0")
     paths = sorted(p for p in tracked if p and not SKIP.search(p) and (p.count("/") <= 2))[:MAX_FILES]
-    docs = []   # (path, start, end, title, words of the heading and its first paragraph)
+    docs = []   # (path, start, end, title, counts of the question's words, number of words)
     for path in paths:
         lines = regular_lines(Path(root) / path, MAX_BYTES)
         if lines is None:
             continue
         for start, end, title in sections(lines, path):
-            head = " ".join([title] + [l for l in lines[start:start + 12] if l.strip()][:4])
-            docs.append((path, start, end, title, words(head)))
-    # A word that heads most sections (the project's own name) says little: weigh by how few sections carry it.
-    df = {}
-    for *_, ws in docs:
-        for w in ws:
-            df[w] = df.get(w, 0) + 1
-    weight = {w: math.log((len(docs) + 1) / df[w]) for w in want if w in df}
-    found = []
-    for path, start, end, title, ws in docs:
-        hits = want & ws
-        if len(hits) >= MIN_WORDS:
-            score = sum(weight[w] for w in hits)
-            found.append((-round(score, 3), path, start, end, title))
+            text = [w for part in [title] * TITLE_WEIGHT + lines[start:end] for w in word_list(part)]
+            docs.append((path, start, end, title, Counter(w for w in text if w in want), len(text)))
+    found = [(-score, *doc[:4]) for score, doc in ranked(want, docs)]
     found.sort()
     shown = 0
     held = quoted_lines(req.get("brief", ""))

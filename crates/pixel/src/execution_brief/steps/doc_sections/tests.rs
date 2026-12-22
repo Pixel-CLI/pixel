@@ -257,6 +257,54 @@ fn the_two_best_sections_are_quoted_by_score_then_path() {
 }
 
 #[test]
+fn a_section_that_answers_far_below_its_heading_wins_over_a_heading_that_echoes_the_question() {
+    // The answer sits past the first paragraph, under a heading that shares no
+    // word with the question; the other heading shares two and answers nothing.
+    let filler = "Unrelated prose about something else entirely.\n\n".repeat(12);
+    let answer = format!(
+        "# Request path\n\n{filler}An answer over the output cap is cut: the limit bounds what floods the context.\n"
+    );
+    let files = [
+        ("docs/a.md", "# Context and agents\n\nWhy agents like context.\n"),
+        ("docs/z.md", answer.as_str()),
+    ];
+    let text = output("how does the output limit stop a cap flooding the context", &files, Some("flow"), "");
+    assert!(
+        headers(&text)[0].ends_with("— Request path (documentation section)"),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_section_that_carries_a_small_share_of_the_question_is_left_out() {
+    let files = [
+        ("docs/a.md", "# Loading\n\nparallel loading\n"),
+        ("docs/b.md", "# Other\n\nnothing here\n"),
+    ];
+    let few = "how does parallel loading order kernel images, drivers, firmware, symbols, tables and queues";
+    assert_eq!(output(few, &files, Some("flow"), ""), "");
+    assert_ne!(output("how does parallel loading work", &files, Some("flow"), ""), "");
+}
+
+#[test]
+fn a_lookup_gets_documentation_only_when_it_asks_for_an_explanation() {
+    for prompt in [
+        "how do environment variables configure loading",
+        "why are environment variables loading twice",
+        "what happens when environment variables stop loading",
+    ] {
+        assert!(!source_question(Some("lookup"), prompt), "{prompt}");
+    }
+    for prompt in [
+        "where are the environment variables loading",
+        "how does load_config read environment variables",
+        "how many callers load environment variables",
+    ] {
+        assert!(source_question(Some("lookup"), prompt), "{prompt}");
+    }
+}
+
+#[test]
 fn a_rarer_word_outweighs_a_common_one() {
     // `loading` heads every section; `kernel` heads one: that section wins
     // over the one that is first by path.

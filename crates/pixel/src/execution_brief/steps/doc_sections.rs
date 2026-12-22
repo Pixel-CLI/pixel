@@ -1,18 +1,19 @@
 // SPDX-FileCopyrightText: The Pixel contributors
 // SPDX-License-Identifier: MIT
 
-//! `doc-sections`: quote the Markdown and reStructuredText sections whose
-//! heading names an explanatory question's words (issues #906, #1200, #1234).
+//! `doc-sections`: quote the Markdown and reStructuredText sections that
+//! answer an explanatory question (issues #906, #1200, #1234, #1410).
 //!
 //! Ported from `probes/doc-sections/probe`. Source navigation is left to the
-//! code packs: a brief of kind `lookup`, `tests`, `impact` or no kind never
-//! gets documentation, nor does one of another kind than `overview` and
-//! `config` whose prompt names a constant, callers, callees or a snake_case
-//! identifier. Sections are ranked by the question words their heading and
-//! first paragraph carry, each weighed by how few sections carry it; the top
-//! two are quoted (at most 120 lines each), skipping the rows the brief
-//! already quotes, and an excerpt that stops short says where the section
-//! goes on. Read-only and deterministic (score, path, line).
+//! code packs: a brief of kind `tests`, `impact` or no kind never gets
+//! documentation, a `lookup` only when it asks how or why, and no kind but
+//! `overview` and `config` when the prompt names a constant, callers, callees
+//! or a snake_case identifier. Sections are ranked by BM25 over their whole
+//! text, the heading counted three times, and one that carries under
+//! [`MIN_SHARE`] of what the question asks for is left out. The top two are
+//! quoted (at most 120 lines each), skipping the rows the brief already
+//! quotes, and an excerpt that stops short says where the section goes on.
+//! Read-only and deterministic (score, path, line).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::LazyLock;
@@ -26,7 +27,7 @@ use super::{Ctx, Step};
 pub(super) const STEP: Step = Step {
     name: "doc-sections",
     when_kinds: &[],
-    skip_kinds: &["review", "history", "lookup", "tests", "impact"],
+    skip_kinds: &["review", "history", "tests", "impact"],
     when_prompt: None,
     when_gate_closed: false,
     budget_ms: 1200,
@@ -47,6 +48,15 @@ const GENERIC: &[&str] = &[
 const MAX_FILES: usize = 60;
 const MAX_BYTES: u64 = 400_000;
 const MIN_WORDS: usize = 2;
+/// The least share of the question's word weight a quoted section carries. On
+/// the public bench no section under it held an expected line.
+const MIN_SHARE: f64 = 0.25;
+/// How many times the heading counts beside the text below it.
+const TITLE_WEIGHT: usize = 3;
+/// The usual BM25 constants: how fast a repeated word stops counting, and how
+/// much a long section is held back.
+const BM25_K1: f64 = 1.2;
+const BM25_B: f64 = 0.75;
 const SHOWN: usize = 2;
 const WINDOW: usize = 40;
 const BODY_LINES: usize = 80;
@@ -62,6 +72,13 @@ static SOURCE_INTENT: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\b(?:constants?|callers?|callees?)\b|\b_*[a-z][a-z0-9]*(?:_[a-z0-9]+)+\b")
         .expect("the source-intent pattern is a literal")
 });
+/// A lookup that asks for an explanation, not for a place.
+static EXPLAINS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(?:how|why|what (?:happens|stops|prevents))\b")
+        .expect("the explanation pattern is a literal")
+});
+static CASE_CHANGE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"([a-z])([A-Z])").expect("the case-change pattern is a literal"));
 static LETTERS: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"[A-Za-z]{3,}").expect("the word pattern is a literal"));
 static MARKDOWN_HEAD: LazyLock<Regex> =
@@ -79,7 +96,9 @@ struct Section {
     start: usize,
     end: usize,
     title: String,
-    words: BTreeSet<String>,
+    /// How often each word occurs, and how many words there are in all.
+    counts: BTreeMap<String, usize>,
+    length: usize,
 }
 
 fn run(ctx: &Ctx) -> String {
@@ -114,47 +133,33 @@ fn run(ctx: &Ctx) -> String {
         };
         let lines: Vec<String> = splitlines(&text).into_iter().map(ToString::to_string).collect();
         for (start, end, title) in sections(&lines, path) {
-            let body = lines
-                .iter()
-                .skip(start)
-                .take(12)
-                .filter(|line| !line.trim().is_empty())
-                .take(4);
-            let head = std::iter::once(&title).chain(body).cloned().collect::<Vec<_>>().join(" ");
+            let mut length = 0;
+            let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+            let heading = std::iter::repeat_n(&title, TITLE_WEIGHT);
+            for text in heading.chain(&lines[start..end]) {
+                for word in word_list(text) {
+                    if want.contains(&word) {
+                        *counts.entry(word).or_default() += 1;
+                    }
+                    length += 1;
+                }
+            }
             docs.push(Section {
                 file: texts.len(),
                 start,
                 end,
                 title,
-                words: words(&head),
+                counts,
+                length,
             });
         }
         texts.push(lines);
         names.push(path);
     }
-    // A word that heads most sections (the project's own name) says little:
-    // weigh by how few sections carry it.
-    let mut df: BTreeMap<&str, usize> = BTreeMap::new();
-    for doc in &docs {
-        for word in &doc.words {
-            *df.entry(word).or_default() += 1;
-        }
-    }
-    let weight: BTreeMap<&str, f64> = want
-        .iter()
-        .filter_map(|word| {
-            let count = *df.get(word.as_str())?;
-            Some((word.as_str(), ((docs.len() + 1) as f64 / count as f64).ln()))
-        })
+    let mut found: Vec<(f64, &str, &Section)> = ranked(&want, &docs)
+        .into_iter()
+        .map(|(score, doc)| (-score, names[doc.file], doc))
         .collect();
-    let mut found: Vec<(f64, &str, &Section)> = Vec::new();
-    for doc in &docs {
-        let hits: Vec<&String> = want.intersection(&doc.words).collect();
-        if hits.len() >= MIN_WORDS {
-            let score: f64 = hits.iter().map(|word| weight[word.as_str()]).sum();
-            found.push((-rounded(score), names[doc.file], doc));
-        }
-    }
     found.sort_by(|a, b| {
         a.0.partial_cmp(&b.0)
             .unwrap_or(std::cmp::Ordering::Equal)
@@ -197,6 +202,41 @@ fn run(ctx: &Ctx) -> String {
     out
 }
 
+/// The sections that carry [`MIN_WORDS`] words of the question and
+/// [`MIN_SHARE`] of their weight, with their BM25 score.
+fn ranked<'a>(want: &BTreeSet<String>, docs: &'a [Section]) -> Vec<(f64, &'a Section)> {
+    let count = docs.len() as f64;
+    // A word most sections carry (the project's own name) says little.
+    let weight: BTreeMap<&str, f64> = want
+        .iter()
+        .map(|word| {
+            let holders = docs.iter().filter(|doc| doc.counts.contains_key(word)).count() as f64;
+            (word.as_str(), (1.0 + (count - holders + 0.5) / (holders + 0.5)).ln())
+        })
+        .collect();
+    let asked: f64 = weight.values().sum();
+    let average = docs.iter().map(|doc| doc.length).sum::<usize>() as f64 / count.max(1.0);
+    docs.iter()
+        .filter(|doc| doc.counts.len() >= MIN_WORDS)
+        .filter_map(|doc| {
+            let carried: f64 = doc.counts.keys().map(|word| weight[word.as_str()]).sum();
+            if carried < MIN_SHARE * asked {
+                return None;
+            }
+            let held_back = BM25_K1 * (1.0 - BM25_B + BM25_B * doc.length as f64 / average);
+            let score: f64 = doc
+                .counts
+                .iter()
+                .map(|(word, times)| {
+                    let times = *times as f64;
+                    weight[word.as_str()] * times * (BM25_K1 + 1.0) / (times + held_back)
+                })
+                .sum();
+            Some((rounded(score), doc))
+        })
+        .collect()
+}
+
 /// Python's `round(score, 3)`: the nearest value with three decimals.
 fn rounded(score: f64) -> f64 {
     format!("{score:.3}").parse().unwrap_or(score)
@@ -206,16 +246,23 @@ fn rounded(score: f64) -> f64 {
 /// ask about code.
 fn source_question(kind: Option<&str>, prompt: &str) -> bool {
     match kind {
-        None | Some("lookup" | "tests" | "impact") => true,
+        None | Some("tests" | "impact") => true,
         Some("overview" | "config") => false,
+        Some("lookup") => !EXPLAINS.is_match(prompt) || SOURCE_INTENT.is_match(prompt),
         Some(_) => SOURCE_INTENT.is_match(prompt),
     }
 }
 
 /// The stemmed words of three letters or more that are not function words.
 fn words(text: &str) -> BTreeSet<String> {
+    word_list(text).into_iter().collect()
+}
+
+/// [`words`] in order with their repeats; `treeDelta` is two words.
+fn word_list(text: &str) -> Vec<String> {
+    let split = CASE_CHANGE.replace_all(text, "$1 $2");
     LETTERS
-        .find_iter(text)
+        .find_iter(&split)
         .map(|found| found.as_str())
         .filter(|word| {
             let lower = word.to_lowercase();
