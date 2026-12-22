@@ -1,1 +1,0 @@
-**metrics:** a `pixel` command now waits up to 2 s (was 300 ms) for its action-log record to reach disk before exiting, so a loaded machine no longer drops the record that `pixel action-log` and the metrics history read back.
