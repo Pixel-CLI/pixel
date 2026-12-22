@@ -818,7 +818,8 @@ envelope talks to the daemon socket directly.
   source, kept here until pixel-mvp fixes them:
   - Rust test code (`#[test]` functions, `#[cfg(test)]` modules) has no
     symbols in this graph, so its calls are dropped (`pixel graph-shadow`
-    counts them);
+    counts them); `who-calls`, an upstream `impact` and the search hint say so
+    on a Rust symbol (`callers_not_indexed`) with the search that lists them;
   - a local typed only by what a function returns is not followed beyond
     `T::f(…)?`, `.unwrap()` and `.expect(…)` on std's `Result` or `Option`
     of `T`: such method calls stay unresolved, counted in the lower bound;

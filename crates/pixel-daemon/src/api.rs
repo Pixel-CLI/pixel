@@ -3409,6 +3409,9 @@ impl Service {
             "truncated": has_more,
             "envelope": envelope,
         });
+        if role != "callees" {
+            note_unindexed_callers(&mut out, &sym.uid);
+        }
         merge_build_info(&mut out, built);
         Ok(out)
     }
@@ -6371,6 +6374,30 @@ fn graph_build_outcome(built: Option<&Value>, elapsed_ms: u64) -> (Value, Value)
     (json!({"mode": "full", "reason": info["reason"]}), phases)
 }
 
+/// Say, on an answer about the callers of a Rust symbol, that the ones in test
+/// code are not in it: the graph holds no symbol for `#[test]` functions and
+/// `#[cfg(test)]` modules, so `total_edges` counts none of them and nothing
+/// else in the answer says so. Carries the search that finds them.
+fn note_unindexed_callers(out: &mut Value, uid: &str) {
+    let mut parts = uid.split('#');
+    let (Some(path), Some(qualified)) = (parts.next(), parts.next()) else {
+        return;
+    };
+    if !path.ends_with(".rs") {
+        return;
+    }
+    let name = qualified.rsplit("::").next().unwrap_or(qualified);
+    if let Some(obj) = out.as_object_mut() {
+        obj.insert(
+            "callers_not_indexed".into(),
+            json!(format!(
+                "callers in Rust test code (#[test], #[cfg(test)]) are not in the graph; \
+                 list them with: pixel search-content -F '{name}('"
+            )),
+        );
+    }
+}
+
 fn merge_build_info(out: &mut Value, built: Option<Value>) {
     if let (Some(info), Some(obj)) = (built, out.as_object_mut()) {
         obj.insert("graph_build".into(), info);
@@ -6569,9 +6596,13 @@ mod bridge {
         };
         // The previous 50-per-depth (150 total) could hit ~75KB+ with
         // process lists, more than an agent needs from an impact scan.
-        impact(store, uid, dir, depth, super::IMPACT_LIMIT_PER_DEPTH)
+        let mut out = impact(store, uid, dir, depth, super::IMPACT_LIMIT_PER_DEPTH)
             .map(to_val)
-            .map_err(es)
+            .map_err(es)?;
+        if direction != "downstream" {
+            super::note_unindexed_callers(&mut out, uid);
+        }
+        Ok(out)
     }
 
     pub fn trace(store: &GraphStore, from_uid: &str, to_uid: &str) -> Result<Value, String> {
@@ -8895,6 +8926,53 @@ mod tests {
         let in_process = impact_on_graph(&store, "ActionLog::finish", "upstream", Some(2)).unwrap();
         assert_eq!(in_process["target"], action_log);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rust_callers_should_say_that_test_code_is_not_listed_and_others_should_not() {
+        let (_scratch, root) = tmpdir("rust-test-callers");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/lib.rs"),
+            "pub struct Log;\nimpl Log {\n    pub fn finish(&self) {}\n}\n\
+             pub fn ship(log: &Log) { log.finish(); }\n\
+             #[cfg(test)]\nmod tests {\n    #[test]\n    fn closes() { super::Log.finish(); }\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("a.ts"),
+            "export function load() {}\nexport function go() { load(); }\n",
+        )
+        .unwrap();
+        git(&root, &["init", "-q"]);
+        git(&root, &["add", "."]);
+        git(&root, &["commit", "-qm", "fixture"]);
+        let mut svc = Service::open(&root).unwrap();
+
+        let callers = svc.op_uses("Log::finish", "callers", None).unwrap();
+        assert_eq!(callers["total_edges"], 1, "the test caller is not counted");
+        let note = callers["callers_not_indexed"].as_str().unwrap();
+        assert!(note.contains("Rust test code"), "{note}");
+        assert!(
+            note.ends_with("pixel search-content -F 'finish('"),
+            "the search must name the function, not its type: {note}"
+        );
+        let upstream = svc.op_impact("Log::finish", "upstream", Some(1)).unwrap();
+        assert_eq!(upstream["callers_not_indexed"], note);
+
+        for complete in [
+            svc.op_uses("ship", "callees", None).unwrap(),
+            svc.op_impact("ship", "downstream", Some(1)).unwrap(),
+            svc.op_uses("load", "callers", None).unwrap(),
+            svc.op_impact("load", "upstream", Some(1)).unwrap(),
+        ] {
+            assert!(complete.get("callers_not_indexed").is_none(), "{complete}");
+        }
     }
 
     #[test]

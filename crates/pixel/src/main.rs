@@ -5175,6 +5175,9 @@ fn run_command(
                         }
                     }
                 }
+                if let Some(note) = d.get("callers_not_indexed").and_then(Value::as_str) {
+                    output.push_str(&format!("note: {note}\n"));
+                }
                 envelope_note(d);
                 Some(output)
             })?;
