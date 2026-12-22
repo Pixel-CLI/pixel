@@ -30,7 +30,7 @@ another process's output) is not, that is an error to return.
 
 ## Checklist for every Rust edit
 
-Run through it before `cargo clippy`; each line names the rule to grep.
+Run through it before publishing; each line names the rule to grep.
 
 **Errors and panics**
 - A detected programming bug (broken invariant, impossible state) is a

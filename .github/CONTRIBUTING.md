@@ -514,13 +514,9 @@ Pixel is dogfooded on itself. When an agent works in this repository:
   a finding against the code before acting on it, and refute it with the code
   when it is wrong.
 - Use `pixel review-changes` to inspect the working tree and `pixel commit` to
-  commit. The guard hook (`crates/pixel/src/guard.rs`) names a pixel
-  alternative for destructive or substitutable git commands (`reset --hard`,
-  `checkout <ref> -- <path>`, `clean -f`, `push --force`, `add`/`commit`/
-  `push`, ...) and denies the data-losing shapes. Follow the alternative it
-  names rather than retrying the raw command.
+  commit (both come from the `pixel-git` plugin).
 - Before editing a function, read its tests: the nightly campaign judges every
-  function the diff touches, tested or not. [AGENTS.md](../AGENTS.md) lists the
+  function the diff touches, tested or not. [`mutation-gate.md`](../.agents/rules/mutation-gate.md) lists the
   idioms that make the first run clean (bounded loops, seams over skips,
   edge cases on comparisons, operator-free constants).
 - When local diagnosis needs the installed CLI or the user requests deployment,
@@ -583,7 +579,7 @@ work that must not ship yet. Even then the fix's pull request targets
 `main`; a maintainer then cherry-picks the merged fix into a
 maintenance-release pull request that targets a `release/x.y` branch cut
 from the line's last tag, and tags the patch on its merge (the `release`
-skill, "Patch release while `main` is not releasable").
+skill's `references/maintenance-release.md`).
 
 ```bash
 git fetch upstream main               # or origin, if you are not on a fork
@@ -672,7 +668,7 @@ only when both are done.
 
 **What the reviewer checks.**
 
-- **It is worth having**: one concern, tied to its task (`Task <n>`), and
+- **It is worth having**: one concern, tied to its issue (`Closes #<n>`), and
   the change is the smallest that does the job.
 - **It is correct**: the code does what the body says, including the
   failure paths, and the tests prove it: each new behaviour has a test that
@@ -909,7 +905,8 @@ the PR title and expect a slower review.
 
 ## Things that will get a PR sent back
 
-- Gates not run, or results not pasted in the PR.
+- Required CI checks not green on the current head, or an Evidence section
+  that does not say what ran and what did not.
 - A CodeRabbit finding left unanswered, or resolved without a reply saying
   what was fixed or why it does not apply.
 - A new op without an `epistemics`/`snapshot` envelope or without a CLI

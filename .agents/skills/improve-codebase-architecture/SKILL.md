@@ -62,7 +62,7 @@ pixel list-areas . --json         # functional clusters from the code graph
 ```
 
 On 2026-10-03, the 30-day churn top four (`crates/pixel/src/main.rs`,
-`pixel-daemon/src/api.rs`, `pixel-install/src/doctor.rs`,
+`pixel-daemon/src/api.rs`, `pixel-setup/src/doctor.rs`,
 `pixel/src/guard.rs`) were also four of the five largest files in
 `pixel audit`. Files that are both hot and big are where to look first; if
 churn is scattered, widen the window.

@@ -1,6 +1,13 @@
+---
+paths:
+  - "crates/**/*.rs"
+  - ".cargo/mutants.toml"
+  - ".config/nextest.toml"
+---
+
 # Long Test Campaigns
 
-Always loaded: how to run the long gates without losing an afternoon.
+Loaded when a Rust source or a test-runner config is in play: how to run the long gates without losing an afternoon.
 
 - **Local campaigns are optional.** Use a focused local test when it helps
   diagnosis; full suites are CI's responsibility before merge. For a chosen

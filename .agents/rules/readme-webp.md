@@ -1,3 +1,9 @@
+---
+paths:
+  - "docs/examples/*.webp"
+  - "docs/motion/**"
+---
+
 # README animated WebP — the "perfect" recipe
 
 The README embeds `docs/examples/<name>.webp` (GitHub renders animated images

@@ -88,7 +88,7 @@ reviews:
           closures that only call a method, items before statements.
         - A new or renamed op or command must keep ARCHITECTURE.md's
           `## Command surface` table, `pixel --help` and
-          `crates/pixel-install/assets/pixel-agent-prompt.md` in agreement,
+          `crates/pixel-setup/assets/pixel-agent-prompt.md` in agreement,
           and carry an `epistemics`/`snapshot` envelope plus a CLI contract
           test under `crates/pixel/tests/cli/`.
     - path: "crates/**/tests/**/*.rs"
@@ -122,7 +122,7 @@ reviews:
         the diff starts from. Check the language rule too (Rust `use`: scope,
         shadowing, alias, groups, globs): an Exact edge is only granted when
         exactly one definition is proven.
-    - path: "crates/pixel-install/**"
+    - path: "crates/pixel-setup/**"
       instructions: |
         `.agents/rules/install-layouts.md`: the repository may be `$HOME`
         (repo-local and global files coincide), a foreign config is not a
@@ -183,7 +183,7 @@ reviews:
         the globs match the files the text talks about, that a new rule is
         listed in AGENTS.md's table, and that a rule is not duplicated into
         a tool-specific directory.
-    - path: "crates/pixel-install/assets/**"
+    - path: "crates/pixel-setup/assets/**"
       instructions: |
         This is the agent prompt installed into user repositories. Every
         command it names must exist in `pixel --help` and in ARCHITECTURE.md's
@@ -362,7 +362,9 @@ knowledge_base:
       - files: ".agents/rules/graph-resolver.md"
         applyTo: "crates/pixel-graph/**"
       - files: ".agents/rules/install-layouts.md"
-        applyTo: "crates/pixel-install/**"
+        applyTo: "crates/pixel-setup/**"
+      - files: ".agents/rules/test-campaigns.md"
+        applyTo: "crates/**/*.rs"
       # These rules are always-on in AGENTS.md's table.
-      - files: ".agents/rules/test-campaigns.md,.agents/rules/release.md,.agents/rules/measuring.md,.agents/rules/change-propagation.md,.agents/rules/architecture-doc.md"
+      - files: ".agents/rules/release.md,.agents/rules/measuring.md,.agents/rules/change-propagation.md,.agents/rules/architecture-doc.md"
         applyTo: "**"

@@ -9,7 +9,7 @@ description: Cut a pixel release end to end — pick the version, prepare the re
 default, and a release is a tag on it. The one exception is a patch that
 cannot wait for `main` to be releasable: the fix still merges into `main`,
 then a maintenance-release pull request targets a `release/x.y` branch cut
-from the line's last tag (see "Patch release while `main` is not releasable").
+from the line's last tag (see [maintenance-release.md](references/maintenance-release.md)).
 
 The tag is the release. Pushing `vX.Y.Z` runs `.github/workflows/release.yml`,
 and its `verify` job gates publication; ordinary CI does not run on tags.
@@ -21,7 +21,7 @@ The dependency graph is `verify` → `fuzz` → `assets` → `release`, then
 | `verify` | `check-release $GITHUB_REF` (CLI version, every workspace member in Cargo.lock, released heading and empty Unreleased), `cargo deny check`, then locked workspace tests | nothing built or published |
 | `fuzz` | `fuzz.yml` called with 120 s per target: every cargo-fuzz target on nightly, `cargo deny` on `fuzz/` first | a crash or a target that ran nothing: nothing built; the reproducer is the run's `fuzz-artifacts-*` artifact |
 | `assets` | calls `release-build.yml`: three target builds (musl x86_64/aarch64 with model2vec only, native Apple arm64), checksums and feature-specific CycloneDX SBOMs; `attest` makes formulas and Linux bottles, signs archives/bottles/install.sh/SBOMs, stages the provenance bundle | nothing published |
-| `release` | publishes the staged assets with the tag's changelog section, then updates `LivioGama/homebrew-tap` using `HOMEBREW_TAP_TOKEN` | publication may already be immutable; classify in Recovery |
+| `release` | publishes the staged assets with the tag's changelog section, then updates `LivioGama/homebrew-tap` using `HOMEBREW_TAP_TOKEN` | publication may already be immutable; classify in [recovery.md](references/recovery.md) |
 | `smoke` (×3, `fail-fast: false`) | verifies provenance, runs the downloaded asset and one-liner in an empty HOME; checks macOS tap install/test and Linux bottle pouring when available; version and commit must match the tag | already published; distinguish code failure from infrastructure |
 | `virustotal` | submits the three archives and appends report links to the notes when `VT_API_KEY` exists | already published; missing key is a notice, not a scan pass |
 
@@ -78,7 +78,7 @@ missing or contradicts itself:
 - a PR check is red or cancelled, or a review left an actionable comment;
 - the merge commit is not on `main`, is not the prepare PR's, or its push
   CI is red;
-- any failed Release run: classify it (Recovery), and ask before anything
+- any failed Release run: classify it ([recovery.md](references/recovery.md)), and ask before anything
   beyond one `gh run rerun --failed` for an **infra** failure.
 
 Whatever the path, these always wait for their own go, even inside a release
@@ -163,8 +163,8 @@ gh secret list | grep HOMEBREW_TAP_TOKEN
   `CARGO_INCREMENTAL=0` keeps a one-off gate run from growing the cache.
 - Without `HOMEBREW_TAP_TOKEN` the tap is not updated (a warning, not a
   failure).
-- `main` holds work that must not ship yet? Stop and read "Patch release while
-  `main` is not releasable" below.
+- `main` holds work that must not ship yet? Stop and read
+  [maintenance-release.md](references/maintenance-release.md).
 
 ## 2. Pick the version
 
@@ -458,45 +458,13 @@ Release vx.y.z: published and verified | NOT verified
 Caveats: <anything not checked, and why>
 ```
 
-## Recovery
+## When the happy path does not apply
 
-Classify the failure before touching anything, from the failed step's log
-(`gh run view <run-id> --log-failed`), and write it into the record:
+Read the reference before acting:
 
-| Class | Looks like | Retry? |
-| --- | --- | --- |
-| **infra** | runner lost, network or registry timeout, GitHub 5xx, rate limit | `gh run rerun <run-id> --failed` once; a second identical failure is not infra |
-| **tooling** | an action or `cross` image broke, an expired `HOMEBREW_TAP_TOKEN`, a toolchain change | a rerun cannot help: it replays the workflow file and commit of the tag. Fix on `main`, then re-tag (unpublished) or next patch (published) |
-| **code** | `check-release` or a test fails, a target does not compile or link | fix on `main` through a PR, then re-tag (unpublished) or next patch (published) |
-
-Then by how far the run got:
-
-| Where it failed | State | Do |
-| --- | --- | --- |
-| `verify`, `fuzz` or `assets` | tag pushed, nothing published | with the user's go, delete the tag (`git push origin :refs/tags/vx.y.z && git tag -d vx.y.z`; the tag ruleset lets only an Admin do it) and re-tag the fixed commit. No release exists, so reusing the version is safe. A musl failure should have shown on `main`'s `Cross-build`: find out why it was green. |
-| `release`, before or during "Upload release assets" | nothing published (the action uploads into a draft and publishes last; a leftover draft is reused by a rerun) | as above, or a rerun for infra |
-| `release`, tap steps only | GitHub release published and immutable, tap stale | do not rerun the job: it replays "Upload release assets", which an immutable release refuses. Copy the `pixel.rb` release asset into `Formula/pixel.rb` of `LivioGama/homebrew-tap` by hand, commit `pixel x.y.z`. |
-| `smoke`, install.sh only | binaries fine, the published script is broken | the script ships with the release and cannot be replaced: fix it on `main` through a PR and release the next patch |
-| `smoke`, asset or brew, infra | unknown | `gh run rerun <run-id> --failed` reruns only the failed `smoke` jobs |
-| `smoke`, asset or brew, code (wrong version or commit, crash, `brew test` fails) — or any later report of a bad binary | users may have it | never move the tag: fix on `main`, release `x.y.z+1`, say in its changelog what was wrong with `x.y.z`. |
-
-## Patch release while `main` is not releasable
-
-An urgent fix normally needs nothing special: merge it into `main` and cut
-the next patch with steps 1 to 5. Only when `main` holds work that must not
-ship yet:
-
-1. Merge the fix into `main` first, as any PR.
-2. Record the target base SHA before cherry-picking; the final prepare head
-   includes both the backport and release metadata. Use `--maintenance` in
-   both candidate guards, and require full CI instead of a prepare-only skip.
-   Push `release/x.y` from `vx.y.<last>` if the line has none yet
-   (`git push origin vx.y.<last>^{commit}:refs/heads/release/x.y`). On a
-   `release-x.y.z` branch from `origin/release/x.y`,
-   `git cherry-pick -x <fix merge sha>` (`-m 1` for a merge commit), add its
-   `.github/changelog.d/<slug>.<section>.md` fragment, then `prepare.sh x.y.z` and the
-   gates as in step 3; PR into `release/x.y`.
-3. Tag that PR's merge commit (step 4) and verify (step 5). `smoke` notices
-   install.sh as not checked when a newer line is already the latest release.
-4. On `main`, a follow-up PR adds the `## [x.y.z] - DATE` section with that
-   entry, so the changelog on `main` records every release.
+| Situation | Reference |
+| --- | --- |
+| a failed Release run, or a bad published binary | [recovery.md](references/recovery.md) |
+| `main` holds work that must not ship yet | [maintenance-release.md](references/maintenance-release.md) |
+| the change fixes an advisory | [security-release.md](references/security-release.md) |
+| a PR is blocked on a missing `/language:rust` CodeQL configuration | [missing-rust-codeql.md](references/missing-rust-codeql.md) |
