@@ -59,6 +59,7 @@ macro_rules! register_post {
 }
 
 register!(
+    caller_coverage,
     cand_j_chain,
     test_bodies,
     workspace_overview,

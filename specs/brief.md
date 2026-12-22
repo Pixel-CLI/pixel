@@ -58,6 +58,28 @@ would displace a site, the brief keeps just the complete list. When the target i
 match or the full list exceeds the budget, the usual retrieval path remains
 available. General exploration steps leave compact location answers alone.
 
+A compact definition reports that the lookup found one indexed match and
+checked the numbered declaration line. This describes the index lookup,
+not repository-wide uniqueness. A file-scoped caller search is labelled
+complete only after the syntax and roster checks below succeed.
+
+For a named Python or Rust file, caller coverage compares every exact
+graph site against syntax. It checks bare Python calls and Rust calls
+spelled with the requested identifier or qualified path, including generic
+calls. Matching lists show target occurrences, enclosing declarations and
+ordered call pairs. This does not resolve aliases, expand macros or infer
+runtime dispatch.
+
+Without a named file, the step checks tracked files of the roster's language
+(up to 512 files, 500 KB per file and 8 MB total). It parses files containing
+the target spelling and compares call lines, source text, enclosing names
+and multiplicity with the roster. A matching summary retains graph confidence
+labels and quotes the numbered opening line of each non-test enclosing
+function once, subject to the source line and block budgets. Same-line
+calls already carry that source in the roster. Python test counts use test/ or tests/ directories and test_*.py or
+*_test.py filenames. Unreadable input, parse errors in matching files,
+disagreement or budget exhaustion leave the original roster unchanged.
+
 When a caller question names a nested function, its enclosing function and one
 source file (which may be quoted), the brief gives the declaration and exact indexed call sites as
 `path:line`. It marks omitted sites when the list reaches the output limit.

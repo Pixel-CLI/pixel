@@ -1745,6 +1745,7 @@ fn location_pack(
         let line = evidence.line_at(&hit.path, hit.start_line, deadline).ok()?;
         region_pack::classify_definition(&line, name)?;
         return region_pack::Pack::location(
+            "Local declaration lookup complete. One indexed match, checked against the numbered source line.",
             format!("{}:{} — {name} declaration", hit.path, hit.start_line),
             vec![format!("{}| {}", hit.start_line, clean(&line))],
             limit,
@@ -10429,6 +10430,10 @@ mod tests {
         assert!(location_pack("Where is handleError defined?", &repo, deadline, limit).is_none());
         let text = pack.text();
         assert!(text.contains("src/ui.ts:1"), "{text}");
+        assert!(
+            text.contains("One indexed match, checked against the numbered source line."),
+            "{text}"
+        );
         assert!(text.contains("1| export function handleError"), "{text}");
         assert!(
             !text.contains("boom"),
@@ -10468,6 +10473,10 @@ mod tests {
             limit,
         )
         .unwrap();
+        assert!(
+            !pack.text().contains("lookup complete"),
+            "graph candidates alone are not verified declarations"
+        );
         assert!(pack.text().contains("direct call sites of _read_config"));
         assert!(pack.text().contains("src/worker_pool.py:89 _run [exact]"));
         assert!(!pack.text().contains("test_load"));

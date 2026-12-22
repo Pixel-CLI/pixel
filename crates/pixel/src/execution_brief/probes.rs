@@ -149,7 +149,13 @@ fn apply_staged<'a>(
             .iter()
             .copied()
             .filter(|step| {
-                stage.explore && step.applies(stage.kind, stage.prompt, stage.gate_closed)
+                // Compact callers permit only their file-level cross-check.
+                let eligible = if step.name == "caller-coverage" {
+                    !stage.explore && brief.starts_with("[PIXEL:BRIEF]\nregion pack — source locations\n### direct call sites of ")
+                } else {
+                    stage.explore
+                };
+                eligible && step.applies(stage.kind, stage.prompt, stage.gate_closed)
             })
             .filter(|step| !disabled.iter().any(|name| name == step.name))
             .collect()
@@ -228,6 +234,10 @@ fn apply_staged<'a>(
     let outputs: Vec<(String, ProbeMode, String)> = results
         .into_iter()
         .filter_map(|(name, mode, (stdout, _))| stdout.map(|out| (name, mode, out)))
+        // Never exchange a complete roster for a truncated cross-check.
+        .filter(|(name, _, text)| {
+            name != "caller-coverage" || text.len() + input.len() <= stage.cap
+        })
         .collect();
     let mut merged = (!outputs.is_empty()).then(|| merge(&input, &outputs, stage.cap));
     // The post stage: each step reads what the stages before it made.
@@ -674,6 +684,123 @@ mod tests {
             );
             assert_eq!(got, case["expected"].as_str().unwrap(), "{}", case["name"]);
         }
+    }
+
+    #[test]
+    fn compact_callers_should_only_replace_the_roster_with_a_complete_syntax_check() {
+        let repo = super::super::steps::testing::repo(&[(
+            "src/work.py",
+            "def outer():\n    async def inner():\n        send()\n        send()\n# send()\n",
+        )]);
+        let home = tempfile::tempdir().unwrap();
+        let host = host(home.path());
+        let mut stage = stage(&host, repo.path(), Some("flow"), 2000);
+        stage.explore = false;
+        stage.prompt = "In src/work.py, which functions directly call send?";
+        let brief = "[PIXEL:BRIEF]\nregion pack — source locations\n### direct call sites of send (graph candidates)\nsrc/work.py:3 outer.inner [exact]\n3|         send()\nsrc/work.py:4 outer.inner [exact]\n4|         send()";
+        let (answer, runs) = super::apply(&stage, brief);
+        assert_eq!(runs.len(), 1);
+        let text = answer.unwrap();
+        assert!(
+            text.contains("Completed local caller search — src/work.py (entire file, 5 lines)"),
+            "{text}"
+        );
+        assert!(text.contains("2:    async def inner()"), "{text}");
+        assert!(text.contains("5:# send()"), "{text}");
+        assert!(text.contains("inner:3,inner:4"), "{text}");
+        assert!(!text.contains("graph candidates"));
+        for changed in [
+            brief.replace("[exact]", "[probable]"),
+            brief.replace("outer.inner", "outer"),
+            brief.replace("3|         send()", "3|         send(other)"),
+            brief.split_once("\nsrc/work.py:4").unwrap().0.to_string(),
+        ] {
+            assert!(
+                super::apply(&stage, &changed).0.is_none(),
+                "must retain {changed}"
+            );
+        }
+        stage.cap = brief.len();
+        assert!(
+            super::apply(&stage, brief).0.is_none(),
+            "never truncate the evidence"
+        );
+    }
+
+    #[test]
+    fn rust_callers_should_distinguish_qualified_paths_and_reject_incomplete_rosters() {
+        let repo = super::super::steps::testing::repo(&[
+            (
+                "src/lib.rs",
+                "fn run() {\n    other::send();\n    net::send::<u8>();\n}\n",
+            ),
+            ("src/more.rs", "fn again() { net::send(); }\n"),
+        ]);
+        let home = tempfile::tempdir().unwrap();
+        let host = host(home.path());
+        let mut stage = stage(&host, repo.path(), Some("flow"), 2000);
+        stage.explore = false;
+        stage.prompt = "In src/lib.rs, which functions call net::send?";
+        let brief = "[PIXEL:BRIEF]\nregion pack — source locations\n### direct call sites of net::send (graph candidates)\nsrc/lib.rs:3 run [exact]\n3|     net::send::<u8>();";
+        let text = super::apply(&stage, brief).0.unwrap();
+        assert!(text.contains("Rust AST verified 1 direct calls, innermost function and call line in source order: run:3"),"{text}");
+        assert!(!text.contains("other::send"));
+        stage.prompt = "Which functions call net::send?";
+        assert!(
+            super::apply(&stage, brief).0.is_none(),
+            "missing the second file"
+        );
+        let all = format!("{brief}\nsrc/more.rs:1 again [exact]\n1| fn again() {{ net::send(); }}");
+        let text = super::apply(&stage, &all).0.unwrap();
+        assert!(
+            text.contains("Rust AST verified 2 direct calls spelled net::send")
+                && text.contains("src/lib.rs:1: fn run() {"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn python_test_counts_should_keep_probable_bindings_and_require_every_site() {
+        let repo = super::super::steps::testing::repo(&[
+            ("src/lib.py", "async def run():\n    send()\n    send()\n"),
+            (
+                "tests/test_lib.py",
+                "def test_run():\n    send(); send()\n# send()\n",
+            ),
+        ]);
+        let home = tempfile::tempdir().unwrap();
+        let host = host(home.path());
+        let mut stage = stage(&host, repo.path(), Some("flow"), 2000);
+        stage.explore = false;
+        stage.prompt = "Who calls send and how many test calls are there?";
+        let brief = "[PIXEL:BRIEF]\nregion pack — source locations\n### direct call sites of send (graph candidates)\nsrc/lib.py:2 run [exact]\n2|     send()";
+        let test = "\ntests/test_lib.py:2 test_run [probable]\n2|     send(); send()";
+        let single = format!("{brief}{test}{test}");
+        let all = format!("{single}\nsrc/lib.py:3 run [exact]\n3|     send()");
+        let text = super::apply(&stage, &all).0.unwrap();
+        assert_eq!(text.matches("src/lib.py:1: async def run():").count(), 1);
+        assert!(!text.contains("def test_run"));
+        std::fs::write(repo.path().join("src/lib.py"), "def run():\n    send()\n").unwrap();
+        let all = single;
+        let text = super::apply(&stage, &all).0.unwrap();
+        assert!(text.contains("src/lib.py:1: def run():"), "{text}");
+        assert!(text.contains("run:2:2"), "{text}");
+        assert_eq!(text.matches("[probable]").count(), 2);
+        for partial in [
+            format!("{brief}{test}"),
+            all.replace("run [exact]", "wrong [exact]"),
+            all.replace("send(); send()", "send()"),
+        ] {
+            assert!(
+                super::apply(&stage, &partial).0.is_none(),
+                "must retain {partial}"
+            );
+        }
+        std::fs::write(repo.path().join("tests/test_lib.py"), "def broken( send()").unwrap();
+        assert!(
+            super::apply(&stage, brief).0.is_none(),
+            "a parse error must not certify zero test calls"
+        );
     }
 
     #[test]
