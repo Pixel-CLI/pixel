@@ -189,6 +189,10 @@ Machine-wide:
   unchanged files and prunes only created empty directories. Edited files stay
   in place with a yellow report step; older installs without a receipt use the
   legacy marker-based removers.
+- `~/.pixel/setup-version`: the version of the last global `pixel setup`
+  (`pixel_setup::version`), written with the receipt and deleted by `pixel
+  setup --remove`. An older Pixel refuses to set up the machine over it
+  without `--allow-downgrade`.
 
 - `~/.pixel/plugins/<name>/`: the user's plugins (`pixel install` copies
   one here; `pixel uninstall` deletes it). `~/.pixel/trusted.toml`: one `[[trusted]]`
@@ -1334,7 +1338,10 @@ Codex hook files, the `<!-- pixel:managed:begin -->` block in Codex's
 at the home and under `~/.claude/` (0.1.0), in OpenCode's `AGENTS.md`
 (through 0.7.1), in zcode's and Pi's `AGENTS.md` (0.1.0) and in Pi's
 `APPEND_SYSTEM.md`. An agent reads such a block in
-every session, and it names commands the binary no longer has. A
+every session, and it names commands the binary no longer has. It also
+names the two prompt files deployed under `~/.local/share/pixel/`, which no
+agent reads, and `install.side-build` flags a `~/.local/bin/pixel-dev` from an
+older `major.minor`. A
 panic in a hook's own work exits 0 as well: `task-event` and `metrics` run
 inside `hook_input::exit_0_after`, which catches the unwind, keeps whatever
 response was already printed and adds nothing, so the panic message goes to

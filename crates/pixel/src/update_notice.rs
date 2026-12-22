@@ -72,27 +72,6 @@ pub(crate) struct State {
     pub notified_at: u64,
 }
 
-/// `major.minor.patch` of a release tag or a crate version, a leading `v`
-/// allowed. A pre-release (`1.0.0-rc.1`) or anything else is `None`: the
-/// notice only ever points at a stable release.
-fn parse_version(text: &str) -> Option<(u64, u64, u64)> {
-    let text = text.strip_prefix('v').unwrap_or(text);
-    let mut parts = text.split('.');
-    let major = parts.next()?.parse().ok()?;
-    let minor = parts.next()?.parse().ok()?;
-    let patch = parts.next()?.parse().ok()?;
-    parts.next().is_none().then_some((major, minor, patch))
-}
-
-/// Whether `latest` is a stable release above `current`. An unparsable
-/// side is never newer: a local `0.6.0-dev` build is left alone.
-fn is_newer(latest: &str, current: &str) -> bool {
-    match (parse_version(latest), parse_version(current)) {
-        (Some(latest), Some(current)) => latest > current,
-        _ => false,
-    }
-}
-
 /// The tag in the URL `releases/latest` redirected to, or `None` when it
 /// landed anywhere else (a repository with no release lands on `/releases`).
 fn tag_from_url(url: &str) -> Option<&str> {
@@ -253,7 +232,9 @@ pub(crate) fn finish(
         .state
         .latest
         .as_deref()
-        .filter(|latest| is_newer(latest, current) && due(check.state.notified_at, now))
+        .filter(|latest| {
+            pixel_setup::version::is_newer(latest, current) && due(check.state.notified_at, now)
+        })
         .and_then(|latest| Some(notice_line(latest, current, &hint()?, color)));
     if notice.is_some() {
         check.state.notified_at = now;
@@ -427,26 +408,6 @@ mod tests {
                 .find(|(k, _)| *k == name)
                 .map(|(_, v)| OsString::from(v))
         }
-    }
-
-    #[test]
-    fn parse_version_should_take_stable_triples_only() {
-        assert_eq!(parse_version("0.5.2"), Some((0, 5, 2)));
-        assert_eq!(parse_version("v12.0.31"), Some((12, 0, 31)));
-        assert_eq!(parse_version("1.0.0-rc.1"), None);
-        assert_eq!(parse_version("1.0"), None);
-        assert_eq!(parse_version("1.0.0.1"), None);
-        assert_eq!(parse_version("vx.1.2"), None);
-    }
-
-    #[test]
-    fn is_newer_should_compare_numerically_and_refuse_unparsable_sides() {
-        assert!(is_newer("v0.10.0", "0.9.9"));
-        assert!(is_newer("v1.0.0", "0.99.99"));
-        assert!(!is_newer("v0.5.2", "0.5.2"));
-        assert!(!is_newer("v0.5.1", "0.5.2"));
-        assert!(!is_newer("v0.6.0-rc.1", "0.5.2"));
-        assert!(!is_newer("v0.6.0", "0.6.0-dev"));
     }
 
     #[test]

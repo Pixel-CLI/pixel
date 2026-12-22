@@ -883,6 +883,9 @@ enum Command {
         /// even in a terminal.
         #[arg(long, conflicts_with_all = ["remove", "print"])]
         yes: bool,
+        /// Set up the machine even when a newer Pixel configured it last.
+        #[arg(long, conflicts_with_all = ["repo", "remove", "print"])]
+        allow_downgrade: bool,
         /// Print the skill the default answers deploy, without prompting or
         /// writing anything.
         #[arg(long, conflicts_with = "remove")]
@@ -986,6 +989,10 @@ enum Command {
         /// as `pixel-dev`, which never shadows or replaces `pixel`.
         #[arg(long, conflicts_with = "install_path")]
         dev: bool,
+        /// Install the build even when it is older than the running pixel.
+        /// Without it, an older build is refused; `--install-path` never is.
+        #[arg(long)]
+        allow_downgrade: bool,
         /// Restart the daemon after upgrade.
         #[arg(long)]
         restart_daemon: bool,
@@ -3639,6 +3646,23 @@ fn upgrade_target_refusal(target: &UpgradeTarget, roots: &[ManagedRoot]) -> Opti
     ))
 }
 
+/// Why `self-update` refuses to put a build of version `built` at `dest`, or
+/// `None` when it is not older than `running`. A build that does not print a
+/// stable version is let through: there is nothing to compare.
+///
+/// A checkout of an old commit builds an old Pixel, whose `setup` writes hooks
+/// and instructions this one retired: on 2026-12-22 a 0.2.6 build installed as
+/// `pixel-dev` by 0.12.8 rewrote Codex's configuration (#1714).
+fn downgrade_refusal(built: Option<&str>, running: &str, dest: &Path) -> Option<String> {
+    let built = built.filter(|built| pixel_setup::version::is_newer(running, built))?;
+    Some(format!(
+        "refusing to install pixel {built} at {}: this pixel is {running}, and an older build can \
+         rewrite your agents' configuration with hooks and instructions {running} no longer uses. \
+         Build from a newer checkout, or pass `--allow-downgrade`.",
+        dest.display()
+    ))
+}
+
 /// `pixel upgrade --dev` destination: a distinct name, so a local build
 /// can be exercised as `pixel-dev` while `pixel` stays the managed one.
 fn dev_install_path(home: &Path) -> PathBuf {
@@ -5698,6 +5722,7 @@ fn run_command(
             json,
             repo,
             yes,
+            allow_downgrade,
             print,
             remove,
             dry_run,
@@ -5709,6 +5734,18 @@ fn run_command(
             if remove {
                 setup_remove(json, dry_run, binary_path)
             } else {
+                // Before the guided questions too: they end in the same writes.
+                if !allow_downgrade
+                    && !print
+                    && repo.is_none()
+                    && let Some(home) = std::env::var_os("HOME")
+                {
+                    pixel_setup::version::refuse_older_setup(
+                        Path::new(&home),
+                        pixel_setup::version::CURRENT,
+                    )
+                    .map_err(|e| e.to_string())?;
+                }
                 let options = setup_cmd::SetupOptions {
                     repo,
                     print,
@@ -5768,6 +5805,7 @@ fn run_command(
             build,
             install_path,
             dev,
+            allow_downgrade,
             restart_daemon,
             repo,
             dry_run,
@@ -5796,6 +5834,7 @@ fn run_command(
                     std::env::var_os("HOMEBREW_CELLAR").as_deref(),
                 ),
             );
+            let explicit = target.explicit;
             let dest = target.path;
             eprintln!("Install path: {} ({})", dest.display(), target.source);
             if dry_run {
@@ -5831,6 +5870,16 @@ fn run_command(
                 .join("pixel");
             if !src.is_file() {
                 return Err(format!("built binary not found at {}", src.display()));
+            }
+            if !explicit
+                && !allow_downgrade
+                && let Some(reason) = downgrade_refusal(
+                    pixel_setup::version::of_binary(&src).as_deref(),
+                    pixel_setup::version::CURRENT,
+                    &dest,
+                )
+            {
+                return Err(reason);
             }
             // 3. Address only this repository; never signal unrelated processes.
             // Use the non-starting client: stopping must not launch a daemon.

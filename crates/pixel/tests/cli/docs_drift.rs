@@ -1221,6 +1221,7 @@ fn agents_data_checks_should_be_exactly_the_agent_checks_of_doctor() {
         "install.rtk-backup",
         "install.legacy-wrappers",
         "install.leftovers",
+        "install.side-build",
     ];
     let data = agents_data();
     let mut named = agents_field(&data, "checks");

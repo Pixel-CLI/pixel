@@ -245,7 +245,8 @@ impl Snapshot {
         if receipt.is_empty() {
             return Ok(());
         }
-        save(home, &receipt)
+        save(home, &receipt)?;
+        crate::version::record(home)
     }
 }
 
@@ -394,6 +395,7 @@ pub(crate) fn remove(
         });
     }
     if !dry_run {
+        crate::version::forget(home)?;
         if retained.is_empty() {
             fs::remove_file(path)?;
         } else {

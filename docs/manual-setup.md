@@ -59,7 +59,9 @@ atomic rename, stops the repo's daemon, and warns when another `pixel`
 earlier on PATH would still shadow it. It refuses a binary that mise or
 Homebrew installed: update those with `mise`/`brew`, try a local build with
 `pixel self-update --dev` (installed as `pixel-dev`), or pass
-`--install-path` to overwrite on purpose.
+`--install-path` to overwrite on purpose. A build older than the running pixel
+is refused too; `--allow-downgrade` installs it anyway. `pixel setup` takes the
+same flag when a newer Pixel configured the machine last.
 
 ## 2. Wire it into your agent
 
@@ -105,7 +107,8 @@ preserved. `pixel setup` no longer cleans up what earlier releases registered
 `post-tool-use` verbs of `run-hook`): delete those entries by hand. `pixel
 doctor` lists them, with the instruction block an earlier release left in
 Codex's `developer_instructions`, a home `CLAUDE.md` or `AGENTS.md`,
-OpenCode's, zcode's or Pi's `AGENTS.md`, or Pi's `APPEND_SYSTEM.md`, under
+OpenCode's, zcode's or Pi's `AGENTS.md`, or Pi's `APPEND_SYSTEM.md`, and the
+prompt files left under `~/.local/share/pixel/`, under
 `install.leftovers`. The binary
 still answers them with exit 0, so a leftover does not block a tool call. Native
 reads need no Pixel retrieval callback.

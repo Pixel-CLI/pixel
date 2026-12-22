@@ -11,7 +11,7 @@ change must not break.
 | Place | Holds | Lifetime |
 |---|---|---|
 | `<repo>/.pixel/` | indexes, graph, history, logs, task ledger, session files | rebuildable, except the task ledger; git-ignored through the clone's `info/exclude` |
-| `~/.pixel/` | `config.yaml` (including stored remote keys), `trusted.toml`, `plugins.toml`, `plugins/`, `setup-receipt.json` | until the user removes it |
+| `~/.pixel/` | `config.yaml` (including stored remote keys), `trusted.toml`, `plugins.toml`, `plugins/`, `setup-receipt.json`, `setup-version` | until the user removes it |
 | `~/.local/share/pixel/`, `~/.local/state/pixel/` | the recall corpus and models, the Pi packages, crash-safety state of guarded git writes | see ARCHITECTURE.md |
 | `$XDG_RUNTIME_DIR` or `~/.cache/pixel/sockets/` | the daemon's socket, pid and lock (`ops.md`) | the daemon's life |
 
