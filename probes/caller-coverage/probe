@@ -1,0 +1,70 @@
+#!/usr/bin/env python3
+# SPDX-FileCopyrightText: The Pixel contributors
+# SPDX-License-Identifier: MIT
+
+"""Reference for the caller-coverage step. Parse source without importing it."""
+
+import ast
+import json
+from pathlib import Path
+import re
+import sys
+
+
+def coverage(request):
+    brief = request["brief"]
+    match = re.match(
+        r"\[PIXEL:BRIEF\]\nregion pack — source locations\n### direct call sites of (\w+) \(graph candidates\)\n"
+        r"([\w./-]+\.py):", brief)
+    if not match:
+        return ""
+    name, file = match.groups()
+    path = Path(file)
+    root = Path(request["repo_root"]).resolve()
+    if file not in request["prompt"] or path.is_absolute() or ".." in path.parts:
+        return ""
+    path = root / path
+    if path.resolve() != path or not path.is_file() or path.stat().st_size > 500_000:
+        return ""
+    source = path.read_text(encoding="utf-8")
+    lines = source.splitlines()
+    show = {i for i, line in enumerate(lines, 1) if name in line}
+    calls = []
+
+    def visit(node, owner=None):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            owner = node
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == name:
+            if owner is None:
+                raise ValueError("outside function")
+            show.add(owner.lineno)
+            calls.append((node.lineno, owner.name))
+        for child in ast.iter_child_nodes(node):
+            visit(child, owner)
+
+    visit(ast.parse(source))
+    calls.sort(key=lambda pair: pair[0])
+    if not calls or len(show) > 40 or any(len(lines[i-1].encode()) > 240 for i in show):
+        return ""
+    actual = brief.splitlines()[3:]
+    for i, owner in calls:
+        if len(actual) < 2 or not re.fullmatch(
+                re.escape(f"{file}:{i} ") + r"(?:\w+\.)*" + re.escape(owner) + r" \[exact\]", actual[0]):
+            return ""
+        if actual[1] != f"{i}| {lines[i-1]}":
+            return ""
+        actual = actual[2:]
+    if actual and not actual[0].startswith("Answer from this context."):
+        return ""
+    result = (f"### Local source search results — {file} (entire file, {len(lines)} lines)\n"
+              f"All occurrences of {name} with enclosing function declarations (line numbers from disk):\n")
+    result += "".join(f"{i}:{lines[i-1]}\n" for i in sorted(show))
+    result += f"Python AST verified {len(calls)} direct calls, innermost function and call line in source order: "
+    result += ",".join(f"{owner}:{i}" for i, owner in calls)
+    return "drop: ^direct call sites of \n" + result if len(result.encode()) <= 3000 else ""
+
+
+try:
+    sys.stdout.write(coverage(json.load(sys.stdin)))
+except (OSError, ValueError, SyntaxError, RecursionError):
+    pass

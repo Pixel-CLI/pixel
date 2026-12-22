@@ -149,7 +149,13 @@ fn apply_staged<'a>(
             .iter()
             .copied()
             .filter(|step| {
-                stage.explore && step.applies(stage.kind, stage.prompt, stage.gate_closed)
+                // Compact callers permit only their file-level cross-check.
+                let eligible = if step.name == "caller-coverage" {
+                    !stage.explore && brief.starts_with("[PIXEL:BRIEF]\nregion pack — source locations\n### direct call sites of ")
+                } else {
+                    stage.explore
+                };
+                eligible && step.applies(stage.kind, stage.prompt, stage.gate_closed)
             })
             .filter(|step| !disabled.iter().any(|name| name == step.name))
             .collect()
@@ -228,6 +234,10 @@ fn apply_staged<'a>(
     let outputs: Vec<(String, ProbeMode, String)> = results
         .into_iter()
         .filter_map(|(name, mode, (stdout, _))| stdout.map(|out| (name, mode, out)))
+        // Never exchange a complete roster for a truncated cross-check.
+        .filter(|(name, _, text)| {
+            name != "caller-coverage" || text.len() + input.len() <= stage.cap
+        })
         .collect();
     let mut merged = (!outputs.is_empty()).then(|| merge(&input, &outputs, stage.cap));
     // The post stage: each step reads what the stages before it made.
@@ -674,6 +684,43 @@ mod tests {
             );
             assert_eq!(got, case["expected"].as_str().unwrap(), "{}", case["name"]);
         }
+    }
+
+    #[test]
+    fn compact_callers_should_only_replace_the_roster_with_a_complete_syntax_check() {
+        let repo = super::super::steps::testing::repo(&[(
+            "src/work.py",
+            "def outer():\n    async def inner():\n        send()\n        send()\n# send()\n",
+        )]);
+        let home = tempfile::tempdir().unwrap();
+        let host = host(home.path());
+        let mut stage = stage(&host, repo.path(), Some("flow"), 2000);
+        stage.explore = false;
+        stage.prompt = "In src/work.py, which functions directly call send?";
+        let brief = "[PIXEL:BRIEF]\nregion pack — source locations\n### direct call sites of send (graph candidates)\nsrc/work.py:3 outer.inner [exact]\n3|         send()\nsrc/work.py:4 outer.inner [exact]\n4|         send()";
+        let (answer, runs) = super::apply(&stage, brief);
+        assert_eq!(runs.len(), 1);
+        let text = answer.unwrap();
+        assert!(text.contains("2:    async def inner()"), "{text}");
+        assert!(text.contains("5:# send()"), "{text}");
+        assert!(text.contains("inner:3,inner:4"), "{text}");
+        assert!(!text.contains("graph candidates"));
+        for changed in [
+            brief.replace("[exact]", "[probable]"),
+            brief.replace("outer.inner", "outer"),
+            brief.replace("3|         send()", "3|         send(other)"),
+            brief.split_once("\nsrc/work.py:4").unwrap().0.to_string(),
+        ] {
+            assert!(
+                super::apply(&stage, &changed).0.is_none(),
+                "must retain {changed}"
+            );
+        }
+        stage.cap = brief.len();
+        assert!(
+            super::apply(&stage, brief).0.is_none(),
+            "never truncate the evidence"
+        );
     }
 
     #[test]

@@ -58,6 +58,14 @@ would displace a site, the brief keeps just the complete list. When the target i
 match or the full list exceeds the budget, the usual retrieval path remains
 available. General exploration steps leave compact location answers alone.
 
+For a named Python file, the caller-coverage step compares the exact
+graph sites with direct calls by name in a full syntax parse. If they
+agree on every call line and innermost function, the brief lists all
+lines containing the name, the enclosing declarations and the call pairs
+in source order. This checks syntax within the file. It cannot establish
+runtime binding or find indirect calls. Partial or ambiguous evidence
+leaves the graph roster unchanged.
+
 When a caller question names a nested function, its enclosing function and one
 source file (which may be quoted), the brief gives the declaration and exact indexed call sites as
 `path:line`. It marks omitted sites when the list reaches the output limit.
