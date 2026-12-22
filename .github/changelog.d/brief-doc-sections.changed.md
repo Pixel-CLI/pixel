@@ -1,0 +1,1 @@
+**brief:** The documentation sections quoted for a question are chosen on their whole text, not on their heading and first paragraph, and a section that carries little of the question is left out. A question that asks how or why gets them even when it names no part of the code (#1410).
