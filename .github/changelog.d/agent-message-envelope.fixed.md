@@ -1,1 +1,0 @@
-**brief:** a subagent's or another Claude session's report no longer starts a brief on the code it names, including when Claude Code wraps it in a `<system-reminder id=…>` tag. `pixel recall` treats such turns as injected, not as the user's.

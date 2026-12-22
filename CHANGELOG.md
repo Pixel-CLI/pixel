@@ -7,6 +7,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.8] - 2026-12-22
+
+**TL;DR** — On a synthetic 100-file Rust diff, `pixel what-changed` took **154 ms instead of 1.91 s** with identical JSON output. The benefit grew with the diff size. On 17 Ruby questions, optional method excerpts saved Codex **12 shell commands** in each of two runs.
+
+### Highlights
+
+- **Fewer lookups with method excerpts.** Try `PIXEL_BRIEF_METHOD_EXCERPT=1` (off by default). Of 62 new code questions, 17 across six Ruby repositories received excerpts. At equal prompt token counts, Codex used **3 instead of 15** shell commands, then **4 instead of 16** with the order reversed. Both versions answered all 17 correctly in each run. The hook uses the existing brief limits and may add context.
+- **Faster change analysis (#1693).** Compared with 0.12.7, median runtime improved by **12.4× for 100 files** and **2.1× for 10 files**, with little change for one file. We ran six alternating pairs per size after warm-up on Apple Silicon without a daemon. The 100-file case eliminated 200 individual `git show` calls and two text conversions.
+- **Less work per prompt (#1687, #1688, #1689).** Pixel skips automatic indexing outside Git and avoids starting an unavailable classifier. In two synthetic briefs, daemon requests fell from 5 to 4 for test lookup and from 19 to 15 for error tracing. Both answers stayed identical.
+- **Clearer diagnostics (#1690, #1691).** Brief feedback distinguishes reading a suggested file from searching it. Pixel retro now includes slow `what-changed` calls and compares them with typical timings by build, route and phase using `slow.py --profile`.
+
+### Added
+- **eval:** The paired agent report shows tokens and recorded cost per full-score answer, including the cost of unsuccessful attempts. ([#1697](https://github.com/Pixel-CLI/pixel/pull/1697))
+- **eval:** Replay captured region packs with a hybrid source excerpt at the same o200k_base token budget, retaining unchanged pairs as controls. ([#1700](https://github.com/Pixel-CLI/pixel/pull/1700))
+- **brief:** Set `PIXEL_BRIEF_METHOD_EXCERPT=1` to try a short Ruby or Rust method at the top of a region pack. The experiment is off by default and needs no plugin installation. ([#1701](https://github.com/Pixel-CLI/pixel/pull/1701))
+- **brief:** The feedback summary counts turns reusing injected paths, native searches and search calls naming injected paths alongside zero-call turns. ([#1690](https://github.com/Pixel-CLI/pixel/pull/1690))
+- **retro:** Pixel retro includes what-changed in slow reads. Use `slow.py --profile` to compare all reads by build, route and phase with separate test mapping measurements. ([#1691](https://github.com/Pixel-CLI/pixel/pull/1691))
+
+### Changed
+- **graph:** `what-changed` and `review-gate` batch base file reads and share them between signature comparison and coverage analysis on large diffs. They skip Git text conversion helpers so line numbers refer to the original files. ([#1693](https://github.com/Pixel-CLI/pixel/pull/1693))
+- **brief:** The brief defers test content searches until named files leave space, and reuses complete daemon pages for error-origin seed lines. ([#1689](https://github.com/Pixel-CLI/pixel/pull/1689))
+
+### Fixed
+- **metrics:** a `pixel` command now waits up to 2 s (was 300 ms) for its action-log record to reach disk before exiting, so a loaded machine no longer drops the record that `pixel action-log` and the metrics history read back. ([#1675](https://github.com/Pixel-CLI/pixel/pull/1675))
+- **brief:** a subagent's or another Claude session's report no longer starts a brief on the code it names, including when Claude Code wraps it in a `<system-reminder id=…>` tag. `pixel recall` treats such turns as injected, not as the user's. ([#1707](https://github.com/Pixel-CLI/pixel/pull/1707))
+- **brief:** caller questions about tests now prefer direct graph call lines and enclosing symbols over tests matching generic prompt words. ([#1699](https://github.com/Pixel-CLI/pixel/pull/1699))
+- **brief:** The search summary counts retrieved regions and text matches separately from definitions, so a nearby passage no longer looks like a resolved symbol. ([#1698](https://github.com/Pixel-CLI/pixel/pull/1698))
+- **brief:** direct definition and caller questions now get compact declaration lines or graph call sites with matching source lines. A named file scopes the caller list instead of competing with the target symbol. ([#1702](https://github.com/Pixel-CLI/pixel/pull/1702))
+- **recall:** `pixel recall ask` now skips a semantic match whose score is NaN: one could hold a top place for good and push the best real matches out. ([#1680](https://github.com/Pixel-CLI/pixel/pull/1680))
+- **brief:** The brief checks the engine selected by `pixel doctor` before launching the intent classifier and logs a credential-free fallback when unavailable. ([#1688](https://github.com/Pixel-CLI/pixel/pull/1688))
+- **brief:** The brief skips automatic preparation outside Git and serializes background attempts per root with a one-minute retry interval. ([#1687](https://github.com/Pixel-CLI/pixel/pull/1687))
+- **index:** A search shard whose posting list carries an id too large for 32 bits is now treated as corrupt (no candidates) instead of naming a file that does not contain the searched text. ([#1670](https://github.com/Pixel-CLI/pixel/pull/1670))
+
 ## [0.12.7] - 2026-12-15
 
 Pixel spends less time scanning files at daemon startup and when you ask which files import a module. Briefs also keep more room for relevant source locations.
