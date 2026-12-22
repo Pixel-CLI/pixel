@@ -559,3 +559,43 @@ fn upgrade_dev_installs_pixel_dev_and_leaves_pixel_alone() {
     assert!(!fixture.0.join("home/.local/bin/pixel").exists());
     assert_eq!(std::fs::read(&installed).unwrap(), b"mise 0.2.4 bytes\n");
 }
+
+/// A checkout of an old commit builds an old Pixel, whose `setup` rewrites the
+/// agents' configuration with what that release used. The refusal comes before
+/// the copy, so the side build already there keeps its bytes.
+#[test]
+fn upgrade_should_refuse_a_build_older_than_the_running_pixel() {
+    use std::os::unix::fs::PermissionsExt;
+    let fixture = Fixture::new("downgrade");
+    let (_, path_var) = mise_install(&fixture);
+    let built = fixture.0.join("target/release/pixel");
+    std::fs::write(&built, "#!/bin/sh\necho 'pixel 0.0.1'\n").unwrap();
+    std::fs::set_permissions(&built, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let side_build = fixture.0.join("home/.local/bin/pixel-dev");
+    std::fs::create_dir_all(side_build.parent().unwrap()).unwrap();
+    std::fs::write(&side_build, "newer side build").unwrap();
+
+    let stderr_of = |extra: &[&str], paths: &[PathBuf]| {
+        let (output, timed_out) = fixture.upgrade_with(extra, paths, Some(Path::new(&path_var)));
+        assert!(!timed_out);
+        assert!(!output.status.success(), "{output:?}");
+        String::from_utf8(output.stderr).unwrap()
+    };
+    let refused = stderr_of(&["--dev"], &[]);
+    assert!(
+        refused.contains("refusing to install pixel 0.0.1"),
+        "{refused}"
+    );
+    assert!(refused.contains("--allow-downgrade"), "{refused}");
+    assert_eq!(std::fs::read(&side_build).unwrap(), b"newer side build");
+
+    // The fixture is a script, so an install that passes the version check
+    // stops at the next one, on the file's format.
+    for passed in [
+        stderr_of(&["--dev", "--allow-downgrade"], &[]),
+        stderr_of(&["--install-path"], &[fixture.0.join("chosen/pixel")]),
+    ] {
+        assert!(!passed.contains("refusing to install pixel"), "{passed}");
+        assert!(passed.contains("is not an executable"), "{passed}");
+    }
+}

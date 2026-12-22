@@ -658,3 +658,33 @@ fn the_agents_md_row_should_write_the_skill_to_agents_skills_and_remove_should_t
         "the managed copy under ~/.agents is removed"
     );
 }
+
+/// An older Pixel would write hooks and instructions the newer one retired, so
+/// it refuses before its first write; the user can still ask for it.
+#[test]
+fn setup_should_refuse_a_home_a_newer_pixel_configured() {
+    let home = Scratch::for_test("setup", "downgrade-home");
+    let repo = Scratch::for_test("setup", "downgrade-repo");
+    fs::create_dir_all(home.join(".pixel")).unwrap();
+    let record = home.join(".pixel/setup-version");
+    fs::write(&record, "999.0.0\n").unwrap();
+
+    let out = run(&home, &repo, &["setup", "--yes"]);
+    assert!(!out.status.success(), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("Pixel 999.0.0 configured this machine"),
+        "{stderr}"
+    );
+    assert!(
+        !home.join(".claude").exists(),
+        "nothing is written on a refusal"
+    );
+    assert_eq!(fs::read_to_string(&record).unwrap(), "999.0.0\n");
+    stdout_of(&run(&home, &repo, &["setup", "--print"]));
+
+    stdout_of(&run(&home, &repo, &["setup", "--yes", "--allow-downgrade"]));
+    assert!(home.join(".claude/settings.json").exists());
+    let version = concat!(env!("CARGO_PKG_VERSION"), "\n");
+    assert_eq!(fs::read_to_string(&record).unwrap(), version);
+}

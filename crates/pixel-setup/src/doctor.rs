@@ -78,6 +78,9 @@ pub const CHECKS: &[CheckSpec] = &[
     // `pixel setup` does not remove what earlier releases wrote (#965): the
     // outcome names each file and entry, and deleting them is the user's edit.
     entry("install.leftovers", None),
+    // Rebuilding needs a checkout and removing is the user's call: the outcome
+    // names both.
+    entry("install.side-build", None),
     // The setup step is interactive and needs the user at a terminal, so
     // the check names it in the message but leaves `--fix` out of it.
     entry("web-search.provider", None),
@@ -536,6 +539,18 @@ pub fn doctor(options: &DoctorOptions) -> Result<DoctorReport> {
         )))
     });
 
+    runner.check_status("install.side-build", || {
+        let side_build = home.join(".local/bin").join(config::PIXEL_DEV_EXECUTABLE);
+        let version = (side_build.is_file() && !config::is_side_build(&exe))
+            .then(|| crate::version::of_binary(&side_build))
+            .flatten();
+        Ok(side_build_check(
+            &side_build,
+            version.as_deref(),
+            crate::version::CURRENT,
+        ))
+    });
+
     // Which web search provider the installed `pixel` resolves to, read
     // straight from the environment and the global config file — never
     // by spawning the binary, which would re-enter it from inside
@@ -955,6 +970,48 @@ enum Remedy {
     Catalogue,
     /// No command: nothing to repair, or another check carries the fix.
     Manual,
+}
+
+/// The verdict over the side build at `path`, whose version is `version` when
+/// it was read: yellow when it is from an older release line (`major.minor`)
+/// than `current`, since its own `setup` would write that line's hooks and
+/// instructions. A patch or more behind within the line is green, or every
+/// release would flag every side build.
+fn side_build_check(
+    path: &Path,
+    version: Option<&str>,
+    current: &str,
+) -> (CheckStatus, DoctorCheckDetail) {
+    let line = |text: &str| crate::version::parse(text).map(|(major, minor, _)| (major, minor));
+    let green = |summary: String| {
+        (
+            CheckStatus::Green,
+            DoctorCheckDetail {
+                summary,
+                detail: None,
+            },
+        )
+    };
+    let Some(version) = version else {
+        return green("no outdated pixel-dev side build".to_owned());
+    };
+    match (line(version), line(current)) {
+        (Some(side), Some(managed)) if side < managed => (
+            CheckStatus::Yellow,
+            DoctorCheckDetail {
+                summary: format!(
+                    "{} is pixel {version}, older than this pixel ({current}): its `setup` would rewrite your agents' configuration with what {version} used — rebuild it with `pixel self-update --dev` from a current checkout, or remove it with `rm {}`",
+                    path.display(),
+                    crate::routing::quoted_executable(path)
+                ),
+                detail: Some(serde_json::json!({
+                    "path": path.display().to_string(),
+                    "version": version,
+                })),
+            },
+        ),
+        _ => green(format!("pixel-dev side build is pixel {version}")),
+    }
 }
 
 /// The verdict over what earlier releases left in the agents' configuration:
@@ -2212,6 +2269,32 @@ mod tests {
         assert!(selected(&[], &ids(&["daemon.health"]), "binary.path"));
     }
 
+    #[test]
+    fn side_build_check_should_flag_an_older_release_line_only() {
+        let path = Path::new("/h/.local/bin/pixel-dev");
+        let judge = |version| super::side_build_check(path, version, "0.12.8");
+        for fine in [
+            None,
+            Some("0.12.8"),
+            Some("0.12.1"),
+            Some("0.13.0"),
+            Some("0.2.6-dev"),
+        ] {
+            assert_eq!(judge(fine).0, CheckStatus::Green, "{fine:?}");
+        }
+        for old in ["0.11.9", "0.2.6"] {
+            let (status, found) = judge(Some(old));
+            assert_eq!(status, CheckStatus::Yellow, "{old}");
+            for part in [old, "0.12.8", "rm '/h/.local/bin/pixel-dev'"] {
+                assert!(found.summary.contains(part), "{}", found.summary);
+            }
+        }
+        assert_eq!(
+            super::side_build_check(path, Some("0.12.8"), "1.0.0").0,
+            CheckStatus::Yellow
+        );
+    }
+
     /// A side build (`pixel-dev`) leaves the home install to the managed
     /// `pixel` with `--skip 'install.*'`: the group must reach every
     /// `install.` check, and nothing else, not even an id that merely starts
@@ -2223,7 +2306,7 @@ mod tests {
             .map(|spec| spec.id)
             .filter(|id| id.starts_with("install."))
             .collect();
-        assert_eq!(home.len(), 6, "the install group as catalogued");
+        assert_eq!(home.len(), 7, "the install group as catalogued");
         let skip = ids(&["install.*"]);
         for spec in CHECKS {
             assert_eq!(

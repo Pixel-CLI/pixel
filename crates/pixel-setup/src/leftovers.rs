@@ -21,6 +21,13 @@ use crate::routing::{self, Provider};
 /// Pi's auto-loaded prompt file, where releases before 0.8 kept their block.
 const PI_APPEND_FILE: &str = "APPEND_SYSTEM.md";
 
+/// Prompt files releases before the native default deployed under the home;
+/// no agent reads them any more.
+const PROMPT_FILES: [&str; 2] = [
+    ".local/share/pixel/agent-prompt.md",
+    ".local/share/pixel/subagent-prompt.md",
+];
+
 /// One thing an earlier release left in `path`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Leftover {
@@ -99,7 +106,7 @@ fn instruction_block(path: PathBuf, reader: Option<&str>) -> Option<Leftover> {
 /// Everything an earlier release left for the agents of `home`: retired
 /// hooks in the Claude, Devin and Codex hook files, the managed instruction
 /// block in Codex's `developer_instructions`, then the same block in each
-/// file of [`instruction_files`]. In that order; empty on a current install.
+/// file of [`instruction_files`], then the [`PROMPT_FILES`]. In that order; empty on a current install.
 pub(crate) fn find(
     home: &Path,
     codex_home: &Path,
@@ -127,6 +134,19 @@ pub(crate) fn find(
         instruction_files(home, opencode_dir, pi_agent_dir)
             .into_iter()
             .filter_map(|(path, reader)| instruction_block(path, reader)),
+    );
+    found.extend(
+        PROMPT_FILES
+            .iter()
+            .map(|file| home.join(file))
+            .filter(|path| path.is_file())
+            .map(|path| Leftover {
+                what: format!(
+                    "a prompt file no agent reads any more, remove it with `rm {}`",
+                    routing::quoted_executable(&path)
+                ),
+                path,
+            }),
     );
     found
 }
@@ -366,6 +386,30 @@ mod tests {
             .unwrap();
         }
         assert_eq!(find_in(home), []);
+    }
+
+    #[test]
+    fn find_should_name_the_retired_prompt_files_with_the_command_that_removes_each() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("it's home");
+        fs::create_dir_all(home.join(".local/share/pixel/prompts")).unwrap();
+        for file in PROMPT_FILES {
+            fs::write(home.join(file), "old prompt\n").unwrap();
+        }
+        let found = find_in(&home);
+        assert_eq!(
+            found.iter().map(|left| &left.path).collect::<Vec<_>>(),
+            [&home.join(PROMPT_FILES[0]), &home.join(PROMPT_FILES[1])]
+        );
+        for left in found {
+            let command = left.what.split('`').nth(1).unwrap();
+            let status = std::process::Command::new("sh")
+                .args(["-c", command])
+                .status()
+                .unwrap();
+            assert!(status.success(), "{command}");
+        }
+        assert_eq!(find_in(&home), []);
     }
 
     #[test]

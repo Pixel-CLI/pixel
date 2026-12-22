@@ -33,6 +33,7 @@ mod routing;
 pub mod setup;
 pub mod skill;
 pub mod uninstall;
+pub mod version;
 
 /// Shared error type for the install/doctor surface.
 #[derive(Debug, Error)]
