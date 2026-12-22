@@ -233,8 +233,14 @@ fn symbol_block(root: &Path, name: &str, deadline: Instant) -> Option<String> {
         },
         deadline,
     );
-    let edges = callers
-        .as_ref()
+    push_callers(&mut block, callers.as_ref());
+    Some(block)
+}
+
+/// The callers a [`Request::Uses`] answer lists, and what it says it leaves
+/// out: the hint tells the agent not to search again for what it shows.
+fn push_callers(block: &mut String, answer: Option<&Value>) {
+    let edges = answer
         .and_then(|data| data.get("edges"))
         .and_then(Value::as_array);
     match edges {
@@ -254,7 +260,12 @@ fn symbol_block(root: &Path, name: &str, deadline: Instant) -> Option<String> {
             }
         }
     }
-    Some(block)
+    if let Some(note) = answer
+        .and_then(|data| data.get("callers_not_indexed"))
+        .and_then(Value::as_str)
+    {
+        let _ = write!(block, "\n  {note}");
+    }
 }
 
 /// `path:start-end` of a graph symbol row.
@@ -383,6 +394,26 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let input = json!({ "command": "rg -n ensureOmniAuth" });
         assert_eq!(for_tool_call(dir.path(), "Bash", &input), None);
+    }
+
+    #[test]
+    fn the_callers_carry_what_the_graph_leaves_out() {
+        let edge = json!({ "symbol": { "name": "ship", "path": "src/a.rs", "start_line": 1, "end_line": 2 }, "site_line": 2 });
+        let mut block = String::new();
+        push_callers(
+            &mut block,
+            Some(&json!({ "edges": [edge], "callers_not_indexed": "tests are not listed" })),
+        );
+        assert_eq!(
+            block,
+            "\n  callers (1):\n  ship src/a.rs:1-2 (call at line 2)\n  tests are not listed"
+        );
+        let mut none = String::new();
+        push_callers(&mut none, Some(&json!({ "edges": [] })));
+        assert_eq!(none, "\n  callers: none in the graph");
+        let mut late = String::new();
+        push_callers(&mut late, None);
+        assert_eq!(late, "\n  callers: not answered in time");
     }
 
     #[test]
