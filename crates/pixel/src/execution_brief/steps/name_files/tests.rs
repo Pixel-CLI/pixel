@@ -217,6 +217,38 @@ fn only_the_first_two_definitions_of_a_compound_are_shown() {
 }
 
 #[test]
+fn a_spelled_name_should_keep_prose_pairs_from_quoting_an_unrelated_definition() {
+    let files = [
+        ("src/a.rs", "pub struct CallSite;\n"),
+        ("src/b.rs", "pub struct FailureResponse;\n"),
+    ];
+    let definitions = |prompt: &str| -> Vec<String> {
+        headers(&ask(&files, prompt, "")).iter().map(ToString::to_string).collect()
+    };
+    let failure = "### src/b.rs:1 — FailureResponse definition (named by the prompt: 'failure response')";
+    let call = "### src/a.rs:1 — CallSite definition (named by the prompt: 'call site')";
+    assert_eq!(definitions("list every call site of `failure_response`"), [failure]);
+    assert_eq!(definitions("list every call site"), [call], "prose still names code");
+    assert!(definitions("what does a call site of `retry_loop` pass").is_empty());
+}
+
+#[test]
+fn a_definition_in_test_code_should_not_be_quoted_nor_hide_the_shipped_one() {
+    let helper = "fn ship() {}\n#[cfg(test)]\nmod tests {\n    fn pixel_command() {}\n}\n";
+    let files = [
+        ("a/tests/support.rs", "pub fn pixel_command() {}\n"),
+        ("a/tests/other.rs", "pub fn pixel_command() {}\n"),
+        ("b/routing.rs", helper),
+        ("c/run.rs", "pub struct PixelCommand;\n"),
+    ];
+    let out = ask(&files, "what stops a pixel command", "");
+    assert_eq!(
+        headers(&out),
+        ["### c/run.rs:1 — PixelCommand definition (named by the prompt: 'pixel command')"]
+    );
+}
+
+#[test]
 fn a_line_carrying_two_spellings_is_credited_to_the_longer_one() {
     let files = [("a.rs", "fn booking_availability(x: AvailabilitySlots) {}\n")];
     let out = ask(&files, "booking availability slots", "");

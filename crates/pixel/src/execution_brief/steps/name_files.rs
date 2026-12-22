@@ -33,8 +33,10 @@ use ignore::WalkBuilder;
 use ignore::gitignore::GitignoreBuilder;
 use ignore::overrides::OverrideBuilder;
 use pixel_plugin::ProbeMode;
+use pixel_proto::query::is_test_path;
 use regex::Regex;
 
+use super::super::answer::in_test_module;
 use super::text::{escape, head, splitlines, stem_ing_es_s, subwords, universal_newlines};
 use super::{Ctx, Step};
 
@@ -102,6 +104,11 @@ static MODULE_REFERENCE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\b(?:mod|use|import|from|require|include)\b|::")
         .expect("the module-reference pattern is a literal")
 });
+/// A name the prompt spells as code: words joined by underscores.
+static SPELLED_NAME: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"[A-Za-z][A-Za-z0-9]*(?:_[A-Za-z0-9]+)+")
+        .expect("the spelled-name pattern is a literal")
+});
 static BRIEF_HEADER: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?m)^### (\S+)").expect("the brief-header pattern is a literal")
 });
@@ -151,25 +158,32 @@ fn run_with_threshold(ctx: &Ctx, large_tree_files: usize) -> String {
         };
         let defs = definitions(ctx, &listing, &pairs, &candidates, &mut misses);
         let misses_owned: HashSet<String> = misses.into_iter().map(str::to_owned).collect();
-        let mut found: Vec<String> = Vec::new();
-        for (index, pair) in pairs.iter().enumerate() {
-            for (path, line) in defs.get(&index).into_iter().flatten().take(2) {
-                found.push(format!(
-                    "### {}:{line} — {} definition (named by the prompt: '{}')",
-                    path.trim_start_matches(['.', '/']),
-                    pair.camel,
-                    pair.kebab.replace('-', " ")
-                ));
-                found.extend(body(ctx, path, line.saturating_sub(3).max(1), DEFINITION_LINES));
-            }
-        }
+        let mut found = definition_blocks(ctx, &pairs, &defs);
         let miss_refs: HashSet<&str> = misses_owned.iter().map(String::as_str).collect();
         found.extend(module_evidence(ctx, &safe, &rows, &candidates, &miss_refs));
         return finish_run(ctx, prompt, &listing, found);
     };
-    let mut found: Vec<String> = Vec::new();
+    let mut found = definition_blocks(ctx, &pairs, &defs);
+    found.extend(module_evidence(ctx, &safe, &rows, &candidates, &misses));
+    finish_run(ctx, prompt, &listing, found)
+}
+
+/// The first two definitions of each pair, quoted. One inside an inline
+/// `#[cfg(test)] mod` is a test's helper, not what the prompt names.
+fn definition_blocks(
+    ctx: &Ctx,
+    pairs: &[Pair],
+    defs: &BTreeMap<usize, Vec<(String, usize)>>,
+) -> Vec<String> {
+    let mut found = Vec::new();
     for (index, pair) in pairs.iter().enumerate() {
-        for (path, line) in defs.get(&index).into_iter().flatten().take(2) {
+        let shipped = defs
+            .get(&index)
+            .into_iter()
+            .flatten()
+            .filter(|(path, line)| !in_inline_tests(ctx, path, *line))
+            .take(2);
+        for (path, line) in shipped {
             found.push(format!(
                 "### {}:{line} — {} definition (named by the prompt: '{}')",
                 path.trim_start_matches(['.', '/']),
@@ -179,8 +193,15 @@ fn run_with_threshold(ctx: &Ctx, large_tree_files: usize) -> String {
             found.extend(body(ctx, path, line.saturating_sub(3).max(1), DEFINITION_LINES));
         }
     }
-    found.extend(module_evidence(ctx, &safe, &rows, &candidates, &misses));
-    finish_run(ctx, prompt, &listing, found)
+    found
+}
+
+fn in_inline_tests(ctx: &Ctx, path: &str, line: usize) -> bool {
+    path.ends_with(".rs")
+        && ctx.read(path, READ_LIMIT).is_some_and(|text| {
+            let lines: Vec<String> = text.lines().map(str::to_owned).collect();
+            in_test_module(&lines, line as u64)
+        })
 }
 
 /// The paths cited in `### <path>...` headers of `brief`.
@@ -351,9 +372,26 @@ fn prompt_stems(prompt: &str) -> BTreeSet<String> {
         .collect()
 }
 
-/// The pairs of adjacent lowercase words of the prompt that can name code.
+/// The pairs of adjacent words of the prompt that can name code. A prompt that
+/// spells a name (`failure_response`) has said what it is about: only the words
+/// of its names pair then, so that "every call site of `failure_response`" does
+/// not quote an unrelated `CallSite`.
 fn compounds(prompt: &str) -> Vec<Pair> {
-    let lower = prompt.to_lowercase();
+    let spelled: Vec<&str> = SPELLED_NAME.find_iter(prompt).map(|name| name.as_str()).collect();
+    if spelled.is_empty() {
+        return adjacent_pairs(prompt);
+    }
+    let mut seen = HashSet::new();
+    spelled
+        .into_iter()
+        .flat_map(adjacent_pairs)
+        .filter(|pair| seen.insert(pair.snake.clone()))
+        .collect()
+}
+
+/// The pairs of adjacent content words of `text`.
+fn adjacent_pairs(text: &str) -> Vec<Pair> {
+    let lower = text.to_lowercase();
     let tokens: Vec<&str> = lower
         .split(|ch: char| !ch.is_ascii_lowercase())
         .filter(|token| !token.is_empty())
@@ -576,6 +614,9 @@ fn collect_definition_rows(
     found: &mut BTreeMap<usize, Vec<(String, usize)>>,
 ) {
     for (path, line_number, line) in rows {
+        if is_test_path(&path) {
+            continue;
+        }
         let carried = ordered
             .iter()
             .zip(word_rxs)
@@ -724,6 +765,7 @@ fn definitions<'a>(
         if ctx.timed_out() {
             return BTreeMap::new();
         }
+        let test_path = is_test_path(path.trim_start_matches(['.', '/']));
         let Some(text) = ctx.read(path, READ_LIMIT) else {
             continue;
         };
@@ -735,7 +777,7 @@ fn definitions<'a>(
             misses.insert(path.as_str());
         }
         // Cheap and a superset: `\s` here also crosses lines.
-        if !line_rx.is_match(text) {
+        if test_path || !line_rx.is_match(text) {
             continue;
         }
         for (number, line) in text.split('\n').enumerate() {

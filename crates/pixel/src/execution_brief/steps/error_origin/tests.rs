@@ -1301,3 +1301,27 @@ fn locate_should_keep_a_match_beyond_the_daemon_line_preview() {
         );
     });
 }
+
+#[test]
+fn the_step_applies_to_a_quoted_message_and_not_to_code_or_an_apostrophe() {
+    for prompt in [
+        "where does \"no files were searched\" come from",
+        "who prints `cannot open the index` at startup",
+        "'the daemon did not answer' is shown, by what",
+    ] {
+        assert!(STEP.applies(None, prompt, false), "{prompt}");
+    }
+    for prompt in [
+        "what is the current value of `CLAUDE_INLINE_CONTEXT_LIMIT` and where is it used",
+        "what stops it flooding an agent's context, and what does a `--json` answer look like",
+        "how does `resolve_daemon_route` pick between `RouteKind` and `Fallback`",
+    ] {
+        assert!(!STEP.applies(None, prompt, false), "{prompt}");
+    }
+}
+
+#[test]
+fn quoted_should_not_read_the_text_between_an_apostrophe_and_a_quote_as_a_message() {
+    assert_eq!(quoted("an agent's context and what a `--json` answer is"), Vec::<String>::new());
+    assert_eq!(quoted("the agent's \"index is locked\" text"), ["index is locked"]);
+}

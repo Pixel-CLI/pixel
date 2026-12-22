@@ -36,7 +36,7 @@ pub(super) const STEP: Step = Step {
     when_kinds: &[],
     skip_kinds: &[],
     when_prompt: Some(
-        r#"['"`‘“][^'"`’”]{12,}['"`’”]|(?i:\b(errors?|exceptions?|messages?|warnings?|alerts?|panics?|text)\b)|(?i:\b(?:404|not[\s-]+found)\b.{0,60}\b(?:page|handler|response|message|text|produced|generated|comes? from|created)\b|\b(?:page|handler|response|message|text)\b.{0,60}\b(?:404|not[\s-]+found)\b)"#,
+        r#"(?:^|[\s(:,])['"`‘“](?:[^\s'"`’”]+\s+){2,}[^\s'"`’”]+['"`’”]|(?i:\b(errors?|exceptions?|messages?|warnings?|alerts?|panics?|text)\b)|(?i:\b(?:404|not[\s-]+found)\b.{0,60}\b(?:page|handler|response|message|text|produced|generated|comes? from|created)\b|\b(?:page|handler|response|message|text)\b.{0,60}\b(?:404|not[\s-]+found)\b)"#,
     ),
     when_gate_closed: false,
     budget_ms: 2000,
@@ -88,7 +88,7 @@ static FN: LazyLock<Regex> = LazyLock::new(|| {
     )
 });
 static QUOTED: LazyLock<Regex> = LazyLock::new(|| {
-    re(&format!(r#"['"`‘“]([^'"`’”]{{{MIN_QUOTE},}})['"`’”]"#))
+    re(&format!(r#"(?:^|[\s(:,])['"`‘“]([^'"`’”]{{{MIN_QUOTE},}})['"`’”]"#))
 });
 static COMMENT: LazyLock<Regex> = LazyLock::new(|| re(r"^\s*(//|#|\*|/\*)"));
 static TEST_MODULE: LazyLock<Regex> = LazyLock::new(|| re(r"^\s*(pub\s+)?mod tests\b"));
@@ -137,6 +137,8 @@ fn prompt_words(prompt: &str) -> Vec<String> {
 }
 
 /// The text between quotes of the question that is long enough to be a message.
+/// The quote opens outside a word: `an agent's context … what does a `--json``
+/// quotes nothing between its apostrophe and its backtick.
 fn quoted(prompt: &str) -> Vec<String> {
     QUOTED
         .captures_iter(prompt)

@@ -388,7 +388,7 @@ def tracked_rg(root, paths, *args):
 
 
 def quoted(prompt):
-    return re.findall(r"""['"`‘“]([^'"`’”]{%d,})['"`’”]""" % MIN_QUOTE, prompt)
+    return re.findall(r"""(?:^|[\s(:,])['"`‘“]([^'"`’”]{%d,})['"`’”]""" % MIN_QUOTE, prompt)
 
 
 STOP = {"what", "where", "which", "that", "this", "with", "from", "does", "how", "the", "and", "are", "they", "them",
