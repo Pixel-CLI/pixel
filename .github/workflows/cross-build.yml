@@ -4,12 +4,12 @@
 name: Cross-build
 
 # The release lanes, built exactly as release-build.yml builds them: musl through
-# cross (--locked, model2vec only) and aarch64-apple-darwin natively. The Test job's `cargo check` of that feature
+# cross (--locked, model2vec only) and aarch64-apple-darwin on an Intel Mac. The Test job's `cargo check` of that feature
 # set runs on glibc and cannot see a dependency that fails to link against
 # musl or a Cargo.lock that --locked rejects, so this is the only job that
 # proves the Linux release feature set links. It runs on every push to main and on the
 # pull requests that can change the outcome; a docs, prompt or script PR
-# skips it. Native macOS runs on main and maintenance release PRs only.
+# skips it. The macOS lane runs on main and maintenance release PRs only.
 # The release workflow's build job builds the same lane again
 # from the tag. No branch rule requires this check today; if one is added,
 # the excluded paths need a twin workflow that reports success.
@@ -57,7 +57,7 @@ jobs:
     name: Cross-build ${{ matrix.target }} (${{ matrix.profile }})
     needs: scope
     if: needs.scope.outputs.release-prepare != 'true'
-    runs-on: ${{ matrix.target == 'aarch64-apple-darwin' && 'macos-15' || 'ubuntu-26.04' }}
+    runs-on: ${{ matrix.target == 'aarch64-apple-darwin' && 'macos-15-intel' || 'ubuntu-26.04' }}
     # A pull request into main builds `dev-release` (release without thin LTO
     # and with 16 codegen units): the lane still has to link against musl
     # with the release feature set and a --locked Cargo.lock, which is what
@@ -83,7 +83,7 @@ jobs:
       matrix:
         profile: ${{ fromJSON(github.event_name == 'push' && '["release", "dev-release"]' || (github.event_name == 'pull_request' && github.base_ref == 'main') && '["dev-release"]' || '["release"]') }}
         # Ordinary and stacked PRs use Linux. Main and maintenance releases
-        # retain the native macOS proof before tagging; no macOS PR cache to warm.
+        # retain the macOS proof before tagging; no macOS PR cache to warm.
         target: ${{ fromJSON((github.event_name == 'push' || startsWith(github.base_ref, 'release/')) && '["x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl", "aarch64-apple-darwin"]' || '["x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl"]') }}
         exclude:
           - target: aarch64-apple-darwin
@@ -191,8 +191,8 @@ jobs:
         run: cross build --profile ${{ matrix.profile }} --locked --no-default-features --features model2vec --target ${{ matrix.target }} -p pixel-cli
 
       # Must match release-build.yml's macOS step exactly, but for the profile:
-      # default features, native.
-      - name: Build (macOS native)
+      # default features, arm64 built on an Intel host.
+      - name: Build (macOS)
         if: runner.os == 'macOS' && steps.dup.outputs.duplicate != 'true'
         run: cargo build --profile ${{ matrix.profile }} --locked --target ${{ matrix.target }} -p pixel-cli
 
@@ -200,7 +200,8 @@ jobs:
       # the only run of the Package step, so a strip tool that is missing, a
       # binary that comes out of the build already stripped, or (macOS) a
       # signature the strip breaks fails here first. The binary runs where
-      # the runner can execute it.
+      # the runner can execute it; an Intel Mac cannot run the arm64 one, so
+      # that lane checks its architecture instead.
       - name: Split symbols and strip (release-build.yml's Package step)
         if: steps.dup.outputs.duplicate != 'true'
         env:
@@ -209,7 +210,8 @@ jobs:
         run: |
           scripts/release/split-symbols.sh "target/$TARGET/$PROFILE/pixel" "$RUNNER_TEMP/pixel.symbols.tar.xz"
           case "$TARGET" in
-            x86_64-unknown-linux-musl|aarch64-apple-darwin) "target/$TARGET/$PROFILE/pixel" --version ;;
+            x86_64-unknown-linux-musl) "target/$TARGET/$PROFILE/pixel" --version ;;
+            aarch64-apple-darwin) test "$(lipo -archs "target/$TARGET/$PROFILE/pixel")" = arm64 ;;
           esac
 
       # A green build records the verdict under

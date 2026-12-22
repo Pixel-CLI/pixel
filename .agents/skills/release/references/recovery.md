@@ -5,7 +5,7 @@ Classify the failure before touching anything, from the failed step's log
 
 | Class | Looks like | Retry? |
 | --- | --- | --- |
-| **infra** | runner lost, network or registry timeout, GitHub 5xx, rate limit | `gh run rerun <run-id> --failed` once; a second identical failure is not infra |
+| **infra** | runner lost, network or registry timeout, GitHub 5xx, rate limit | `gh run rerun <run-id> --failed` once; a second identical failure is not infra. Exception: "not acquired by Runner of type hosted" is retried by `rerun-unassigned.yml`, up to attempt 8; watch it, do not rerun by hand |
 | **tooling** | an action or `cross` image broke, an expired `HOMEBREW_TAP_TOKEN`, a toolchain change | a rerun cannot help: it replays the workflow file and commit of the tag. Fix on `main`, then re-tag (unpublished) or next patch (published) |
 | **code** | `check-release` or a test fails, a target does not compile or link | fix on `main` through a PR, then re-tag (unpublished) or next patch (published) |
 

@@ -44,7 +44,10 @@ jobs:
             os: ubuntu-26.04
             features: --no-default-features --features model2vec
           - target: aarch64-apple-darwin
-            os: macos-15
+            # Intel host, arm64 target: Apple's toolchain builds both, and the
+            # arm64 runners are often unavailable (rerun-unassigned.yml).
+            # release.yml's smoke job runs the binary on Apple silicon.
+            os: macos-15-intel
             features: ""
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -97,7 +100,7 @@ jobs:
         if: runner.os == 'Linux'
         run: cross build --release --locked ${{ matrix.features }} --target ${{ matrix.target }} -p pixel-cli
 
-      - name: Build (macOS native)
+      - name: Build (macOS)
         if: runner.os == 'macOS'
         run: cargo build --release --locked ${{ matrix.features }} --target ${{ matrix.target }} -p pixel-cli
 

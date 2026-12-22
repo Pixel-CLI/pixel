@@ -1054,6 +1054,9 @@ retention remain those described below.
   only first-line closing declarations as data. The issue must be open on
   project 3 and match both repository ID and number. A push changing the
   receiver on main rechecks existing stacks under the same constraints.
+  `rerun-unassigned.yml` also runs from `workflow_run`, with `actions: write`
+  and no other secret: it runs main's script, reads job metadata from the API
+  and can only rerun the failed jobs of the run that triggered it.
   No workflow interpolates `github.event.*` or
   `inputs.*` directly in a `run:` script; workflows default to `contents:
   read`; runs of outside contributors wait for a maintainer's approval;

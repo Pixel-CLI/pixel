@@ -1,0 +1,49 @@
+# SPDX-FileCopyrightText: The Pixel contributors
+# SPDX-License-Identifier: MIT
+
+name: Rerun unassigned jobs
+
+# GitHub's macOS arm64 runners are short at times: a job that gets no machine
+# in about 15 minutes is dropped, and its run turns red without having run
+# anything. On 2026-12-22 half of the macos-15 requests ended that way, and
+# release 0.12.8 stayed unpublished for it. This reruns such a run, up to the
+# limit in scripts/ci/rerun-unassigned.py, and leaves every real failure alone.
+#
+# workflow_run always uses main's copy of this file and of the script, so it
+# also covers a release tag cut before it existed. Nothing from the triggering
+# run is checked out or executed.
+on:
+  workflow_run:
+    # Every workflow with a macOS lane (scripts/test-rerun-unassigned.py).
+    workflows: [Cross-build, Homebrew core, Plugins install, Release, Setup Pixel action]
+    types: [completed]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rerun-unassigned-${{ github.event.workflow_run.id }}
+  cancel-in-progress: false
+
+jobs:
+  rerun:
+    if: github.event.workflow_run.conclusion == 'failure'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    permissions:
+      # actions/checkout of main.
+      contents: read
+      # Read the run's jobs and POST /actions/runs/{id}/rerun-failed-jobs.
+      actions: write
+      # Read the annotation that says no runner took the job.
+      checks: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: main
+          persist-credentials: false
+      - name: Rerun when a job never got a runner
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+        run: python3 scripts/ci/rerun-unassigned.py "$RUN_ID"
