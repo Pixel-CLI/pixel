@@ -13,9 +13,11 @@ use crate::model::IntentSource;
 /// Openings of a turn the harness wrote, not the human. Public so the
 /// prompt-submit hook recognizes the same envelopes as recall does. The tags
 /// left open (`<local-command`, and Codex's two) also match one that carries an
-/// attribute.
+/// attribute; one ending in a space matches only with an attribute, so
+/// `<agent-message-list>` stays the human's.
 pub const ORCHESTRATOR_PREFIXES: &[&str] = &[
     "<system-reminder>",
+    "<system-reminder ",
     "<task-notification>",
     "<command-name>",
     "<command-message>",
@@ -26,6 +28,14 @@ pub const ORCHESTRATOR_PREFIXES: &[&str] = &[
     "<create-pr-command>",
     "<realtime_delegation",
     "<send_user_message_question_reply",
+    // Claude Code relaying a subagent, another session or a teammate: the bare
+    // tag, or the tag under one of two sentences. The sentence alone is a
+    // human's to write.
+    "<agent-message ",
+    "<cross-session-message ",
+    "<teammate-message ",
+    "Another Claude session sent a message:\n<",
+    "Another Claude session sent a message while you were working:\n<",
     "[SYSTEM NOTIFICATION",
     "Caveat: The messages below",
     "[Request interrupted",
@@ -116,6 +126,37 @@ mod tests {
                 IntentSource::Orchestrator,
                 "{text}"
             );
+        }
+    }
+
+    #[test]
+    fn classifies_a_message_from_another_agent_as_orchestrator() {
+        for text in [
+            "<agent-message from=\"a1\">fetchUser is fixed</agent-message>",
+            "<cross-session-message from=\"s1\" from-name=\"api\">done</cross-session-message>",
+            "<teammate-message teammate_id=\"t1\" color=\"blue\">done</teammate-message>",
+            "Another Claude session sent a message:\n<agent-message from=\"a1\">x</agent-message>",
+            "Another Claude session sent a message while you were working:\n<agent-message from=\"a1\">x</agent-message>",
+            "<system-reminder id=\"r1\">\nAnother Claude session sent a message while you were working:\n<agent-message from=\"a1\">x</agent-message>\n</system-reminder>",
+        ] {
+            assert_eq!(
+                classify_user_text(text),
+                IntentSource::Orchestrator,
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn classifies_a_human_who_talks_about_agent_messages_as_human() {
+        for text in [
+            "why does <agent-message from=\"a1\"> reach the brief",
+            "Another Claude session sent a message: it says fetchUser is broken, fix it",
+            "Another Claude session sent a message while you were working: answer it",
+            "<agent-message-list> does not render",
+            "<system-reminder-parser> does not render",
+        ] {
+            assert_eq!(classify_user_text(text), IntentSource::Human, "{text}");
         }
     }
 

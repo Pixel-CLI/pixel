@@ -1487,9 +1487,13 @@ text; a declined paste logs nothing of it.
 
 An acknowledgement, a greeting and a harness envelope start no brief
 (`prompt_continuation.rs`). A prompt is an envelope when it opens, after any
-leading `<system-reminder>` block, with one of recall's `ORCHESTRATOR_PREFIXES`
-(`pixel_recall::intent`): `<task-notification>`, a command wrapper, Codex's
-`<realtime_delegation>` and `<send_user_message_question_reply>`. The same list
+leading `<system-reminder>` block (with or without attributes), with one of
+recall's `ORCHESTRATOR_PREFIXES` (`pixel_recall::intent`):
+`<task-notification>`, a command wrapper, Codex's
+`<realtime_delegation>` and `<send_user_message_question_reply>`, or Claude
+Code's relay of a subagent, another session or a teammate (`<agent-message …>`,
+`<cross-session-message …>`, `<teammate-message …>`, alone or under its
+"Another Claude session sent a message" sentence). The same list
 keeps those turns out of recall's embeddings and session titles, so a new
 envelope is added there, once. Codex's IDE extension writes a listing of the
 attached files above a `## My request:` heading; only the text under the first

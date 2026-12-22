@@ -111,19 +111,24 @@ pub(crate) fn user_request(prompt: &str) -> &str {
     prompt
 }
 
-const SYSTEM_REMINDER_OPEN: &str = "<system-reminder>";
+/// Left open: Claude Code also writes `<system-reminder id="…">`.
+const SYSTEM_REMINDER_OPEN: &str = "<system-reminder";
 const SYSTEM_REMINDER_CLOSE: &str = "</system-reminder>";
 
 /// A prompt the harness submitted on the user's behalf: a background-task
 /// `<task-notification>`, a slash-command or local-command wrapper, one of
 /// Codex's `<realtime_delegation>` and `<send_user_message_question_reply>`
-/// envelopes, or nothing but `<system-reminder>` blocks. It must neither
+/// envelopes, a message from another Claude agent or session, or nothing but
+/// `<system-reminder>` blocks. It must neither
 /// rewrite the task packet nor open a boundary. Only the opening counts (after
 /// any leading reminders), so a human prompt that quotes an envelope mid-text
 /// is still a prompt; the prefixes are recall's, so both classifiers agree.
 fn is_harness_envelope(prompt: &str) -> bool {
     let mut rest = prompt.trim_start();
-    while let Some(after) = rest.strip_prefix(SYSTEM_REMINDER_OPEN) {
+    while let Some(after) = rest
+        .strip_prefix(SYSTEM_REMINDER_OPEN)
+        .filter(|after| after.starts_with(['>', ' ']))
+    {
         let Some(end) = after.find(SYSTEM_REMINDER_CLOSE) else {
             return true;
         };
@@ -267,9 +272,43 @@ mod tests {
         }
     }
 
+    /// What Claude Code submits when a subagent or another session reports
+    /// back, with an identifier in the body that would start a brief.
+    #[test]
+    fn messages_from_another_agent_are_continuations_whatever_precedes_them() {
+        let message =
+            "<agent-message from=\"a1\">\nfetchUser is fixed in src/api.rs\n</agent-message>";
+        let idle = format!("Another Claude session sent a message:\n{message}");
+        let working =
+            format!("Another Claude session sent a message while you were working:\n{message}");
+        for prompt in [
+            message.to_owned(),
+            idle,
+            working.clone(),
+            format!("<system-reminder>ctx</system-reminder>\n{working}"),
+            format!(
+                "<system-reminder id=\"r1\">a</system-reminder>\n<system-reminder>b</system-reminder>\n{working}"
+            ),
+            format!("<system-reminder id=\"r1\">\n{working}\n</system-reminder>"),
+            "<system-reminder id=\"r1\">unterminated fetchUser".to_owned(),
+            "<cross-session-message from=\"s1\" from-name=\"api\">fetchUser</cross-session-message>"
+                .to_owned(),
+            "<teammate-message teammate_id=\"t1\" color=\"blue\">fetchUser</teammate-message>"
+                .to_owned(),
+        ] {
+            assert!(is_harness_envelope(&prompt), "{prompt}");
+            assert!(is_trivial_continuation(&prompt), "{prompt}");
+        }
+    }
+
     #[test]
     fn prompts_that_quote_an_envelope_are_still_prompts() {
         for prompt in [
+            "fix the hook: `Another Claude session sent a message while you were working:\n<agent-message from=\"a1\">` starts a brief",
+            "Another Claude session sent a message: fetchUser is broken, fix it",
+            "<system-reminder id=\"r1\">ctx</system-reminder>\nfix the login bug",
+            "<system-reminder id=\"r1\">ctx</system-reminder>\nwhy does <agent-message from=\"a1\"> reach fetchUser",
+            "<system-reminder-parser> does not render, fix it",
             "fix the hook: a <task-notification> prompt overwrites the task",
             "why does task-notification reach the packet",
             "<system-reminder>ctx</system-reminder>\nfix the login bug",
