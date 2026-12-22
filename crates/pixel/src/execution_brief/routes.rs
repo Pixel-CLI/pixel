@@ -98,7 +98,24 @@ const PROSE_FLOW_WORDS: &[&str] = &[
     "reach", "reaches", "reached", "reaching", "call", "calls", "called", "calling", "caller",
     "callers", "callee", "callees", "trace", "traces", "traced", "tracing",
 ];
-/// Words that ask why code exists or when it arrived.
+/// Phrases that mention tests without asking for them: what an edit must keep
+/// building, or how to label sites the prompt asks for otherwise.
+const TEST_ASIDES: &[&str] = &[
+    "tests included",
+    "including tests",
+    "including the tests",
+    "including its tests",
+    "tests too",
+    "with their tests",
+    "with its tests",
+    "are tests",
+    "are test code",
+    "production or test",
+    "production or tests",
+    "tests or production",
+];
+/// Words that ask why code exists or when it arrived. `when` is not one: see
+/// [`asks_when_it_arrived`].
 const RATIONALE_WORDS: &[&str] = &[
     "why",
     "history",
@@ -106,7 +123,6 @@ const RATIONALE_WORDS: &[&str] = &[
     "decisions",
     "introduced",
     "introduces",
-    "when",
     "commit",
     "commits",
     "changelog",
@@ -309,8 +325,9 @@ impl QuestionKind {
     pub(crate) fn heuristic(typed: &str, anchors: &Anchors) -> Self {
         let anchored = anchors.segment_words();
         let symbol_anchors = anchors.names().count();
+        let asked = without_asides(typed);
         let asks = |words: &[&str]| {
-            typed
+            asked
                 .split(|ch: char| !ch.is_alphanumeric())
                 .map(str::to_lowercase)
                 .filter(|word| !anchored.contains(word))
@@ -347,7 +364,7 @@ impl QuestionKind {
             Self::Tests
         } else if asks(CONFIG_WORDS) {
             Self::Config
-        } else if asks(RATIONALE_WORDS) {
+        } else if asks(RATIONALE_WORDS) || asks_when_it_arrived(typed) {
             Self::Rationale
         } else if asks(BUGFIX_WORDS) {
             Self::Bugfix
@@ -373,6 +390,32 @@ impl QuestionKind {
     }
 }
 
+/// `typed` in lower case without the phrases of [`TEST_ASIDES`].
+fn without_asides(typed: &str) -> String {
+    let mut text = plain(typed);
+    for aside in TEST_ASIDES {
+        while let Some(at) = phrase_at(&text, aside) {
+            text.replace_range(at..at + aside.len(), " ");
+        }
+    }
+    text
+}
+
+/// Whether a `when` asks for a date (`when was it added`, `when did it
+/// change`, a bare `when` at the end) and not for a condition (`when the
+/// prompt would not fit`, `when is it printed`), which the code answers.
+fn asks_when_it_arrived(typed: &str) -> bool {
+    const PAST: &[&str] = &["was", "were", "did", "has", "have", "had"];
+    let text = plain(typed);
+    let words: Vec<&str> = text
+        .split(|ch: char| !ch.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .collect();
+    words.iter().enumerate().any(|(at, word)| {
+        *word == "when" && words.get(at + 1).is_none_or(|next| PAST.contains(next))
+    })
+}
+
 /// `typed` in lower case with its quotes and runs of spaces plain: what the
 /// phrase lists are matched against.
 pub(crate) fn plain(typed: &str) -> String {
@@ -390,10 +433,16 @@ pub(crate) fn plain(typed: &str) -> String {
 
 /// Whether the lower-cased text holds `phrase` as whole words.
 pub(crate) fn has_phrase(text: &str, phrase: &str) -> bool {
-    text.match_indices(phrase).any(|(at, found)| {
+    phrase_at(text, phrase).is_some()
+}
+
+/// Where the lower-cased text first holds `phrase` as whole words.
+fn phrase_at(text: &str, phrase: &str) -> Option<usize> {
+    text.match_indices(phrase).find_map(|(at, found)| {
         let before = text[..at].chars().next_back();
         let after = text[at + found.len()..].chars().next();
-        !before.is_some_and(char::is_alphanumeric) && !after.is_some_and(char::is_alphanumeric)
+        (!before.is_some_and(char::is_alphanumeric) && !after.is_some_and(char::is_alphanumeric))
+            .then_some(at)
     })
 }
 
@@ -561,6 +610,48 @@ mod tests {
         // Tests and config outrank rationale.
         assert_eq!(kind_of("which tests were added when"), QuestionKind::Tests);
         assert_eq!(kind_of("where is fetchUser defined"), QuestionKind::Lookup);
+    }
+
+    #[test]
+    fn a_conditional_when_should_not_send_a_question_about_code_to_the_history() {
+        // The history of the repository answers none of these; the code does.
+        for prompt in [
+            "what does pixel do with its prompt when the prompt would not fit under it",
+            "what happens to the cache entry when the peer answers another version",
+            "where does the message come from and when is it printed",
+            "how can that limit be changed when it is hit",
+        ] {
+            assert_ne!(kind_of(prompt), QuestionKind::Rationale, "{prompt}");
+        }
+        for prompt in [
+            "when did the cap change",
+            "when has the parser been rewritten",
+            "the retry loop was added when?",
+        ] {
+            assert!(
+                matches!(
+                    kind_of(prompt),
+                    QuestionKind::Rationale | QuestionKind::History
+                ),
+                "{prompt}"
+            );
+        }
+    }
+
+    #[test]
+    fn tests_named_in_passing_should_not_make_a_question_about_tests() {
+        for prompt in [
+            "Rename `RETRY_CAP` everywhere; the workspace must still compile, tests included.",
+            "List every call site of `retry_loop` and say which are production code and which are tests.",
+        ] {
+            assert_ne!(kind_of(prompt), QuestionKind::Tests, "{prompt}");
+        }
+        for prompt in [
+            "which tests are tests of the parser",
+            "where are the tests of retry_loop, integration tests included",
+        ] {
+            assert_eq!(kind_of(prompt), QuestionKind::Tests, "{prompt}");
+        }
     }
 
     #[test]

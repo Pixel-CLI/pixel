@@ -311,13 +311,39 @@ def common_dirs(a, b):
 
 
 def compounds(prompt):
-    tokens = re.findall(r"[a-z]+", prompt.lower())
+    """A prompt that spells a name (`failure_response`) pairs only the words of its names."""
+    spelled = re.findall(r"[A-Za-z][A-Za-z0-9]*(?:_[A-Za-z0-9]+)+", prompt)
+    if not spelled:
+        return adjacent_pairs(prompt)
+    return list(dict.fromkeys(pair for name in spelled for pair in adjacent_pairs(name)))
+
+
+def adjacent_pairs(text):
+    tokens = re.findall(r"[a-z]+", text.lower())
     out = []
     for a, b in zip(tokens, tokens[1:]):
         if {a, b} & (STOP | GENERIC) or len(a) < 3 or len(b) < 3:
             continue
         out.append((a.capitalize() + b.capitalize(), f"{a}_{b}", f"{a}-{b}"))
     return out
+
+
+def is_test_path(path):
+    """`pixel_proto::query::is_test_path`: what the step leaves out."""
+    *dirs, name = path.lower().split("/")
+    stem = name.rsplit(".", 1)[0]
+    return (bool({"test", "tests", "__tests__", "e2e"} & set(dirs)) or name in ("test.rs", "tests.rs")
+            or ".test." in name or ".spec." in name or name.endswith("_spec.rb")
+            or (name.startswith("test_") and name.endswith(".py")) or ("." in name and stem.endswith("_test")))
+
+
+def in_inline_tests(path, line):
+    """`answer::in_test_module`: the line sits under an inline `#[cfg(test)] mod`."""
+    if path.suffix != ".rs":
+        return False
+    lines = [text.strip() for text in path.read_text(errors="replace").splitlines()]
+    return any(lines[i] == "#[cfg(test)]" and i + 1 < len(lines) and lines[i + 1].startswith(("mod ", "pub mod "))
+               and not lines[i + 1].endswith(";") for i in range(min(line, len(lines))))
 
 
 def definitions(root, pairs, globs):
@@ -336,6 +362,8 @@ def definitions(root, pairs, globs):
     for hit in rg(root, "-n", "--no-heading", *globs, pattern, "."):
         parts = hit.split(":", 2)
         if len(parts) < 3:
+            continue
+        if is_test_path(parts[0]):
             continue
         text = parts[2]
         for word in ordered:
@@ -360,7 +388,8 @@ def main():
         listing = files.result()
     found = []
     for index, (camel, snake, kebab) in enumerate(pairs):
-        for path, line in defs.get(index, [])[:2]:
+        shipped = [hit for hit in defs.get(index, []) if not in_inline_tests(Path(root) / hit[0], int(hit[1]))]
+        for path, line in shipped[:2]:
             found.append(f"### {path.lstrip('./')}:{line} — {camel} definition (named by the prompt: '{kebab.replace('-', ' ')}')")
             found += body(Path(root) / path, max(1, int(line) - 3), DEFINITION_LINES)
     stage_rows = tracked_stage_rows(root)
