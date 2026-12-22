@@ -72,6 +72,7 @@ def across(root, name, brief, rust):
         file, line, owner = match.groups()
         expected.append((file, f"{line}| ", owner, next(rows, "")))
     found, prod = [], []
+    declarations = set()
     budget = 8_000_000
     for file in files:
         path = root / file
@@ -82,21 +83,29 @@ def across(root, name, brief, rust):
         if name not in source:
             continue
         lines = source.splitlines()
-        for i, owner, _ in scan(source, name, rust):
+        for i, owner, declaration in scan(source, name, rust):
             found.append((file, f"{i}| ", owner, f"{i}| {lines[i-1]}"))
             if not ({"test", "tests"} & set(Path(file).parts) or path.name.startswith("test_")
                     or path.name.endswith("_test.py")):
+                line = lines[declaration - 1]
+                if declaration != i and len(line.encode()) <= 240 and not re.search(r"[\r\n]", file):
+                    declarations.add((file, declaration, line))
                 prod.append(f"{owner}:{i}")
     if not found or sorted(found) != sorted(expected):
         return ""
     header = f"### Local source search results — {len(files)} tracked "
     tail = "Graph binding confidence below is unchanged."
-    if rust:
-        return header + f"Rust files\nRust AST verified {len(found)} direct calls spelled {name}. {tail}"
     tests = len(found) - len(prod)
-    out = (header + f"Python files\nPython AST verified {len(found)} direct bare-name calls to {name}: "
-           f"{len(prod)} production, {tests} test calls (test/tests directories, test_*.py or *_test.py). {tail}")
-    if len(prod) == 1:
+    if rust:
+        out = header + f"Rust files\nRust AST verified {len(found)} direct calls spelled {name}. {tail}"
+    else:
+        out = (header + f"Python files\nPython AST verified {len(found)} direct bare-name calls to {name}: "
+               f"{len(prod)} production, {tests} test calls (test/tests directories, test_*.py or *_test.py). {tail}")
+    for file, number, line in sorted(declarations):
+        quote = f"\n{file}:{number}: {line}"
+        if len((out + quote).encode()) <= 3000:
+            out += quote
+    if not rust and len(prod) == 1:
         out += f"\nProduction function:line:test call count = {prod[0]}:{tests}"
     return out
 

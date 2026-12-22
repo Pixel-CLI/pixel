@@ -749,7 +749,8 @@ mod tests {
         let all = format!("{brief}\nsrc/more.rs:1 again [exact]\n1| fn again() {{ net::send(); }}");
         let text = super::apply(&stage, &all).0.unwrap();
         assert!(
-            text.contains("Rust AST verified 2 direct calls spelled net::send"),
+            text.contains("Rust AST verified 2 direct calls spelled net::send")
+                && text.contains("src/lib.rs:1: fn run() {"),
             "{text}"
         );
     }
@@ -757,7 +758,7 @@ mod tests {
     #[test]
     fn python_test_counts_should_keep_probable_bindings_and_require_every_site() {
         let repo = super::super::steps::testing::repo(&[
-            ("src/lib.py", "def run():\n    send()\n"),
+            ("src/lib.py", "async def run():\n    send()\n    send()\n"),
             (
                 "tests/test_lib.py",
                 "def test_run():\n    send(); send()\n# send()\n",
@@ -770,8 +771,15 @@ mod tests {
         stage.prompt = "Who calls send and how many test calls are there?";
         let brief = "[PIXEL:BRIEF]\nregion pack — source locations\n### direct call sites of send (graph candidates)\nsrc/lib.py:2 run [exact]\n2|     send()";
         let test = "\ntests/test_lib.py:2 test_run [probable]\n2|     send(); send()";
-        let all = format!("{brief}{test}{test}");
+        let single = format!("{brief}{test}{test}");
+        let all = format!("{single}\nsrc/lib.py:3 run [exact]\n3|     send()");
         let text = super::apply(&stage, &all).0.unwrap();
+        assert_eq!(text.matches("src/lib.py:1: async def run():").count(), 1);
+        assert!(!text.contains("def test_run"));
+        std::fs::write(repo.path().join("src/lib.py"), "def run():\n    send()\n").unwrap();
+        let all = single;
+        let text = super::apply(&stage, &all).0.unwrap();
+        assert!(text.contains("src/lib.py:1: def run():"), "{text}");
         assert!(text.contains("run:2:2"), "{text}");
         assert_eq!(text.matches("[probable]").count(), 2);
         for partial in [

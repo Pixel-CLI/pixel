@@ -182,6 +182,7 @@ fn across_files(ctx: &Ctx, name: &str, rust: bool) -> Option<String> {
     expected.sort();
     let mut found = Vec::new();
     let mut prod = Vec::new();
+    let mut declarations = BTreeSet::new();
     let mut remaining = SCAN_BYTES;
     let mut files = 0;
     for path in ctx
@@ -205,6 +206,14 @@ fn across_files(ctx: &Ctx, name: &str, rust: bool) -> Option<String> {
         for call in scan(ctx, path, name, &source)? {
             let number = call.row + 1;
             if !test {
+                // A function can own several calls. Its opening line is evidence
+                // once, unless the roster already quotes it as a call site.
+                if call.declaration != call.row {
+                    let line = *lines.get(call.declaration)?;
+                    if line.len() <= LINE_BYTES && !path.contains(['\n', '\r']) {
+                        declarations.insert((path, call.declaration + 1, line.to_owned()));
+                    }
+                }
                 prod.push(format!("{}:{number}", call.owner));
             }
             found.push((
@@ -222,19 +231,26 @@ fn across_files(ctx: &Ctx, name: &str, rust: bool) -> Option<String> {
     if found != expected || found.is_empty() || ctx.timed_out() {
         return None;
     }
-    if rust {
-        return Some(format!(
+    let tests = found.len() - prod.len();
+    let mut out = if rust {
+        format!(
             "### Local source search results — {files} tracked Rust files\nRust AST verified {} direct calls spelled {name}. Graph binding confidence below is unchanged.",
             found.len()
-        ));
+        )
+    } else {
+        format!(
+            "### Local source search results — {files} tracked Python files\nPython AST verified {} direct bare-name calls to {name}: {} production, {tests} test calls (test/tests directories, test_*.py or *_test.py). Graph binding confidence below is unchanged.",
+            found.len(),
+            prod.len()
+        )
+    };
+    for (path, number, line) in declarations {
+        let quote = format!("\n{path}:{number}: {line}");
+        if out.len() + quote.len() <= BLOCK_BYTES {
+            out.push_str(&quote);
+        }
     }
-    let tests = found.len() - prod.len();
-    let mut out = format!(
-        "### Local source search results — {files} tracked Python files\nPython AST verified {} direct bare-name calls to {name}: {} production, {tests} test calls (test/tests directories, test_*.py or *_test.py). Graph binding confidence below is unchanged.",
-        found.len(),
-        prod.len()
-    );
-    if let [site] = prod.as_slice() {
+    if !rust && let [site] = prod.as_slice() {
         write!(
             out,
             "\nProduction function:line:test call count = {site}:{tests}"

@@ -69,7 +69,9 @@ Without a named file, the step checks tracked files of the roster's language
 (up to 512 files, 500 KB per file and 8 MB total). It parses files containing
 the target spelling and compares call lines, source text, enclosing names
 and multiplicity with the roster. A matching summary retains graph confidence
-labels. Python test counts use test/ or tests/ directories and test_*.py or
+labels and quotes the numbered opening line of each non-test enclosing
+function once, subject to the source line and block budgets. Same-line
+calls already carry that source in the roster. Python test counts use test/ or tests/ directories and test_*.py or
 *_test.py filenames. Unreadable input, parse errors in matching files,
 disagreement or budget exhaustion leave the original roster unchanged.
 
