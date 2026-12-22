@@ -701,6 +701,10 @@ mod tests {
         let (answer, runs) = super::apply(&stage, brief);
         assert_eq!(runs.len(), 1);
         let text = answer.unwrap();
+        assert!(
+            text.contains("Completed local caller search — src/work.py (entire file, 5 lines)"),
+            "{text}"
+        );
         assert!(text.contains("2:    async def inner()"), "{text}");
         assert!(text.contains("5:# send()"), "{text}");
         assert!(text.contains("inner:3,inner:4"), "{text}");

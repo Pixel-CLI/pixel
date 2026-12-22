@@ -58,6 +58,11 @@ would displace a site, the brief keeps just the complete list. When the target i
 match or the full list exceeds the budget, the usual retrieval path remains
 available. General exploration steps leave compact location answers alone.
 
+A compact definition reports that the lookup found one indexed match and
+checked the numbered declaration line. This describes the index lookup,
+not repository-wide uniqueness. A file-scoped caller search is labelled
+complete only after the syntax and roster checks below succeed.
+
 For a named Python or Rust file, caller coverage compares every exact
 graph site against syntax. It checks bare Python calls and Rust calls
 spelled with the requested identifier or qualified path, including generic

@@ -265,17 +265,24 @@ impl Pack {
                     .to_owned()
             })
             .collect();
-        Self::location(head.clone(), rows, limit).or_else(|| Self::location(head, sites, limit))
+        let searched = "region pack — source locations";
+        Self::location(searched, head.clone(), rows, limit)
+            .or_else(|| Self::location(searched, head, sites, limit))
     }
 
-    pub(super) fn location(head: String, rows: Vec<String>, limit: Limit) -> Option<Self> {
+    pub(super) fn location(
+        searched: &str,
+        head: String,
+        rows: Vec<String>,
+        limit: Limit,
+    ) -> Option<Self> {
         if rows.is_empty() {
             return None;
         }
         let block = Block { head, body: rows };
         let pack = Self {
             location_only: true,
-            searched: "region pack — source locations".into(),
+            searched: searched.into(),
             blocks: vec![block],
             complete: true,
             anchored: true,

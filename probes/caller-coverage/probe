@@ -151,7 +151,7 @@ def coverage(request):
         actual = actual[2:]
     if actual and not actual[0].startswith("Answer from this context."):
         return ""
-    result = (f"### Local source search results — {file} (entire file, {len(lines)} lines)\n"
+    result = (f"### Completed local caller search — {file} (entire file, {len(lines)} lines)\n"
               f"All occurrences of {name} with enclosing function declarations (line numbers from disk):\n")
     result += "".join(f"{i}:{lines[i-1]}\n" for i in sorted(show))
     result += f"{language} AST verified {len(calls)} direct calls, innermost function and call line in source order: "

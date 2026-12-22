@@ -281,7 +281,7 @@ fn render(
     pairs: &[String],
 ) -> Option<String> {
     let mut out = format!(
-        "### Local source search results — {path} (entire file, {} lines)\nAll occurrences of {name} with enclosing function declarations (line numbers from disk):\n",
+        "### Completed local caller search — {path} (entire file, {} lines)\nAll occurrences of {name} with enclosing function declarations (line numbers from disk):\n",
         lines.len()
     );
     for &i in show {
