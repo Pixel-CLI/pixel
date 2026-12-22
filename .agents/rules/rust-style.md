@@ -8,8 +8,8 @@ paths:
 Loaded when a Rust source file is in play. `cargo clippy --workspace
 --all-targets -- -D warnings` is the CI gate and the lint table in the root
 `Cargo.toml` is the policy; write new code in the shape the four pedantic lints
-below expect instead of fixing it after. Run `cargo clippy -p <crate> --all-targets -- -D warnings` before
-every commit; `cargo clippy --fix` handles three of the four but needs the
+below expect instead of fixing it after. To check before CI does, run
+`cargo clippy -p <crate> --all-targets -- -D warnings`; `cargo clippy --fix` handles three of the four but needs the
 cleanup listed at the end.
 
 ## `uninlined_format_args`: name the argument inside the braces

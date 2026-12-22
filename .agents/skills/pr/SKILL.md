@@ -43,7 +43,7 @@ The examples below show the shapes; their names are illustrative.
 - **File tree**, for a move, a split or a new module:
 
   ```diff
-   crates/pixel-install/src/
+   crates/pixel-setup/src/
   -├── warp.rs
   +├── warp/
   +│   ├── config.rs     # reads and writes the Warp settings

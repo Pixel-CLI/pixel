@@ -11,7 +11,7 @@ set -euo pipefail
 SELF_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 SKILL_MD="$SELF_DIR/SKILL.md"
 SCRATCH=${ARENA_SCRATCH:-/private/tmp/claude-501/arena}
-CODEX_BIN=${ARENA_CODEX_BIN:-/Users/livio/.local/bin/codex}
+CODEX_BIN=${ARENA_CODEX_BIN:-$HOME/.local/bin/codex}
 USER_CODEX_HOME=${ARENA_USER_CODEX_HOME:-$HOME/.codex}
 PREFIX=${ARENA_PREFIX:-arena}
 AGENT=codex

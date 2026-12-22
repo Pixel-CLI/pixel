@@ -1,13 +1,14 @@
 ---
 name: arena
-description: Run one of eight standard prompts in two Codex panes side by side in Herdr, one with Pixel's prompt-submit brief and one without, then compare tool calls, answers and wall time. One command runs, one aborts.
+description: "Run one of eight standard prompts in two Codex panes side by side in Herdr, one with Pixel's prompt-submit brief and one without, then compare tool calls, answers and wall time. One command runs, one aborts. Manual only: it starts live agent sessions."
+disable-model-invocation: true
 ---
 
 # arena: Codex with and without Pixel
 
 `arena.sh` (next to this file) runs one case of the catalog below in two
 Codex sessions side by side and writes a receipt. It needs a running Herdr
-server, `jq`, `git`, and Codex at `/Users/livio/.local/bin/codex` (the
+server, `jq`, `git`, and Codex at `~/.local/bin/codex` (the
 `codex` in an interactive shell is a wrapper function; the script never uses
 it). Override with `ARENA_CODEX_BIN`.
 

@@ -114,8 +114,7 @@ mise exec -- hugo --gc -d "$SCRATCH/site" --baseURL http://localhost:8765/
 python3 -m http.server 8765 --directory "$SCRATCH/site"   # background task
 ```
 
-Then, with `agent-browser --session <name>` (a separate browser; see
-`~/.claude/notes/browser.md`): `open` first, then `set viewport 1440 900`
+Then, with `agent-browser --session <name>` (a separate browser): `open` first, then `set viewport 1440 900`
 (once per instance: `close` + `open` + `set` for another size), `wait` for
 the animation, `screenshot` to an absolute path. `--full` captures can start
 mid-page on this site: scroll with `eval "(()=>{scrollTo(0,N);return 1})()"`
@@ -132,7 +131,7 @@ reserved space, a badge over text).
   (CONTRIBUTING.md, "Definition of done").
 - Show the captures and get the user's go before the commit; then commit
   (`docs(website): … for task #N`), push, and open or update the pull
-  request with `Task <N>` on its first line and the captures described in
+  request with `Closes #<N>` on its first line and the captures described in
   its body. The board goes to In Progress when the PR opens.
 
 ## Decisions that bind every section
