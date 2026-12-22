@@ -58,13 +58,20 @@ would displace a site, the brief keeps just the complete list. When the target i
 match or the full list exceeds the budget, the usual retrieval path remains
 available. General exploration steps leave compact location answers alone.
 
-For a named Python file, the caller-coverage step compares the exact
-graph sites with direct calls by name in a full syntax parse. If they
-agree on every call line and innermost function, the brief lists all
-lines containing the name, the enclosing declarations and the call pairs
-in source order. This checks syntax within the file. It cannot establish
-runtime binding or find indirect calls. Partial or ambiguous evidence
-leaves the graph roster unchanged.
+For a named Python or Rust file, caller coverage compares every exact
+graph site against syntax. It checks bare Python calls and Rust calls
+spelled with the requested identifier or qualified path, including generic
+calls. Matching lists show target occurrences, enclosing declarations and
+ordered call pairs. This does not resolve aliases, expand macros or infer
+runtime dispatch.
+
+Without a named file, the step checks tracked files of the roster's language
+(up to 512 files, 500 KB per file and 8 MB total). It parses files containing
+the target spelling and compares call lines, source text, enclosing names
+and multiplicity with the roster. A matching summary retains graph confidence
+labels. Python test counts use test/ or tests/ directories and test_*.py or
+*_test.py filenames. Unreadable input, parse errors in matching files,
+disagreement or budget exhaustion leave the original roster unchanged.
 
 When a caller question names a nested function, its enclosing function and one
 source file (which may be quoted), the brief gives the declaration and exact indexed call sites as

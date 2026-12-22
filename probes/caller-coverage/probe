@@ -9,19 +9,115 @@ import json
 from pathlib import Path
 import re
 import sys
+import subprocess
+
+
+def scan(source, name, rust):
+    if rust:
+        # Optional offline oracle dependencies. The shipped step uses Pixel's parser.
+        import tree_sitter as ts
+        import tree_sitter_rust
+        tree = ts.Parser(ts.Language(tree_sitter_rust.language())).parse(source.encode())
+        if tree.root_node.has_error:
+            raise ValueError("invalid Rust")
+        stack = [tree.root_node]
+        while stack:
+            node = stack.pop()
+            stack.extend(reversed(node.named_children))
+            if node.type != "call_expression":
+                continue
+            fn = node.child_by_field_name("function")
+            if fn.type == "generic_function":
+                fn = fn.child_by_field_name("function")
+            if fn.text != name.encode():
+                continue
+            owner = node.parent
+            while owner and owner.type not in ("function_item", "closure_expression"):
+                owner = owner.parent
+            if not owner or owner.type != "function_item":
+                raise ValueError("outside function")
+            yield (node.start_point.row + 1, owner.child_by_field_name("name").text.decode(),
+                   owner.start_point.row + 1)
+        return
+
+    def visit(node, owner=None):
+        if isinstance(node, ast.Call) and getattr(node.func, "id", None) == name:
+            if owner is None:
+                raise ValueError("outside function")
+            yield node.lineno, owner.name, owner.lineno
+        for child in ast.iter_child_nodes(node):
+            scope = owner
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                scope = node if child in node.body else None
+            elif isinstance(node, (ast.Lambda, ast.ClassDef)):
+                scope = None
+            yield from visit(child, scope)
+
+    yield from sorted(visit(ast.parse(source)), key=lambda row: row[0])
+
+
+def across(root, name, brief, rust):
+    ext = "*.rs" if rust else "*.py"
+    files = subprocess.check_output(["git", "ls-files", "-z", "--", ext], cwd=root).decode().split("\0")[:-1]
+    if len(files) > 512:
+        return ""
+    expected = []
+    rows = iter(brief.splitlines()[3:])
+    for row in rows:
+        if row.startswith("Answer from this context."):
+            break
+        match = re.fullmatch(r"(.+):(\d+) (?:\w+(?:\.|::))*(\w+) \[(?:exact|probable)\]", row)
+        if not match:
+            return ""
+        file, line, owner = match.groups()
+        expected.append((file, f"{line}| ", owner, next(rows, "")))
+    found, prod = [], []
+    budget = 8_000_000
+    for file in files:
+        path = root / file
+        if path.resolve() != path or not path.is_file() or path.stat().st_size > min(500_000, budget):
+            return ""
+        budget -= path.stat().st_size
+        source = path.read_text(encoding="utf-8")
+        if name not in source:
+            continue
+        lines = source.splitlines()
+        for i, owner, _ in scan(source, name, rust):
+            found.append((file, f"{i}| ", owner, f"{i}| {lines[i-1]}"))
+            if not ({"test", "tests"} & set(Path(file).parts) or path.name.startswith("test_")
+                    or path.name.endswith("_test.py")):
+                prod.append(f"{owner}:{i}")
+    if not found or sorted(found) != sorted(expected):
+        return ""
+    header = f"### Local source search results — {len(files)} tracked "
+    tail = "Graph binding confidence below is unchanged."
+    if rust:
+        return header + f"Rust files\nRust AST verified {len(found)} direct calls spelled {name}. {tail}"
+    tests = len(found) - len(prod)
+    out = (header + f"Python files\nPython AST verified {len(found)} direct bare-name calls to {name}: "
+           f"{len(prod)} production, {tests} test calls (test/tests directories, test_*.py or *_test.py). {tail}")
+    if len(prod) == 1:
+        out += f"\nProduction function:line:test call count = {prod[0]}:{tests}"
+    return out
 
 
 def coverage(request):
     brief = request["brief"]
     match = re.match(
-        r"\[PIXEL:BRIEF\]\nregion pack — source locations\n### direct call sites of (\w+) \(graph candidates\)\n"
-        r"([\w./-]+\.py):", brief)
+        r"\[PIXEL:BRIEF\]\nregion pack — source locations\n### direct call sites of (\w+(?:::\w+)*) \(graph candidates\)\n"
+        r"([\w./-]+\.(?:py|rs)):", brief)
     if not match:
         return ""
     name, file = match.groups()
     path = Path(file)
     root = Path(request["repo_root"]).resolve()
-    if file not in request["prompt"] or path.is_absolute() or ".." in path.parts:
+    rust = file.endswith(".rs")
+    language = "Rust" if rust else "Python"
+    if file not in request["prompt"]:
+        if name in request["prompt"] and not re.search(r"\.(py|rs)", request["prompt"]):
+            return across(root, name, brief, rust)
+        return ""
+    if path.is_absolute() or ".." in path.parts:
         return ""
     path = root / path
     if path.resolve() != path or not path.is_file() or path.stat().st_size > 500_000:
@@ -31,25 +127,15 @@ def coverage(request):
     show = {i for i, line in enumerate(lines, 1) if name in line}
     calls = []
 
-    def visit(node, owner=None):
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            owner = node
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == name:
-            if owner is None:
-                raise ValueError("outside function")
-            show.add(owner.lineno)
-            calls.append((node.lineno, owner.name))
-        for child in ast.iter_child_nodes(node):
-            visit(child, owner)
-
-    visit(ast.parse(source))
-    calls.sort(key=lambda pair: pair[0])
+    for i, owner, declaration in scan(source, name, rust):
+        show.update((i, declaration))
+        calls.append((i, owner))
     if not calls or len(show) > 40 or any(len(lines[i-1].encode()) > 240 for i in show):
         return ""
     actual = brief.splitlines()[3:]
     for i, owner in calls:
         if len(actual) < 2 or not re.fullmatch(
-                re.escape(f"{file}:{i} ") + r"(?:\w+\.)*" + re.escape(owner) + r" \[exact\]", actual[0]):
+                re.escape(f"{file}:{i} ") + r"(?:\w+(?:\.|::))*" + re.escape(owner) + r" \[exact\]", actual[0]):
             return ""
         if actual[1] != f"{i}| {lines[i-1]}":
             return ""
@@ -59,12 +145,12 @@ def coverage(request):
     result = (f"### Local source search results — {file} (entire file, {len(lines)} lines)\n"
               f"All occurrences of {name} with enclosing function declarations (line numbers from disk):\n")
     result += "".join(f"{i}:{lines[i-1]}\n" for i in sorted(show))
-    result += f"Python AST verified {len(calls)} direct calls, innermost function and call line in source order: "
+    result += f"{language} AST verified {len(calls)} direct calls, innermost function and call line in source order: "
     result += ",".join(f"{owner}:{i}" for i, owner in calls)
     return "drop: ^direct call sites of \n" + result if len(result.encode()) <= 3000 else ""
 
 
 try:
     sys.stdout.write(coverage(json.load(sys.stdin)))
-except (OSError, ValueError, SyntaxError, RecursionError):
+except (ImportError, subprocess.SubprocessError, OSError, ValueError, SyntaxError, RecursionError):
     pass

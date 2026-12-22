@@ -1,12 +1,12 @@
 name = "caller-coverage"
 version = "0.1.0"
 api = 1
-description = "Check file-scoped Python callers against syntax and show the enclosing declarations"
+description = "Check Python and Rust callers against syntax and show the enclosing declarations"
 run = "probe"
 capabilities = ["brief-probe"]
 
 [brief-probe]
 owner = "pixel"
-when_prompt = '(?i)\.py\b.*\bcall|\bcall\w*\b.*\.py\b'
+when_prompt = '(?i)\bcall\w*\b'
 budget_ms = 250
 mode = "lead"

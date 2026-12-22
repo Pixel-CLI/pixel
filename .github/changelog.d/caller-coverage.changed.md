@@ -1,1 +1,1 @@
-**brief:** file-scoped Python caller questions now show enclosing declarations and a source-order summary when a full syntax scan agrees with every exact graph site.
+**brief:** Python and Rust caller questions now show syntax-checked call sites within a file and cross-file summaries with Python test counts when the graph and source agree.

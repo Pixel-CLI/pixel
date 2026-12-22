@@ -724,6 +724,74 @@ mod tests {
     }
 
     #[test]
+    fn rust_callers_should_distinguish_qualified_paths_and_reject_incomplete_rosters() {
+        let repo = super::super::steps::testing::repo(&[
+            (
+                "src/lib.rs",
+                "fn run() {\n    other::send();\n    net::send::<u8>();\n}\n",
+            ),
+            ("src/more.rs", "fn again() { net::send(); }\n"),
+        ]);
+        let home = tempfile::tempdir().unwrap();
+        let host = host(home.path());
+        let mut stage = stage(&host, repo.path(), Some("flow"), 2000);
+        stage.explore = false;
+        stage.prompt = "In src/lib.rs, which functions call net::send?";
+        let brief = "[PIXEL:BRIEF]\nregion pack — source locations\n### direct call sites of net::send (graph candidates)\nsrc/lib.rs:3 run [exact]\n3|     net::send::<u8>();";
+        let text = super::apply(&stage, brief).0.unwrap();
+        assert!(text.contains("Rust AST verified 1 direct calls, innermost function and call line in source order: run:3"),"{text}");
+        assert!(!text.contains("other::send"));
+        stage.prompt = "Which functions call net::send?";
+        assert!(
+            super::apply(&stage, brief).0.is_none(),
+            "missing the second file"
+        );
+        let all = format!("{brief}\nsrc/more.rs:1 again [exact]\n1| fn again() {{ net::send(); }}");
+        let text = super::apply(&stage, &all).0.unwrap();
+        assert!(
+            text.contains("Rust AST verified 2 direct calls spelled net::send"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn python_test_counts_should_keep_probable_bindings_and_require_every_site() {
+        let repo = super::super::steps::testing::repo(&[
+            ("src/lib.py", "def run():\n    send()\n"),
+            (
+                "tests/test_lib.py",
+                "def test_run():\n    send(); send()\n# send()\n",
+            ),
+        ]);
+        let home = tempfile::tempdir().unwrap();
+        let host = host(home.path());
+        let mut stage = stage(&host, repo.path(), Some("flow"), 2000);
+        stage.explore = false;
+        stage.prompt = "Who calls send and how many test calls are there?";
+        let brief = "[PIXEL:BRIEF]\nregion pack — source locations\n### direct call sites of send (graph candidates)\nsrc/lib.py:2 run [exact]\n2|     send()";
+        let test = "\ntests/test_lib.py:2 test_run [probable]\n2|     send(); send()";
+        let all = format!("{brief}{test}{test}");
+        let text = super::apply(&stage, &all).0.unwrap();
+        assert!(text.contains("run:2:2"), "{text}");
+        assert_eq!(text.matches("[probable]").count(), 2);
+        for partial in [
+            format!("{brief}{test}"),
+            all.replace("run [exact]", "wrong [exact]"),
+            all.replace("send(); send()", "send()"),
+        ] {
+            assert!(
+                super::apply(&stage, &partial).0.is_none(),
+                "must retain {partial}"
+            );
+        }
+        std::fs::write(repo.path().join("tests/test_lib.py"), "def broken( send()").unwrap();
+        assert!(
+            super::apply(&stage, brief).0.is_none(),
+            "a parse error must not certify zero test calls"
+        );
+    }
+
+    #[test]
     fn method_excerpts_require_explicit_consent_without_enabling_other_post_steps() {
         for installed in [false, true] {
             for value in [None, Some(""), Some("0"), Some("true"), Some("1")] {
