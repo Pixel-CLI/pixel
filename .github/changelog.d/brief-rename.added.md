@@ -1,0 +1,1 @@
+**brief:** a prompt that asks to rename one name to another ("rename `MAX_ROWS` to `ROW_CAP`", in English or French) now gets the list of every tracked line that holds the name, documentation and workflows included, and whether the new name is already taken, instead of excerpts of the code around some of them (#1410).
