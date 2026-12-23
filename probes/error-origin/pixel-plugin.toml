@@ -1,5 +1,5 @@
 name = "error-origin"
-version = "0.3.1"
+version = "0.3.2"
 api = 1
 description = "Quotes error definitions, candidate occurrences and local raise/conversion syntax; qualifies unresolved call and dependency links"
 run = "probe"

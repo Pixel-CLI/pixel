@@ -30,6 +30,7 @@ use regex::Regex;
 use super::answer::{self, Receipt};
 use super::chain::{Evidence, RichHit};
 use super::region_pack::{self, Block};
+use super::routes;
 
 /// The window a locator may use, whatever is left of the brief's own. The
 /// searches run in parallel; this bounds the slowest.
@@ -275,8 +276,8 @@ fn words(text: &str) -> Vec<String> {
 /// [`SETTING_WORDS`], or with a [`VALUE_WORDS`] one inside a question that
 /// opens like one about a value; tests with one of [`TEST_WORDS`]. A word
 /// that is a segment of an identifier the prompt quotes (`TEST_MODE`) names
-/// the identifier, not the question, so it counts all the same: a locator
-/// only adds lines.
+/// the identifier, not the question, so it counts all the same. Tests named in
+/// passing (`production or tests`) are not asked for.
 pub(crate) fn asks(typed: &str) -> Ask {
     let lower = typed.to_lowercase();
     let held = words(&lower);
@@ -285,7 +286,7 @@ pub(crate) fn asks(typed: &str) -> Ask {
     let env = has(ENV_WORDS);
     Ask {
         setting: has(SETTING_WORDS) || value,
-        tests: has(TEST_WORDS),
+        tests: has(TEST_WORDS) && !routes::tests_are_an_aside(typed),
         env,
     }
 }
@@ -1469,6 +1470,11 @@ mod tests {
         // `specific` is not `spec`: words match whole.
         assert!(!asks("be more specific about the cache").tests);
         assert!(!asks("rename the helper").any());
+        // Tests named in passing are not what is asked.
+        assert!(!asks("rename the helper everywhere, tests included").tests);
+        assert!(!asks("list the callers and say which are tests").tests);
+        assert!(asks("which tests cover the callers, and which are tests of the parser").tests);
+        assert!(asks("what is the coverage of the parser, including its tests").tests);
         assert!(asks("which tests cover the default port").any());
     }
 

@@ -401,6 +401,16 @@ fn without_asides(typed: &str) -> String {
     text
 }
 
+/// Whether tests come up only in a phrase of [`TEST_ASIDES`]: the prompt is
+/// about something else, and its tests are one more thing to keep in mind.
+pub(crate) fn tests_are_an_aside(typed: &str) -> bool {
+    let bare = without_asides(typed);
+    bare != plain(typed)
+        && !bare
+            .split(|ch: char| !ch.is_alphanumeric())
+            .any(|word| word == "coverage" || TEST_WORDS.contains(&word))
+}
+
 /// Whether a `when` asks for a date (`when was it added`, `when did it
 /// change`, a bare `when` at the end) and not for a condition (`when the
 /// prompt would not fit`, `when is it printed`), which the code answers.

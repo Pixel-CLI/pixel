@@ -24,6 +24,7 @@ use std::sync::LazyLock;
 use pixel_plugin::ProbeMode;
 use regex::Regex;
 
+use super::super::routes::tests_are_an_aside;
 use super::text::subwords;
 use super::{Ctx, Step};
 
@@ -342,6 +343,9 @@ struct Candidate<'a> {
 }
 
 fn run(ctx: &Ctx) -> String {
+    if tests_are_an_aside(ctx.prompt) {
+        return String::new();
+    }
     let words = terms(ctx.prompt);
     if words.is_empty() {
         return String::new();

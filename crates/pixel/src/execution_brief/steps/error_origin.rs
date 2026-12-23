@@ -90,6 +90,14 @@ static FN: LazyLock<Regex> = LazyLock::new(|| {
 static QUOTED: LazyLock<Regex> = LazyLock::new(|| {
     re(&format!(r#"(?:^|[\s(:,])['"`‘“]([^'"`’”]{{{MIN_QUOTE},}})['"`’”]"#))
 });
+/// Asks where an error comes from, or reports one that was met. A task that
+/// only names an error (`takes an error-code enum`, `the bad-duration error
+/// message must list the new units`) has no occurrence to look for.
+static OCCURRENCE: LazyLock<Regex> = LazyLock::new(|| {
+    re(
+        r"(?i)\b(?:where|why|who|comes?|came|origin|triggers?|triggered|causes?|caused|raises?|raised|throws?|thrown|emits?|emitted|prints?|printed|says|shows?|shown|gets?|got|getting|sees?|seeing|hits?|fails?|failed|failing|404|not[\s-]+found)\b",
+    )
+});
 static COMMENT: LazyLock<Regex> = LazyLock::new(|| re(r"^\s*(//|#|\*|/\*)"));
 static TEST_MODULE: LazyLock<Regex> = LazyLock::new(|| re(r"^\s*(pub\s+)?mod tests\b"));
 static EXAMPLES: LazyLock<Regex> = LazyLock::new(|| re(r"(?i)(^|/)examples?/"));
@@ -962,6 +970,11 @@ fn quote_origin(walk: &mut Walk, origin: &Origin, out: &mut Vec<String>) -> Opti
 }
 
 fn run(ctx: &Ctx) -> String {
+    // A quoted command (`app list --since <window>`) is not a message.
+    let message = quoted(ctx.prompt).iter().any(|text| !text.contains(" --"));
+    if !message && !OCCURRENCE.is_match(ctx.prompt) {
+        return String::new();
+    }
     answer(ctx).unwrap_or_default()
 }
 

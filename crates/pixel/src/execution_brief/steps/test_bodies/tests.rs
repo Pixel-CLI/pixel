@@ -82,6 +82,14 @@ fn the_case_naming_the_subject_is_quoted_whole_and_the_unrelated_case_is_not() {
 }
 
 #[test]
+fn a_prompt_that_names_tests_in_passing_gets_no_test_case() {
+    let dir = repo(&[("tests/test_client.py", PY_TESTS)]);
+    let aside = "list the callers of the redirect handling and say which are tests";
+    assert!(STEP.applies(None, aside, false), "the prompt pattern lets it in");
+    assert_eq!(ask(dir.path(), aside, ""), "");
+}
+
+#[test]
 fn a_rust_case_runs_to_its_closing_brace_inside_an_inline_test_module() {
     let source = "pub fn gate(score: u32) -> bool {
     score > 3

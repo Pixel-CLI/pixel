@@ -397,6 +397,10 @@ STOP = {"what", "where", "which", "that", "this", "with", "from", "does", "how",
         "an", "or", "as", "be", "do", "if", "so", "up", "me", "my", "we", "us", "am"}
 LITERAL_EXT = (".json",)          # message catalogues: the text lives here and the code names its key
 MIN_SHARED, SEED_WORDS, SEED_HITS = 2, 4, 300
+OCCURRENCE = re.compile(
+    r"(?i)\b(?:where|why|who|comes?|came|origin|triggers?|triggered|causes?|caused|raises?|raised|throws?|thrown|emits?"
+    r"|emitted|prints?|printed|says|shows?|shown|gets?|got|getting|sees?|seeing|hits?|fails?|failed|failing|404"
+    r"|not[\s-]+found)\b")
 TRIPLE = re.compile(r'"""|\'\'\'')
 
 
@@ -780,6 +784,8 @@ def python_handlers(root, prompt, cache):
 def main():
     req = json.load(sys.stdin)
     root, prompt = req["repo_root"], req["prompt"]
+    if all(" --" in text for text in quoted(prompt)) and not OCCURRENCE.search(prompt):  # a quoted command is no message
+        return  # a task that only names an error has no occurrence to look for
     cache, seen = {}, set()
     paths = tracked_source_paths(root)
     boundary = default_handler_boundary(root, prompt, paths, cache)

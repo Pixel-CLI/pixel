@@ -1,5 +1,5 @@
 name = "test-bodies"
-version = "0.1.0"
+version = "0.1.1"
 api = 1
 description = "For a question about tests: the bodies of the test cases whose name or body carries the question's subject, from the test files the brief names and those whose path names the subject, best first"
 run = "probe"
