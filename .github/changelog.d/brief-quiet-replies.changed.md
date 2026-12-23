@@ -1,1 +1,0 @@
-**brief:** a short answer to the agent ("Oui, publie-les", "Yes, merge it", "Garde-les") and an order made only of repository operations ("merge les PR 104 et 105 sans attendre la CI") no longer start a brief; they got about 7 KB of code about something else (#1729).

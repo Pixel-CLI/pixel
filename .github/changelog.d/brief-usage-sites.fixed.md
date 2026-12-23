@@ -1,1 +1,0 @@
-**brief:** The prompt brief quotes the code that uses a symbol before the lines that only import it or mention it in a comment, which stay in the one-line list of sites. Tests mentioned in passing no longer bring test cases, and a task that only names an error no longer starts a search for where one is emitted (#1410).

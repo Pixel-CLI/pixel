@@ -1,1 +1,0 @@
-**daemon:** files that changed while the daemon was stopped (a commit, a pull, a branch switch) are now caught up in the graph when the brief first needs it; before, plain-language prompts got no brief (`graph_stale`) until a graph command such as `pixel who-calls` ran (#1735).

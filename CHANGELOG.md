@@ -7,6 +7,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.9] - 2026-12-23
+
+**TL;DR** — The brief now speaks when it has something to say. It no longer goes missing after a commit in a worktree or a daemon restart, and it stays quiet on short replies and on text the Claude desktop app adds to a prompt.
+
+### Highlights
+
+- **Briefs that stopped arriving are back (#1723, #1734, #1736).** In a linked worktree, plain-language prompts lost their brief about a minute after a commit, until the daemon restarted. A restart, or files changed while the daemon was stopped, had the same effect. The daemon now follows a worktree's own Git directory and catches up what it missed.
+- **Bug-fix requests get a short list of leads (#1724, #1728).** At most 6,000 characters, mixing the code you name with the code closest to the report. On 30 public bugs, two runs each with Opus 5.6 and diagnosis only, the agent cost $6.46 instead of $7.77 and found as many of the places to fix (86 % against 85 %). Requests in French ("corrige ça") are recognised too.
+- **Less noise (#1716, #1720, #1726, #1730, #1732).** "Yes, merge it", "merge PRs 104 and 105" and the desktop app's own notes no longer bring unrelated code. On 24 real prompts that carried the app's widget note, the brief text went from 436 KB to 81 KB.
+- **Renames list every line (#1721).** "Rename `MAX_ROWS` to `ROW_CAP`" gets each tracked line that holds the name, and whether the new one is taken.
+
+### Added
+- **brief:** a prompt that asks to rename one name to another ("rename `MAX_ROWS` to `ROW_CAP`", in English or French) now gets the list of every tracked line that holds the name, documentation and workflows included, and whether the new name is already taken, instead of excerpts of the code around some of them (#1410). ([#1721](https://github.com/Pixel-CLI/pixel/pull/1721))
+
+### Changed
+- **brief:** The documentation sections quoted for a question are chosen on their whole text, not on their heading and first paragraph, and a section that carries little of the question is left out. A question that asks how or why gets them even when it names no part of the code (#1410). ([#1719](https://github.com/Pixel-CLI/pixel/pull/1719))
+- **brief:** a prompt that asks for a bug fix now gets a short list of leads, at most 6,000 characters, that mixes the code it names with the code closest to the report by meaning, instead of up to three parts built from the names alone (#1410). ([#1724](https://github.com/Pixel-CLI/pixel/pull/1724))
+- **brief:** a short answer to the agent ("Oui, publie-les", "Yes, merge it", "Garde-les") and an order made only of repository operations ("merge les PR 104 et 105 sans attendre la CI") no longer start a brief; they got about 7 KB of code about something else (#1729). ([#1730](https://github.com/Pixel-CLI/pixel/pull/1730))
+- **brief:** Python and Rust caller questions now show syntax-checked call sites within a file and cross-file summaries with Python test counts when the graph and source agree. Compact definition briefs identify the indexed match and source check. ([#1703](https://github.com/Pixel-CLI/pixel/pull/1703))
+
+### Fixed
+- **brief:** a `<system-reminder>` that the Claude desktop app writes in front of your prompt no longer steers the brief, and its `<side-sessions-event>` messages no longer start one. `pixel recall` treats those messages as injected, not as yours. ([#1726](https://github.com/Pixel-CLI/pixel/pull/1726))
+- **brief:** a bug fix asked for in French ("corrige ça", "tu peux fixer ça", "merci de corriger") now gets the short list of leads that `fix this` gets; the request was read after the prompt had been put into English words, without the punctuation that tells it from a mention (#1727). ([#1728](https://github.com/Pixel-CLI/pixel/pull/1728))
+- **brief:** The prompt brief quotes less unrelated code. A conditional "when" no longer turns a question about code into a question about history, tests mentioned in passing no longer turn an edit into a question about tests, a backticked name or an apostrophe no longer starts a search for an error message, and two ordinary words next to a spelled name no longer quote an unrelated definition (#1410). ([#1716](https://github.com/Pixel-CLI/pixel/pull/1716))
+- **brief:** The prompt brief quotes the code that uses a symbol before the lines that only import it or mention it in a comment, which stay in the one-line list of sites. Tests mentioned in passing no longer bring test cases, and a task that only names an error no longer starts a search for where one is emitted (#1410). ([#1720](https://github.com/Pixel-CLI/pixel/pull/1720))
+- **brief:** the note the Claude desktop app adds under a prompt after a widget was shown (`<widget_context_hint>`) is no longer read as part of the request; Pixel searched the repository for `widget_context_hint` and `tool_name`, and sent up to 25 KB about them (#1731). ([#1732](https://github.com/Pixel-CLI/pixel/pull/1732))
+- **daemon:** files that changed while the daemon was stopped (a commit, a pull, a branch switch) are now caught up in the graph when the brief first needs it; before, plain-language prompts got no brief (`graph_stale`) until a graph command such as `pixel who-calls` ran (#1735). ([#1736](https://github.com/Pixel-CLI/pixel/pull/1736))
+- **daemon:** after a restart, the prompt brief no longer stays without the code it would quote until some graph command runs: the daemon now checks the graph it finds on disk when the brief first needs it (#1410). ([#1723](https://github.com/Pixel-CLI/pixel/pull/1723))
+- **daemon:** a commit, checkout or reset in a linked worktree is now seen by the daemon, which watches the git directory the worktree's `.git` file points at; before, plain-language prompts there got no brief (`index_stale`) from about a minute after a commit until the daemon restarted (#1733). ([#1734](https://github.com/Pixel-CLI/pixel/pull/1734))
+- **install, doctor:** an older Pixel no longer replaces a newer one unnoticed. `pixel self-update` refuses a build older than the running binary, and `pixel setup` refuses a machine a newer version configured; `--allow-downgrade` overrides both. `pixel doctor` reports a `pixel-dev` from an older release line (`install.side-build`) and the retired prompt files under `~/.local/share/pixel/`. ([#1715](https://github.com/Pixel-CLI/pixel/pull/1715))
+- **who-calls, impact:** Answers about the callers of a Rust symbol now say that callers in test code (`#[test]`, `#[cfg(test)]`) are not in the graph, and give the search that lists them. The hint added to an agent's search says it too (#1717). ([#1718](https://github.com/Pixel-CLI/pixel/pull/1718))
+
 ## [0.12.8] - 2026-12-22
 
 **TL;DR** — On a synthetic 100-file Rust diff, `pixel what-changed` took **154 ms instead of 1.91 s** with identical JSON output. The benefit grew with the diff size. On 17 Ruby questions, optional method excerpts saved Codex **12 shell commands** in each of two runs.
