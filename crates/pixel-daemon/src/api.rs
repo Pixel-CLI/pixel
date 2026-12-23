@@ -1187,14 +1187,19 @@ impl Service {
     }
 
     /// Check the graph on disk against the tree for a `stale_ok` read that
-    /// needs its signature, and tell the replicas.
+    /// needs its signature, catch up a small drift, and tell the replicas.
     ///
     /// Such a read pairs the index with the graph only under a verified
     /// signature. A daemon that just started, or whose last batch left the
     /// graph unsigned, has none: without this it answered `graph_stale` until
     /// some strict graph op ran, and the prompt brief sends none. One walk per
-    /// generation, whatever it finds, and nothing is built or repaired: a
-    /// graph that drifted stays the next strict op's to update.
+    /// generation, whatever it finds.
+    ///
+    /// Files that changed while no daemon ran are in no watcher batch, and a
+    /// batch signs nothing while they differ, so they are refreshed here, as a
+    /// batch of their own. A drift a strict op would answer with a full
+    /// rebuild, or one wider than [`HEAD_CATCH_UP_MAX_PATHS`], is left to it:
+    /// a prompt waits for neither.
     fn verify_stored_graph(&mut self) {
         let state = *self.publication.read_or_recover();
         let db = self.graph_db_path();
@@ -1206,15 +1211,36 @@ impl Service {
             return;
         }
         self.graph_checked = Some(state.generation);
-        if let Ok(Some(delta)) = bridge::tree_delta_cached(&self.root, &db, &mut self.hash_cache)
-            && delta.fresh
-        {
-            self.verified_signature = Some(delta.signature);
+        match bridge::tree_delta_cached(&self.root, &db, &mut self.hash_cache) {
+            Ok(Some(delta)) if delta.fresh => self.verified_signature = Some(delta.signature),
+            Ok(Some(delta)) if catches_up_inline(&delta, incremental_max_pct()) => {
+                self.refresh_drifted(&delta);
+                return;
+            }
+            _ => {}
         }
         if let Some(published) = self.published_snapshot.write_or_recover().as_mut()
             && published.generation == state.generation
         {
             published.graph_signature = self.verified_signature.clone();
+            published.graph_checked = true;
+        }
+    }
+
+    /// Refresh the files of `delta` like a watcher batch, which publishes the
+    /// graph's signature and the snapshot the replicas read. The generation it
+    /// publishes counts as checked even unsigned (another writer holds the
+    /// graph): the next batch gets the next walk, not the next read.
+    fn refresh_drifted(&mut self, delta: &pixel_graph::build::TreeDelta) {
+        let changed = delta.changed.iter().map(|(path, _)| (path.as_str(), false));
+        let removed = delta.removed.iter().map(|path| (path.as_str(), true));
+        let files: Vec<(&str, bool)> = changed.chain(removed).collect();
+        self.refresh_files_inner(&files, false);
+        let generation = self.publication_generation();
+        self.graph_checked = Some(generation);
+        if let Some(published) = self.published_snapshot.write_or_recover().as_mut()
+            && published.generation == generation
+        {
             published.graph_checked = true;
         }
     }
@@ -6398,6 +6424,13 @@ fn incremental_allowed(changed: usize, indexed: usize, pct: u64) -> bool {
     (changed as u128) * 100 <= (indexed as u128) * (pct as u128)
 }
 
+/// Whether the drift is small enough to refresh while a prompt waits: one a
+/// strict op would apply incrementally, and no wider than a HEAD move's.
+fn catches_up_inline(delta: &pixel_graph::build::TreeDelta, pct: u64) -> bool {
+    let changed = delta.changed_count();
+    changed <= HEAD_CATCH_UP_MAX_PATHS && incremental_allowed(changed, delta.indexed_files, pct)
+}
+
 /// The `build` and `phases` blocks of a `graph` answer out of the record
 /// [`Service::ensure_graph`] returned (`None`: the stored graph was kept).
 /// Whatever the build did not spend of `elapsed_ms` went to the check that
@@ -8154,6 +8187,63 @@ mod tests {
         }
         assert!(restarted.graph.is_none(), "no unchecked handle is kept");
         assert_eq!(restarted.git_state.lookups, lookups, "verifying ran git");
+    }
+
+    /// Nothing reports a file changed while no daemon ran. Left alone, it kept
+    /// every later batch from signing the graph too, so plain-language prompts
+    /// got no brief until someone ran a graph command.
+    #[test]
+    fn a_restarted_daemon_should_catch_up_the_files_that_changed_while_it_was_stopped() {
+        let (_scratch, root) = login_repo("stale-ok-restart-catch-up");
+        for n in 0..12 {
+            let source = format!("pub fn filler_{n}() {{}}\n");
+            std::fs::write(root.join(format!("filler_{n}.rs")), source).unwrap();
+        }
+        Service::open(&root).unwrap().ensure_graph().unwrap();
+        std::fs::write(root.join("filler_0.rs"), "pub fn while_stopped() {}\n").unwrap();
+        std::fs::remove_file(root.join("filler_1.rs")).unwrap();
+        let req = relevance_request(true);
+
+        let mut restarted = Service::open(&root).unwrap();
+        restarted.ensure_snapshot_published();
+        let mut replica = restarted.read_replica();
+        assert!(replica.read_answer(&req, &|| None).is_none());
+        let answers = [
+            restarted.handle(req.clone()),
+            replica.read_answer(&req, &|| None).unwrap(),
+        ];
+        for answer in answers {
+            assert_eq!(answer.data()["status"], "available", "{answer:?}");
+        }
+        let delta = pixel_graph::build::tree_delta(&root, &restarted.graph_db_path());
+        assert!(delta.unwrap().unwrap().fresh, "rows, not only a signature");
+
+        // An edit seen by the watch signs the graph again.
+        std::fs::write(root.join("filler_2.rs"), "pub fn later() {}\n").unwrap();
+        restarted.refresh_files(&[("filler_2.rs", false)]);
+        assert_eq!(restarted.handle(req).data()["status"], "available");
+    }
+
+    #[test]
+    fn catches_up_inline_should_leave_a_wide_drift_to_a_strict_op() {
+        let delta = |changed: usize, removed: usize, indexed_files| pixel_graph::build::TreeDelta {
+            fresh: false,
+            changed: vec![("a.rs".into(), 0); changed],
+            removed: vec!["b.rs".into(); removed],
+            indexed_files,
+            signature: String::new(),
+        };
+        assert!(catches_up_inline(&delta(1, 1, 10), 20));
+        assert!(!catches_up_inline(&delta(2, 1, 10), 20), "a full rebuild");
+        let huge = HEAD_CATCH_UP_MAX_PATHS * 100;
+        assert!(catches_up_inline(
+            &delta(HEAD_CATCH_UP_MAX_PATHS, 0, huge),
+            20
+        ));
+        assert!(!catches_up_inline(
+            &delta(HEAD_CATCH_UP_MAX_PATHS, 1, huge),
+            20
+        ));
     }
 
     #[test]

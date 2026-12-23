@@ -391,8 +391,10 @@ and replica compare the signature in their read transaction with the one the
 writer verified and published for the generation. When none was (a restart, or
 a batch that left the graph unsigned), the replica hands the request to the
 writer, which walks the tree once for that generation
-(`Service::verify_stored_graph`) and publishes what it found. Stale facts
-return `graph_stale` only for a graph that drifted, until a strict graph op or
+(`Service::verify_stored_graph`) and publishes what it found. Files that
+changed while no daemon ran are refreshed there like a watcher batch, up to
+the incremental threshold and `HEAD_CATCH_UP_MAX_PATHS`. Stale facts
+return `graph_stale` only for a wider drift, until a strict graph op or
 a signed watcher update repairs it. When `Busy::behind`
 reports an unfinished batch once the answer is computed, `stamp_stale` sets
 `epistemics.staleness_ms` to how long the oldest one has been queued (the
