@@ -498,6 +498,8 @@ pub struct Service {
     graph: Option<GraphStore>,
     /// Captured at validation, never inferred from an arbitrary DB on disk.
     verified_signature: Option<String>,
+    /// The generation [`Self::verify_stored_graph`] last looked at.
+    graph_checked: Option<u64>,
     /// Watcher-driven graph updates that failed (a locked db, an unreadable
     /// row). Counted so `status` shows a daemon that is serving an index it
     /// could not keep in sync.
@@ -745,6 +747,9 @@ pub(crate) struct PublishedSnapshot {
     pub snapshot: SnapshotInfo,
     pub sampled_at: Instant,
     pub graph_signature: Option<String>,
+    /// The writer looked for a signature in this generation: `None` above is
+    /// then an answer, not a question still open.
+    pub graph_checked: bool,
 }
 
 /// Version of a coherently published index/graph pair, not a filesystem snapshot.
@@ -867,6 +872,7 @@ impl Service {
             reader_generation: 0,
             graph: None,
             verified_signature: None,
+            graph_checked: None,
             graph_failures: FailureLog::default(),
             watcher_failures: FailureLog::default(),
             watch: None,
@@ -926,6 +932,7 @@ impl Service {
             reader_generation: 0,
             graph: None,
             verified_signature: None,
+            graph_checked: None,
             graph_failures: FailureLog::default(),
             watcher_failures: FailureLog::default(),
             watch: None,
@@ -1041,6 +1048,13 @@ impl Service {
         }
         let published = self.published_snapshot.read_or_recover().clone()?;
         if published.generation != before.generation {
+            return None;
+        }
+        // Only the writer can verify the graph these facts are bound to.
+        if matches!(req, Request::TargetsFacts { .. })
+            && published.graph_signature.is_none()
+            && !published.graph_checked
+        {
             return None;
         }
         self.graph.as_ref()?.conn().execute_batch("BEGIN").ok()?;
@@ -1169,6 +1183,39 @@ impl Service {
             self.ensure_snapshot_published();
         } else {
             self.refresh_files_inner(&slice, false);
+        }
+    }
+
+    /// Check the graph on disk against the tree for a `stale_ok` read that
+    /// needs its signature, and tell the replicas.
+    ///
+    /// Such a read pairs the index with the graph only under a verified
+    /// signature. A daemon that just started, or whose last batch left the
+    /// graph unsigned, has none: without this it answered `graph_stale` until
+    /// some strict graph op ran, and the prompt brief sends none. One walk per
+    /// generation, whatever it finds, and nothing is built or repaired: a
+    /// graph that drifted stays the next strict op's to update.
+    fn verify_stored_graph(&mut self) {
+        let state = *self.publication.read_or_recover();
+        let db = self.graph_db_path();
+        if self.verified_signature.is_some()
+            || self.graph_checked == Some(state.generation)
+            || state.graph_lagging
+            || !db.exists()
+        {
+            return;
+        }
+        self.graph_checked = Some(state.generation);
+        if let Ok(Some(delta)) = bridge::tree_delta_cached(&self.root, &db, &mut self.hash_cache)
+            && delta.fresh
+        {
+            self.verified_signature = Some(delta.signature);
+        }
+        if let Some(published) = self.published_snapshot.write_or_recover().as_mut()
+            && published.generation == state.generation
+        {
+            published.graph_signature = self.verified_signature.clone();
+            published.graph_checked = true;
         }
     }
 
@@ -1311,6 +1358,7 @@ impl Service {
             snapshot,
             sampled_at,
             graph_signature: self.verified_signature.clone(),
+            graph_checked: self.graph_checked == Some(state.generation),
         });
         self.meaning.nudge(state.generation);
     }
@@ -1895,6 +1943,7 @@ impl Service {
             snapshot: snapshot.clone().compact(),
             sampled_at,
             graph_signature: self.verified_signature.clone(),
+            graph_checked: self.graph_checked == Some(generation),
         });
     }
 
@@ -2425,7 +2474,8 @@ impl Service {
     /// Serve deterministic targets facts only from a fresh published snapshot.
     /// With `relevance_only` the facts are the relevance block and its caps.
     /// When `stale_ok` is set, answers from the published graph generation
-    /// without walking the working tree (matching a read replica).
+    /// without walking the working tree (matching a read replica), but for the
+    /// one walk per generation of [`Self::verify_stored_graph`].
     fn op_targets_facts(
         &mut self,
         task: &str,
@@ -2433,6 +2483,9 @@ impl Service {
         relevance_only: bool,
         stale_ok: bool,
     ) -> Result<Value, String> {
+        if stale_ok && !self.read_only {
+            self.verify_stored_graph();
+        }
         let limit = limit.unwrap_or(pixel_rank::DEFAULT_LIMIT);
         let publication = Arc::clone(&self.publication);
         let state = publication.read_or_recover();
@@ -8073,6 +8126,64 @@ mod tests {
                 &json!({"status":"unavailable","reason":"graph_stale"})
             );
         }
+    }
+
+    /// A restarted daemon finds a graph an earlier process built. The prompt
+    /// brief only sends `stale_ok` reads, so one of them has to get the graph
+    /// verified without waiting for a strict graph op.
+    #[test]
+    fn a_restarted_daemon_should_verify_its_stored_graph_for_a_stale_ok_read() {
+        let (_scratch, root) = login_repo("stale-ok-restart");
+        Service::open(&root).unwrap().ensure_graph().unwrap();
+        let req = relevance_request(true);
+
+        let mut restarted = Service::open(&root).unwrap();
+        restarted.ensure_snapshot_published();
+        let lookups = restarted.git_state.lookups;
+        let mut replica = restarted.read_replica();
+        assert!(
+            replica.read_answer(&req, &|| None).is_none(),
+            "nobody looked at the graph yet: the writer has to"
+        );
+        let answers = [
+            restarted.handle(req.clone()),
+            replica.read_answer(&req, &|| None).unwrap(),
+        ];
+        for answer in answers {
+            assert_eq!(answer.data()["status"], "available", "{answer:?}");
+        }
+        assert!(restarted.graph.is_none(), "no unchecked handle is kept");
+        assert_eq!(restarted.git_state.lookups, lookups, "verifying ran git");
+    }
+
+    #[test]
+    fn a_restarted_daemon_should_walk_once_for_a_drifted_graph_and_not_build_a_missing_one() {
+        let (_scratch, root) = login_repo("stale-ok-restart-drift");
+        let req = relevance_request(true);
+        let mut missing = Service::open(&root).unwrap();
+        assert_eq!(missing.handle(req.clone()).data()["status"], "unavailable");
+        assert!(
+            !missing.graph_db_path().exists(),
+            "a stale read built a graph"
+        );
+
+        missing.ensure_graph().unwrap();
+        let original = std::fs::read(root.join("login.rs")).unwrap();
+        std::fs::write(root.join("login.rs"), "pub fn sign_in() {}\n").unwrap();
+        let stale = json!({"status":"unavailable","reason":"graph_stale"});
+        let mut restarted = Service::open(&root).unwrap();
+        restarted.ensure_snapshot_published();
+        assert_eq!(restarted.handle(req.clone()).data(), &stale);
+        let mut replica = restarted.read_replica();
+        let answer = replica.read_answer(&req, &|| None);
+        assert_eq!(answer.expect("the writer looked already").data(), &stale);
+
+        // No event tells the daemon the file is back: a second walk in the
+        // same generation would find the graph fresh.
+        std::fs::write(root.join("login.rs"), original).unwrap();
+        assert_eq!(restarted.handle(req.clone()).data(), &stale);
+        restarted.publication.write_or_recover().generation += 1;
+        assert_eq!(restarted.handle(req).data()["status"], "available");
     }
 
     /// A replica vouches only for a graph the current extractor wrote: one

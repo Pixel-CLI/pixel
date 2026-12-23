@@ -388,9 +388,12 @@ compatible non-withheld `published_signature` without walking the tree or
 retaining the unchecked handle on `Service`. `resolve` skips git-log churn
 enrichment. Because `targets_facts` combines the index and graph, both writer
 and replica compare the signature in their read transaction with the one the
-writer verified and published for the generation. After a restart, stale
-facts return `graph_stale` until a strict graph check, build or signed watcher
-update establishes that signature. When `Busy::behind`
+writer verified and published for the generation. When none was (a restart, or
+a batch that left the graph unsigned), the replica hands the request to the
+writer, which walks the tree once for that generation
+(`Service::verify_stored_graph`) and publishes what it found. Stale facts
+return `graph_stale` only for a graph that drifted, until a strict graph op or
+a signed watcher update repairs it. When `Busy::behind`
 reports an unfinished batch once the answer is computed, `stamp_stale` sets
 `epistemics.staleness_ms` to how long the oldest one has been queued (the
 debounce before it is not counted) and adds a `STALE_GENERATION` warning
