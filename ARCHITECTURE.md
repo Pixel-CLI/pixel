@@ -1527,7 +1527,8 @@ Code's relay of a subagent, another session or a teammate (`<agent-message …>`
 keeps those turns out of recall's embeddings and session titles, so a new
 envelope is added there, once. The desktop app also writes `<system-reminder>`
 blocks in front of what the user typed: `user_request` drops the ones that open
-the prompt. Codex's IDE extension writes a listing of the
+the prompt. It also drops the `<widget_context_hint>` note the app ends a
+prompt with once the session has shown a widget. Codex's IDE extension writes a listing of the
 attached files above a `## My request:` heading; only the text under the first
 such heading (`user_request`) is the user's, for the continuation check and the
 typed text alike.
