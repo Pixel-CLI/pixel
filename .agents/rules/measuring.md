@@ -61,3 +61,14 @@ seconds and would have caught the case beside it.
   with every installed Codex hook untrusted. For a live claim, use
   `--review-pixel-hooks` and check each scored thread’s prompt-specific
   delivery receipt, including the empty hook cache for a brief-off control.
+
+- **Repeating a prompt makes the brief look free (verified 2026-12-23).** From
+  the second repetition on, the provider reads the whole prompt from its cache
+  (Claude Opus: $0.20/M read against $8/M written for one hour), so a longer
+  brief costs almost nothing in the measurement and its full price to a user
+  who asks once. The live A/B of #1719 said $0.030 per run where a first
+  question costs $0.096, and #1720's gain did not show at all. Put a unique
+  line at the head of each run's prompt, or price the first turn again from the
+  transcript. A runner that lets the hook add the brief after the prompt needs
+  the unique line in the prompt. `scripts/bench/ab-brief-live.py` records the
+  cache reads but does neither yet.
