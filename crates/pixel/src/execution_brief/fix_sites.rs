@@ -41,9 +41,13 @@ const CLOSING: &str = "Do not reread these lines. Search only for what they leav
 const DATA: &[&str] = &["json", "lock", "md", "rst", "toml", "txt", "yaml", "yml"];
 
 static FIX: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
+    Regex::new(concat!(
         r"(?i)(?:^|[.!?:;,\n]\s*|\b(?:please|to|and|then|you|let's|must|should|peux-tu|de|à|et|puis|faut)\s+)(?:fix|repair|debug|corrige[rz]?|répare[rz]?)\b",
-    )
+        // "tu peux me corriger ça", "vas-y corrige", "tu me fixes ça".
+        r"|\b(?:tu|vas[-\s]y|peux|pourrais|faudrait|faut|te\s+laisse|merci\s+de)\s+(?:(?:me|m'y|le|la|les|nous|bien|vouloir)\s+)*(?:corrige[rs]?|r[ée]pare[rs]?|fixe[rs]?|d[ée]bugue[rs]?)\b",
+        // Verbs with another common sense need what they are asked about.
+        r"|(?:^|[.!?:;,\n]\s*|\b(?:tu|peux|pourrais|me|vas[-\s]y|et|puis|merci\s+de|bien\s+vouloir)\s+)(?:fixe[rs]?|r[ée]pare[rs]?|r[èée]gle[rs]?|arrange[rs]?|r[ée]sou(?:s|dre))(?:[-\s]+(?:moi|nous))?[-\s]+(?:[çc]a\b|(?:le|la|les|ce|cette|ces)\s+(?:bugs?|probl[èe]mes?|soucis?|erreurs?|crashs?)\b)",
+    ))
     .expect("the fix pattern is a literal")
 });
 
@@ -307,6 +311,11 @@ mod tests {
             "Files go missing.\nPlease fix",
             "L'export perd les flèches, corrige ça",
             "il faut réparer le parseur",
+            "l'export perd les fleches, tu peux me corriger ca",
+            "vas-y fixe moi ça stp",
+            "Merci de bien vouloir corriger ce comportement.",
+            "Je te laisse corriger, merci d'avance.",
+            "Pourrais-tu résoudre ce problème ?",
         ] {
             assert!(asks_to_fix(typed), "{typed}");
         }
@@ -316,6 +325,9 @@ mod tests {
             "where is the prefix computed",
             "add a `--fix` flag to the command",
             "why does the fixture use a fixed port",
+            "quel commit a corrigé le lien du guide",
+            "où est définie la règle de tri, elle est fixe ?",
+            "la prochaine version corrigera l'export",
         ] {
             assert!(!asks_to_fix(typed), "{typed}");
         }
