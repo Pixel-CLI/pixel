@@ -1348,6 +1348,15 @@ inside `hook_input::exit_0_after`, which catches the unwind, keeps whatever
 response was already printed and adds nothing, so the panic message goes to
 stderr and never turns into exit 101.
 
+### The brief of a rename
+
+A prompt that asks to rename one name to another gets the list of the lines that hold it instead of a region pack
+(`rename_sites.rs`): one `git grep` over the tracked files once the brief is done, at most 250 ms, each line quoted
+under its file whatever its language, with whether the new name is taken and which longer names hold the old one. It
+replaces the pack and the probes' blocks. A credential-shaped path is listed without its text. When the list does not
+fit the hook parts the lines are given by number; when that does not fit either, or git does not answer in time, the
+ordinary brief stands. It also stands when the prompt asks for more work beside the rename.
+
 ### A brief larger than one hook
 
 Claude Code caps the `additionalContext` of one `UserPromptSubmit` hook at

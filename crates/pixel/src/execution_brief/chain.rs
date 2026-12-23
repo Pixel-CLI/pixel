@@ -46,6 +46,7 @@ use super::kinds::{self, ChangeScope, Changes, FlowNode, KindInput, RepoMap};
 use super::probes;
 use super::region_pack;
 use super::relevance::{self, Basis, GateInput, RelevanceInput, Tier};
+use super::rename_sites;
 use super::routes::QuestionKind;
 use super::scoped_calls;
 use super::sent::{self, Seen};
@@ -3082,6 +3083,21 @@ impl Pending {
         self.finish_with_record().text
     }
 
+    /// The brief of a prompt that asks for a rename, when the brief may speak.
+    fn renamed(&self, brief: &Brief) -> Option<rename_sites::Renamed> {
+        let setup = self.probes.as_ref()?;
+        if brief.silenced || matches!(brief.admission, Admission::Denied(_)) {
+            return None;
+        }
+        let mut limit = brief.pack_limit;
+        if let Some(max_bytes) = setup.max_bytes {
+            limit.chars = limit
+                .chars
+                .min(max_bytes.saturating_sub(SKILL_LINE.len() + 1));
+        }
+        rename_sites::brief(&setup.root, &self.task, limit, self.deadline)
+    }
+
     fn probe_stage(
         &self,
         brief: &Brief,
@@ -3186,12 +3202,26 @@ impl Pending {
         };
         let mut render_ms = millis(render_started.elapsed());
         let probe_started = Instant::now();
-        let packed = text.clone();
-        let (text, probe_runs) = self.probe_stage(&brief, text);
-        let text = self.roster_after_probes(&brief, packed.as_deref(), text);
+        // A rename is answered by the list of its lines alone: nothing the
+        // pack or the probes quote is read.
+        let renamed = self.renamed(&brief);
+        let (text, probe_runs) = if let Some(renamed) = &renamed {
+            // The list marks no source range as sent.
+            stats = AnswerStats::default();
+            (Some(renamed.text.clone()), Vec::new())
+        } else {
+            let packed = text.clone();
+            let (text, runs) = self.probe_stage(&brief, text);
+            (
+                self.roster_after_probes(&brief, packed.as_deref(), text),
+                runs,
+            )
+        };
         let text = text.map(|text| format!("{}\n{SKILL_LINE}", text.trim_end_matches('\n')));
         let probe_ms = (!probe_runs.is_empty()).then(|| millis(probe_started.elapsed()));
-        let mut paths = if text.is_some() {
+        let mut paths = if let Some(renamed) = renamed {
+            renamed.paths
+        } else if text.is_some() {
             brief.injected_paths(stats.pack_bytes > 0)
         } else {
             Vec::new()
