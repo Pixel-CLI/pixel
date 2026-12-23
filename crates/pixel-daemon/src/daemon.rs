@@ -352,6 +352,9 @@ struct WatchChanges {
 #[derive(Clone)]
 struct WatchIngress {
     root: PathBuf,
+    /// Where git writes `HEAD` when `<root>/.git` is a file: the watch covers
+    /// it for head moves only, and none of its files is a change to index.
+    linked_git_dir: Option<PathBuf>,
     tx: mpsc::Sender<Msg>,
     state: Arc<Mutex<WatchState>>,
 }
@@ -359,15 +362,23 @@ struct WatchIngress {
 impl WatchIngress {
     fn new(root: PathBuf, tx: mpsc::Sender<Msg>) -> Self {
         Self {
+            linked_git_dir: pixel_git::linked_git_dir(&root),
             root,
             tx,
             state: Arc::default(),
         }
     }
 
+    fn ignores(&self, path: &Path) -> bool {
+        self.linked_git_dir
+            .as_ref()
+            .is_some_and(|dir| path.starts_with(dir))
+            || ignored_event_path(&self.root, path)
+    }
+
     fn event(&self, event: notify::Event) {
         let rescan = event.need_rescan();
-        let git_moved = moves_head(&self.root, &event);
+        let git_moved = moves_head(&self.root, self.linked_git_dir.as_deref(), &event);
         let ignored = matches!(
             event.kind,
             notify::EventKind::Access(_)
@@ -379,13 +390,8 @@ impl WatchIngress {
             notify::EventKind::Create(_)
                 | notify::EventKind::Modify(notify::event::ModifyKind::Name(_))
         );
-        let relevant = rescan
-            || git_moved
-            || (!ignored
-                && event
-                    .paths
-                    .iter()
-                    .any(|path| !ignored_event_path(&self.root, path)));
+        let relevant =
+            rescan || git_moved || (!ignored && event.paths.iter().any(|path| !self.ignores(path)));
         if !relevant {
             return;
         }
@@ -398,7 +404,7 @@ impl WatchIngress {
             state.created_dirs.clear();
         } else if !ignored && !state.rescan {
             for path in event.paths {
-                if ignored_event_path(&self.root, &path) {
+                if self.ignores(&path) {
                     continue;
                 }
                 state.paths.insert(path.clone(), removed);
@@ -872,17 +878,21 @@ impl Watch for RecursiveWatch {
     }
 }
 
-/// Watch every path recursively: the macOS registration, where FSEvents
-/// walks nothing and holds no descriptor per directory.
+/// Watch every path recursively, and the git directory of a linked worktree
+/// with it: the macOS registration, where FSEvents walks nothing and holds no
+/// descriptor per directory.
 #[cfg_attr(test, mutants::skip)] // adapter over the notify backend; the loop's handling is tested
 fn register_recursive_watch(
     paths: Vec<PathBuf>,
     ingress: WatchIngress,
 ) -> Result<Registered, String> {
     let mut watcher = forwarding_watcher(ingress)?;
-    for path in &paths {
+    let linked = paths
+        .iter()
+        .filter_map(|root| pixel_git::linked_git_dir(root));
+    for path in paths.iter().cloned().chain(linked) {
         watcher
-            .watch(path, RecursiveMode::Recursive)
+            .watch(&path, RecursiveMode::Recursive)
             .map_err(|e| format!("watch {}: {e}", path.display()))?;
     }
     let git_dir = paths.iter().any(|root| root.join(".git").is_dir());
@@ -975,8 +985,9 @@ fn pruned_watch_dirs(roots: &[PathBuf]) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     for root in roots {
         dirs.extend(unignored_tree(root, false).dirs);
+        let git_dir = pixel_git::linked_git_dir(root).unwrap_or_else(|| root.join(".git"));
         for sub in GIT_WATCHED_DIRS {
-            let dir = root.join(".git").join(sub);
+            let dir = git_dir.join(sub);
             if dir.is_dir() {
                 dirs.push(dir);
             }
@@ -985,7 +996,8 @@ fn pruned_watch_dirs(roots: &[PathBuf]) -> Vec<PathBuf> {
     dirs
 }
 
-/// The directories of `<root>/.git` a pruned watch keeps: `info` for its
+/// The directories of `<root>/.git`, or of the git directory it points at in
+/// a linked worktree, a pruned watch keeps: `info` for its
 /// `exclude` file, the directory itself for `HEAD` and `packed-refs`, and
 /// `logs` for the `HEAD` reflog every commit, checkout and reset appends to.
 const GIT_WATCHED_DIRS: [&str; 3] = ["", "info", "logs"];
@@ -1774,10 +1786,11 @@ fn root_replaced(root: &Path, opened: Option<(u64, u64)>) -> bool {
 }
 
 /// An event that moved HEAD or a branch of the repository at `root`: a
-/// write to `.git/HEAD`, its reflog, `packed-refs` or a branch ref. Reads
-/// are not (every `git` run opens `HEAD`), and neither is `.git/index`,
-/// which `git status` itself rewrites.
-fn moves_head(root: &Path, ev: &notify::Event) -> bool {
+/// write to `.git/HEAD`, its reflog, `packed-refs` or a branch ref, or to the
+/// same file of `linked_git_dir`, where a linked worktree keeps its own `HEAD`
+/// and reflog. Reads are not (every `git` run opens `HEAD`), and neither is
+/// `.git/index`, which `git status` itself rewrites.
+fn moves_head(root: &Path, linked_git_dir: Option<&Path>, ev: &notify::Event) -> bool {
     if matches!(
         ev.kind,
         notify::EventKind::Access(_)
@@ -1785,7 +1798,7 @@ fn moves_head(root: &Path, ev: &notify::Event) -> bool {
     ) {
         return false;
     }
-    let git_dir = root.join(".git");
+    let git_dir = linked_git_dir.map_or_else(|| root.join(".git"), Path::to_path_buf);
     ev.paths.iter().any(|path| {
         path.strip_prefix(&git_dir).is_ok_and(|rel| {
             rel == Path::new("HEAD")
@@ -4079,10 +4092,14 @@ mod tests {
             ".git/packed-refs",
             ".git/refs/heads/main",
         ] {
-            assert!(moves_head(root, &event(write(), path)), "{path}");
+            assert!(moves_head(root, None, &event(write(), path)), "{path}");
         }
         let created = notify::EventKind::Create(notify::event::CreateKind::File);
-        assert!(moves_head(root, &event(created, ".git/refs/heads/topic/x")));
+        assert!(moves_head(
+            root,
+            None,
+            &event(created, ".git/refs/heads/topic/x")
+        ));
         for path in [
             ".git/index",
             ".git/refs/remotes/origin/main",
@@ -4090,15 +4107,109 @@ mod tests {
             "HEAD",
             "src/HEAD",
         ] {
-            assert!(!moves_head(root, &event(write(), path)), "{path}");
+            assert!(!moves_head(root, None, &event(write(), path)), "{path}");
         }
         let read = notify::EventKind::Access(notify::event::AccessKind::Open(
             notify::event::AccessMode::Read,
         ));
         assert!(
-            !moves_head(root, &event(read, ".git/HEAD")),
+            !moves_head(root, None, &event(read, ".git/HEAD")),
             "a read moves nothing"
         );
+    }
+
+    /// A linked worktree's `.git` is a file: its `HEAD` moves in the main
+    /// checkout's `.git/worktrees/<name>`, and a sibling's move is not its own.
+    #[test]
+    fn moves_head_should_read_a_linked_worktree_in_its_own_git_directory() {
+        let (root, linked) = (Path::new("/wt"), Path::new("/repo/.git/worktrees/wt"));
+        let moves = |path: &str| {
+            let write = notify::EventKind::Modify(notify::event::ModifyKind::Data(
+                notify::event::DataChange::Any,
+            ));
+            moves_head(
+                root,
+                Some(linked),
+                &notify::Event::new(write).add_path(path.into()),
+            )
+        };
+        assert!(moves("/repo/.git/worktrees/wt/HEAD"));
+        assert!(moves("/repo/.git/worktrees/wt/logs/HEAD"));
+        assert!(!moves("/repo/.git/worktrees/wt/index"));
+        assert!(!moves("/repo/.git/worktrees/other/logs/HEAD"));
+        assert!(!moves("/repo/.git/HEAD"));
+    }
+
+    /// `(scratch, worktree, the worktree's git directory)`. The git
+    /// directory sits under no `.git`, as `--separate-git-dir` leaves it, so
+    /// only the ingress can tell its files from the project's.
+    fn linked_worktree(tag: &str) -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let (scratch, base) = scratch_root(tag);
+        let (main, root) = (base.join("main"), base.join("wt"));
+        std::fs::create_dir(&main).unwrap();
+        let store = base.join("store");
+        git_in(
+            &main,
+            &["init", "-q", "--separate-git-dir", store.to_str().unwrap()],
+        );
+        std::fs::write(main.join("a.rs"), "fn alphaNeedle() {}\n").unwrap();
+        git_in(&main, &["add", "."]);
+        git_in(&main, &["commit", "-qm", "initial"]);
+        git_in(
+            &main,
+            &["worktree", "add", "-q", "-b", "wt", root.to_str().unwrap()],
+        );
+        (scratch, root, store.join("worktrees/wt"))
+    }
+
+    #[test]
+    fn pruned_watch_dirs_should_follow_a_linked_worktree_to_its_git_directory() {
+        let (_scratch, root, git_dir) = linked_worktree("pruned-linked");
+        assert_eq!(
+            pruned_watch_dirs(std::slice::from_ref(&root)),
+            [root.clone(), git_dir.clone(), git_dir.join("logs")]
+        );
+    }
+
+    /// A commit in a linked worktree writes nothing under its root but the
+    /// files it changes. Unseen, it left the index answering for the previous
+    /// HEAD, and every plain-language prompt lost its brief (`index_stale`)
+    /// until the daemon restarted.
+    #[test]
+    fn a_commit_in_a_linked_worktree_should_reach_git_moved_under_either_watch() {
+        let registrars: [(&str, Registrar); 2] = [
+            ("pruned", Box::new(register_pruned_watch)),
+            ("recursive", Box::new(register_recursive_watch)),
+        ];
+        for (name, register) in registrars {
+            let (_scratch, root, _) = linked_worktree("linked-live");
+            let (reports, report) = mpsc::channel();
+            let (applied, batches) = mpsc::channel();
+            let (moved, head_moves) = mpsc::channel();
+            let corpus = ObservedCorpus {
+                root: root.clone(),
+                reports,
+                applied,
+                moved,
+            };
+            let daemon = std::thread::spawn(move || run_corpus_with(corpus, register));
+            let report = report.recv_timeout(Duration::from_secs(10));
+            git_in(&root, &["commit", "-q", "--allow-empty", "-m", "moved"]);
+            let head_moved = head_moves.recv_timeout(Duration::from_secs(10));
+            shutdown(&socket_path(&root)).expect("shutdown");
+            daemon.join().unwrap().unwrap();
+            assert!(head_moved.is_ok(), "{name}: the commit went unseen");
+            assert!(
+                !report.expect("the watch registers").git_dir,
+                "{name}: branch refs live elsewhere, so HEAD keeps its short cache"
+            );
+            let indexed: Vec<PathBuf> =
+                batches.try_iter().flatten().map(|(path, _)| path).collect();
+            assert!(
+                indexed.iter().all(|path| path.starts_with(&root)),
+                "{name}: git's own files are not changes: {indexed:?}"
+            );
+        }
     }
 
     /// Records the directories the loop extends the watch to, and answers

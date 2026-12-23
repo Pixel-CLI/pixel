@@ -111,6 +111,18 @@ fn discover_root_impl(start: &Path, follow: FollowSubmodules) -> Option<PathBuf>
     }
 }
 
+/// The git directory of a checkout whose `.git` is a *file* (a linked
+/// worktree, a submodule), canonical: where git writes that checkout's `HEAD`
+/// and reflog. `None` when `.git` is a directory, is missing, or points at
+/// nothing.
+pub fn linked_git_dir(root: &Path) -> Option<PathBuf> {
+    // `join` keeps an absolute target as it is.
+    root.join(gitdir_target(&root.join(".git"))?)
+        .canonicalize()
+        .ok()
+        .filter(|dir| dir.is_dir())
+}
+
 /// Read the `gitdir: <path>` target out of a `.git` *file* (submodule /
 /// worktree redirect). Returns `None` if the file has no `gitdir:` line;
 /// the returned path is taken verbatim from the redirect (it may be relative
@@ -150,6 +162,33 @@ fn is_under_ancestor_git_modules(cur: &Path, target: &Path) -> bool {
 mod tests {
     use super::*;
     use std::process::Command;
+
+    #[test]
+    fn linked_git_dir_should_follow_an_absolute_or_relative_redirect_only() {
+        let scratch = tempfile::tempdir().unwrap();
+        let base = scratch.path().canonicalize().unwrap();
+        let real = base.join("main/.git/worktrees/wt");
+        let root = base.join("wt");
+        std::fs::create_dir_all(&real).unwrap();
+        std::fs::create_dir_all(&root).unwrap();
+        assert_eq!(linked_git_dir(&root), None, "no .git");
+        assert_eq!(linked_git_dir(&base.join("main")), None, "a .git directory");
+        for target in [
+            real.display().to_string(),
+            "../main/.git/worktrees/wt".to_string(),
+        ] {
+            std::fs::write(root.join(".git"), format!("gitdir: {target}\n")).unwrap();
+            assert_eq!(linked_git_dir(&root), Some(real.clone()), "{target}");
+        }
+        std::fs::write(real.join("HEAD"), "ref: refs/heads/wt\n").unwrap();
+        for target in [
+            "../main/.git/worktrees/gone",
+            "../main/.git/worktrees/wt/HEAD",
+        ] {
+            std::fs::write(root.join(".git"), format!("gitdir: {target}\n")).unwrap();
+            assert_eq!(linked_git_dir(&root), None, "{target}");
+        }
+    }
 
     #[test]
     fn ancestor_modules_dir_alone_does_not_make_a_submodule() {

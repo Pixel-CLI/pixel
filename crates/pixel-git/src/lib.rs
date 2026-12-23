@@ -39,7 +39,7 @@ mod runner;
 pub mod sidecar;
 
 pub use batch::BatchObject;
-pub use discover::{discover_root, discover_root_follow_submodules};
+pub use discover::{discover_root, discover_root_follow_submodules, linked_git_dir};
 pub use error::GitError;
 pub use redact::redact;
 pub use ref_guard::{end_of_options, validate_ref};

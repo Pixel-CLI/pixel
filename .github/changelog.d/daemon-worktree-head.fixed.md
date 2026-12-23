@@ -1,0 +1,1 @@
+**daemon:** a commit, checkout or reset in a linked worktree is now seen by the daemon, which watches the git directory the worktree's `.git` file points at; before, plain-language prompts there got no brief (`index_stale`) from about a minute after a commit until the daemon restarted (#1733).
