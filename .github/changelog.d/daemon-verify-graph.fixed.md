@@ -1,1 +1,0 @@
-**daemon:** after a restart, the prompt brief no longer stays without the code it would quote until some graph command runs: the daemon now checks the graph it finds on disk when the brief first needs it (#1410).

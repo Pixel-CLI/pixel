@@ -1,1 +1,0 @@
-**who-calls, impact:** Answers about the callers of a Rust symbol now say that callers in test code (`#[test]`, `#[cfg(test)]`) are not in the graph, and give the search that lists them. The hint added to an agent's search says it too (#1717).

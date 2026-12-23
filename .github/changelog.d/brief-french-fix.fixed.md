@@ -1,1 +1,0 @@
-**brief:** a bug fix asked for in French ("corrige ça", "tu peux fixer ça", "merci de corriger") now gets the short list of leads that `fix this` gets; the request was read after the prompt had been put into English words, without the punctuation that tells it from a mention (#1727).
