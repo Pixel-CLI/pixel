@@ -1,0 +1,1 @@
+**brief:** a prompt that asks for a bug fix now gets a short list of leads, at most 6,000 characters, that mixes the code it names with the code closest to the report by meaning, instead of up to three parts built from the names alone (#1410).
