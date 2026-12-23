@@ -1514,8 +1514,12 @@ that comes down to operations, one content word or a link stays declined. The
 decision log's `typed` is the excerpt, credential shapes masked like any typed
 text; a declined paste logs nothing of it.
 
-An acknowledgement, a greeting and a harness envelope start no brief
-(`prompt_continuation.rs`). A prompt is an envelope when it opens, after any
+An acknowledgement, a greeting, a short answer to the agent and a harness
+envelope start no brief (`prompt_continuation.rs`). An answer is at most five
+words that open with an agreement or a refusal (`Oui, publie-les`), or four
+whose object is a pronoun joined to the verb (`Garde-les`), none shaped like
+code (`answers_the_agent`). Length alone never closes a prompt: a short task
+scores as low on the relevance model as an answer does. A prompt is an envelope when it opens, after any
 leading `<system-reminder>` block (with or without attributes), with one of
 recall's `ORCHESTRATOR_PREFIXES` (`pixel_recall::intent`):
 `<task-notification>`, a command wrapper, the desktop app's

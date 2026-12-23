@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 //! Which prompts are continuations rather than tasks: acknowledgements,
-//! greetings and the envelopes a harness submits on the user's behalf. The
+//! greetings, short answers to what the agent proposed and the envelopes a harness submits on the user's behalf. The
 //! per-prompt evidence brief skips them.
 
 /// Trivial continuations that are almost certainly not new tasks, and
@@ -88,7 +88,77 @@ pub(crate) fn is_trivial_continuation(prompt: &str) -> bool {
             return true;
         }
     }
-    false
+    answers_the_agent(user_request(prompt).trim())
+}
+
+/// The most words of an answer that opens with an agreement or a refusal.
+/// A longer one says something of its own ("oui, et ajoute un cache au
+/// daemon").
+const ANSWER_WORDS: usize = 5;
+
+/// The most words of a message whose object is a pronoun joined to its verb.
+const PRONOUN_WORDS: usize = 4;
+
+/// Words that open an answer whatever follows them.
+const AGREEMENTS: &[&str] = &["oui", "yes", "yep", "yeah"];
+
+/// Words that open an answer only before a punctuation mark: `no color
+/// output` and `ok status` are about the code. `go` and `vas-y` are left out:
+/// what follows them is a new order (`vas-y, corrige auth`).
+const AGREEMENTS_BEFORE_A_STOP: &[&str] = &["non", "no", "nope", "ok", "okay", "d'accord"];
+
+/// The pronouns French joins to an imperative (`publie-les`, `mets-la`).
+const JOINED_PRONOUNS: &[&str] = &["le", "la", "les", "lui", "leur"];
+
+/// Whether `typed` is a short answer to what the agent just proposed: an
+/// agreement or a refusal and a few words (`Oui, publie-les`, `Yes, merge
+/// it`), or an order whose object is a pronoun (`Garde-les`). What it is about
+/// was said in the session, so its own words place nothing in the repository
+/// and the brief they get is about other code. The form decides, never the
+/// length alone: `corrige l'export en svg` is as short and is a task. A word
+/// shaped like code keeps the message a task (`Oui, GraphStore`).
+fn answers_the_agent(typed: &str) -> bool {
+    let words: Vec<&str> = typed.split_whitespace().collect();
+    if words.len() > ANSWER_WORDS || words.iter().any(|word| is_code_shaped(word)) {
+        return false;
+    }
+    let Some(first) = words.first() else {
+        return false;
+    };
+    let opening = plain(first);
+    let stopped = first.ends_with([',', '.', ';', ':', '!'])
+        || words
+            .get(1)
+            .is_some_and(|word| !word.contains(char::is_alphanumeric));
+    if AGREEMENTS.contains(&opening.as_str())
+        || (stopped && AGREEMENTS_BEFORE_A_STOP.contains(&opening.as_str()))
+    {
+        return true;
+    }
+    words.len() <= PRONOUN_WORDS
+        && opening
+            .rsplit_once('-')
+            .is_some_and(|(verb, pronoun)| !verb.is_empty() && JOINED_PRONOUNS.contains(&pronoun))
+}
+
+/// `word` in lower case, with a straight apostrophe and no punctuation around.
+fn plain(word: &str) -> String {
+    word.replace('’', "'")
+        .trim_matches(|ch: char| !ch.is_alphanumeric())
+        .to_lowercase()
+}
+
+/// Whether `word` can only be read as code: a quoted name, a path, a name with
+/// a dot or an underscore between letters, or one that changes case inside.
+fn is_code_shaped(word: &str) -> bool {
+    let word = word.trim_end_matches(['.', ',', ';', ':', '!', '?']);
+    let chars: Vec<char> = word.chars().collect();
+    word.contains(['`', '_', '/', '(', '@'])
+        || word.contains("::")
+        || chars.windows(2).any(|pair| {
+            (pair[0].is_lowercase() && pair[1].is_uppercase())
+                || (pair[0] == '.' && pair[1].is_alphabetic())
+        })
 }
 
 /// The headings Codex's IDE extension writes above what the user typed,
@@ -167,6 +237,58 @@ mod tests {
         assert!(is_trivial_continuation("sounds good"));
         assert!(is_trivial_continuation("ship it"));
         assert!(is_trivial_continuation(""));
+    }
+
+    /// What "les" or "it" names was said in the session: the words left place
+    /// nothing, and the brief they got quoted code about something else.
+    #[test]
+    fn an_answer_to_the_agent_should_skip_evidence() {
+        for answer in [
+            "Oui, publie-les",
+            "Oui, corrige l'export",
+            "Oui vas y continue",
+            "Oui, trie-les et implemente les",
+            "Yes, merge #374",
+            "Yes, validate 1.0.5",
+            "yes please rewrite it",
+            "Non, plus tard",
+            "Ok, lance le lot 2",
+            "D’accord, fais comme ça",
+            "Garde-les",
+            "poste-le sur #4837",
+            "Mets-la à jour",
+        ] {
+            assert!(is_trivial_continuation(answer), "{answer}");
+            assert!(is_trivial_continuation(&format!(
+                "<system-reminder>\nA note.\n</system-reminder>\n\n{answer}"
+            )));
+        }
+    }
+
+    /// As short as an answer, but each says itself what it is about.
+    #[test]
+    fn a_short_task_should_keep_its_evidence() {
+        for task in [
+            "corrige l'export en svg",
+            "how are cookies merged",
+            "add a retry option",
+            "no color output on windows",
+            "go modules cache is stale",
+            "ok status never returned",
+            "non ascii paths crash",
+            "go, fix auth",
+            "Oui, GraphStore",
+            "Oui, corrige `watch_ready`",
+            "Yes, fix src/parser.rs",
+            "Yes, drop graph.db first",
+            "Oui, et ajoute un cache au daemon",
+            "Range-les par date de création",
+            "auto-merge the lockfile",
+            "là-bas la sélection saute",
+            "-la",
+        ] {
+            assert!(!is_trivial_continuation(task), "{task}");
+        }
     }
 
     #[test]
