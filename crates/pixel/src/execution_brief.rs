@@ -25,6 +25,7 @@ mod locator;
 pub(crate) mod probes;
 pub(crate) mod region_pack;
 pub(crate) mod relevance;
+mod rename_sites;
 pub(crate) mod routes;
 mod scoped_calls;
 pub(crate) mod sent;
