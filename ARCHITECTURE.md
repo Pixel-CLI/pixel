@@ -1550,8 +1550,9 @@ replaced by the English words of the imported lexicon
 (`crates/mvp-lexicon/fr-en.tsv`), or kept with its accents folded; a
 code-shaped token is kept as typed, and a French question word among the
 first three becomes its English opener for the gate's `question`. The
-signal above, the decision log's `typed` and the probes still read the text
-as typed. An English prompt is never rewritten.
+signal above, the decision log's `typed`, the request for a fix
+(`fix_sites::asks_to_fix`, which knows the French ways to ask) and the probes
+still read the text as typed. An English prompt is never rewritten.
 
 The gate (`execution_brief/relevance.rs`, constants in `gate_model.rs`) has
 no language model in it. From the daemon's `facts.relevance` (`targets_facts`

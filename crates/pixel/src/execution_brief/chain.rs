@@ -3660,6 +3660,9 @@ where
     } else {
         typed
     };
+    // Asked of the text as typed: the English of a French one holds no
+    // punctuation, which is how the request is told from a mention.
+    let to_fix = fix_sites::asks_to_fix(&task);
     // The session's files are collected beside the worker, inside their own
     // short window, and only a prompt that is going to be briefed pays for it.
     let context_deadline = (started + session_paths::CONTEXT_WINDOW).min(deadline);
@@ -3685,6 +3688,7 @@ where
                 judge: &judge,
                 model,
                 context: &context,
+                to_fix,
             };
             work(&job, open, scoped.as_ref());
             edit(&worker, |brief| brief.worked_at = Some(Instant::now()));
@@ -3718,15 +3722,15 @@ struct Job<'a, J> {
     model: Model,
     /// The session's files on their way, and when they stop being waited for.
     context: &'a Option<(Receiver<SessionPaths>, Instant)>,
+    /// Whether the prompt, as typed, asks for a fix.
+    to_fix: bool,
 }
 
 /// Collect what [`fix_sites::brief`] quotes, for a prompt that asks for a fix.
 /// First: a few milliseconds, and the searches after it may use the window.
 fn fix_leads(typed: &str, evidence: &dyn Evidence, state: &Mutex<Brief>, deadline: Instant) {
-    if fix_sites::asks_to_fix(typed) {
-        let leads = fix_sites::leads(typed, evidence, deadline);
-        edit(state, |brief| brief.fix = Some(leads));
-    }
+    let leads = fix_sites::leads(typed, evidence, deadline);
+    edit(state, |brief| brief.fix = Some(leads));
 }
 
 /// The worker of one brief: plan, ask, run.
@@ -3744,6 +3748,7 @@ where
         judge,
         model,
         context,
+        to_fix,
     } = *job;
     if let Some(query) = scoped {
         let evidence = open(deadline);
@@ -3767,7 +3772,9 @@ where
             brief.route = Some(evidence.route());
             brief.staleness = evidence.staleness();
         });
-        fix_leads(typed, evidence.as_ref(), state, deadline);
+        if to_fix {
+            fix_leads(typed, evidence.as_ref(), state, deadline);
+        }
         run(&plan, evidence.as_ref(), state, deadline);
         return;
     }
@@ -3776,7 +3783,9 @@ where
         brief.route = Some(evidence.route());
         brief.staleness = evidence.staleness();
     });
-    fix_leads(typed, evidence.as_ref(), state, deadline);
+    if to_fix {
+        fix_leads(typed, evidence.as_ref(), state, deadline);
+    }
     let kind = QuestionKind::heuristic(typed, &Anchors::from_text(typed));
     // The session's files: they boost the leads, and a short follow-up that
     // the words alone cannot place is let through on them.
@@ -8792,6 +8801,7 @@ mod tests {
                 model_high,
                 Around {
                     pack: region_pack::Limit::of(3),
+                    french: true,
                     ..Around::default()
                 },
             )
@@ -8821,6 +8831,10 @@ mod tests {
         for asked in [
             "the daemon loses changes made during startup, fix it",
             "`watch_ready` gives up too early. Fix it.",
+            // Searched in English words, asked in French: the request has to
+            // be read before the translation drops its punctuation.
+            "le daemon perd les changements faits pendant le démarrage.\n\nCorrige ça.",
+            "`watch_ready` abandonne trop tôt dans le daemon, tu peux me fixer ça",
         ] {
             let _ = std::fs::remove_dir_all(dir.path().join(pixel_index::index::SHARD_DIR));
             std::fs::create_dir_all(dir.path().join(pixel_index::index::SHARD_DIR)).unwrap();
