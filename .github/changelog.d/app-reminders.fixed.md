@@ -1,0 +1,1 @@
+**brief:** a `<system-reminder>` that the Claude desktop app writes in front of your prompt no longer steers the brief, and its `<side-sessions-event>` messages no longer start one. `pixel recall` treats those messages as injected, not as yours.
