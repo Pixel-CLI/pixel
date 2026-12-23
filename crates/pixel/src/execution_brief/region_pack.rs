@@ -842,13 +842,45 @@ pub(crate) struct Sites {
     pub(crate) tests: Vec<Site>,
     /// Code sites found before the cap.
     pub(crate) total: usize,
+    /// How many of `code`, at its head, do more than mention the name (see
+    /// [`only_mentions`]).
+    pub(crate) uses: usize,
+}
+
+impl Sites {
+    /// The sites worth a block of source: those that use the symbol, or every
+    /// one when it is only ever imported or commented on.
+    fn worth_quoting(&self) -> &[Site] {
+        if self.uses == 0 {
+            &self.code
+        } else {
+            &self.code[..self.uses]
+        }
+    }
+}
+
+/// Whether a source line holds a name without using it: an import, or a line
+/// that is a comment. The code around such a line says nothing about how the
+/// symbol is used; the list of every site still names it.
+fn only_mentions(text: &str) -> bool {
+    let line = text.trim_start();
+    let line = line.strip_prefix("pub").map_or(line, |rest| {
+        rest.strip_prefix('(')
+            .and_then(|scope| scope.split_once(')'))
+            .map_or(rest, |(_, after)| after)
+            .trim_start()
+    });
+    ["use ", "import ", "from ", "//", "/*", "* ", "# "]
+        .iter()
+        .any(|start| line.starts_with(start))
 }
 
 /// The usage sites among `rows`: rows whose text holds `name` as a whole
 /// word (a row without text is kept), minus the definition's own lines,
 /// generated and credential-shaped paths, and docs the question did not ask
 /// for. Test files go to `tests`; code sites are taken one per file in turn,
-/// so the first eight spread over the files that use the symbol.
+/// so the first eight spread over the files that use the symbol. Lines that
+/// only mention it come after every use.
 pub(crate) fn pick_sites(
     rows: &[RichHit],
     name: &str,
@@ -860,6 +892,7 @@ pub(crate) fn pick_sites(
     let mut seen: Vec<(&str, u64)> = Vec::new();
     let mut order: Vec<&str> = Vec::new();
     let mut by_file: HashMap<&str, Vec<u64>> = HashMap::new();
+    let mut mentions: HashMap<&str, Vec<u64>> = HashMap::new();
     let mut tests: Vec<Site> = Vec::new();
     for row in rows {
         if is_noise_path(&row.path)
@@ -888,20 +921,48 @@ pub(crate) fn pick_sites(
             });
             continue;
         }
-        if !by_file.contains_key(row.path.as_str()) {
+        if !order.contains(&row.path.as_str()) {
             order.push(row.path.as_str());
         }
-        by_file.entry(row.path.as_str()).or_default().push(row.line);
+        let held = if row.text.as_deref().is_some_and(only_mentions) {
+            &mut mentions
+        } else {
+            &mut by_file
+        };
+        held.entry(row.path.as_str()).or_default().push(row.line);
     }
-    let total = by_file.values().map(Vec::len).sum();
+    let total = by_file
+        .values()
+        .chain(mentions.values())
+        .map(Vec::len)
+        .sum();
+    let mut code: Vec<Site> = Vec::new();
+    take_in_turn(&order, by_file, cap, &mut code);
+    let uses = code.len();
+    take_in_turn(&order, mentions, cap, &mut code);
+    Sites {
+        code,
+        tests,
+        total,
+        uses,
+    }
+}
+
+/// Fills `code` up to `cap` with the lines of `by_file`, one per file of
+/// `order` at a time.
+fn take_in_turn(
+    order: &[&str],
+    mut by_file: HashMap<&str, Vec<u64>>,
+    cap: usize,
+    code: &mut Vec<Site>,
+) {
     for lines in by_file.values_mut() {
         lines.sort_unstable();
     }
-    let mut code: Vec<Site> = Vec::new();
     let mut round = 0;
     while code.len() < cap {
         let mut took = false;
-        for path in &order {
+        for path in order {
             if code.len() < cap
                 && let Some(line) = by_file.get(path).and_then(|lines| lines.get(round))
             {
@@ -917,7 +978,6 @@ pub(crate) fn pick_sites(
         }
         round += 1;
     }
-    Sites { code, tests, total }
 }
 
 /// How much of its surroundings a usage block shows.
@@ -2372,7 +2432,7 @@ fn usage_candidates(
     let mut funcs: Vec<String> = Vec::new();
     let mut by_file: Vec<(String, Vec<(usize, Window)>)> = Vec::new();
     let mut fresh = 0;
-    for (rank, site) in sites.code.iter().enumerate() {
+    for (rank, site) in sites.worth_quoting().iter().enumerate() {
         if fresh >= target.sites {
             break;
         }
@@ -2493,7 +2553,7 @@ fn caller_candidates(
             context.input.wants_docs,
             HOP_SITES + 1,
         );
-        for (rank, site) in sites.code.iter().enumerate() {
+        for (rank, site) in sites.worth_quoting().iter().enumerate() {
             let Some((lines, spans)) = context.files.with_spans(&site.path) else {
                 continue;
             };
@@ -3328,6 +3388,44 @@ mod tests {
             ]
         );
         assert_eq!(sites.total, 6);
+    }
+
+    #[test]
+    fn pick_sites_should_put_the_lines_that_only_mention_the_name_after_every_use() {
+        let rows = [
+            row("src/a.rs", 1, "use crate::limits::LIMIT;"),
+            row("src/a.rs", 2, "/// Bounded by `LIMIT`."),
+            row("src/b.rs", 1, "pub(crate) use crate::limits::LIMIT;"),
+            row("src/b.rs", 9, "go(LIMIT);"),
+            row("src/c.py", 1, "from limits import LIMIT"),
+            row("src/c.py", 5, "# LIMIT is a floor"),
+            row("src/d.rs", 4, "#[cfg(LIMIT)]"),
+            row("src/d.rs", 6, "*LIMIT += 1;"),
+        ];
+        let at = |sites: &[Site]| -> Vec<(String, u64)> {
+            sites.iter().map(|s| (s.path.clone(), s.line)).collect()
+        };
+        let sites = pick_sites(&rows, "LIMIT", None, None, false, 8);
+        assert_eq!(
+            at(sites.worth_quoting()),
+            [
+                ("src/b.rs".to_string(), 9),
+                ("src/d.rs".to_string(), 4),
+                ("src/d.rs".to_string(), 6)
+            ]
+        );
+        // The list of every site still names the five others.
+        assert_eq!((sites.code.len(), sites.total), (8, 8));
+
+        // A name that is only imported is shown where it is imported.
+        let imported = pick_sites(&rows[..2], "LIMIT", None, None, false, 8);
+        assert_eq!(
+            at(imported.worth_quoting()),
+            [("src/a.rs".to_string(), 1), ("src/a.rs".to_string(), 2)]
+        );
+        // The cap leaves out mentions before uses.
+        let capped = pick_sites(&rows, "LIMIT", None, None, false, 3);
+        assert_eq!(at(&capped.code), at(sites.worth_quoting()));
     }
 
     #[test]

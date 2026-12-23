@@ -58,6 +58,32 @@ def terms(prompt):
     return list(dict.fromkeys(out))
 
 
+# `routes::TEST_ASIDES`: tests named in passing, not asked for.
+TEST_ASIDES = (
+    "tests included",
+    "including tests",
+    "including the tests",
+    "including its tests",
+    "tests too",
+    "with their tests",
+    "with its tests",
+    "are tests",
+    "are test code",
+    "production or test",
+    "production or tests",
+    "tests or production",
+)
+
+
+def tests_are_an_aside(prompt):
+    plain = " ".join(re.sub(r"[\s,;]", " ", re.sub("[\u2019\u2018`]", "'", prompt.lower())).split())
+    bare = plain
+    for aside in TEST_ASIDES:
+        bare = re.sub(rf"(?<![^\W_]){re.escape(aside)}(?![^\W_])", " ", bare)
+    return bare != plain and not {"test", "tests", "tested", "testing", "spec", "specs", "assert", "asserts", "asserted", "assertion",
+                                  "assertions", "coverage"} & set(re.split(r"[\W_]", bare))
+
+
 def requested_option(prompt):
     """Return an explicitly named option, including its exact hyphenated spelling."""
     match = re.search(r"--([a-z][a-z0-9]*(?:-[a-z0-9]+)*)", prompt, re.I)
@@ -178,6 +204,8 @@ def regular_lines(path, limit):
 def main():
     req = json.load(sys.stdin)
     root, prompt, brief = Path(req["repo_root"]), req["prompt"], req.get("brief", "")
+    if tests_are_an_aside(prompt):
+        return
     words = terms(prompt)
     if not words:
         return

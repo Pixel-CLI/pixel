@@ -1325,3 +1325,26 @@ fn quoted_should_not_read_the_text_between_an_apostrophe_and_a_quote_as_a_messag
     assert_eq!(quoted("an agent's context and what a `--json` answer is"), Vec::<String>::new());
     assert_eq!(quoted("the agent's \"index is locked\" text"), ["index is locked"]);
 }
+
+#[test]
+fn a_task_that_only_names_an_error_gets_no_occurrence() {
+    let ask_about = |prompt: &'static str| {
+        ask(&Case {
+            prompt,
+            ..EMITTER_BEATS_HELP
+        })
+    };
+    for asked in [
+        "where is the error printed when a search path is not a directory",
+        "I get an error that the search path is not a directory",
+        "handle the error `Search path is not a directory` when a file is given",
+    ] {
+        assert!(ask_about(asked).contains("src/cli.rs"), "{asked}");
+    }
+    for named in [
+        "make the search path directory error take a typed code",
+        "make `app find --path <directory>` list the search path in its directory error",
+    ] {
+        assert_eq!(ask_about(named), "", "{named}");
+    }
+}
