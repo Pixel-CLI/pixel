@@ -14,6 +14,7 @@ pub(crate) mod chain;
 pub(crate) mod decision_log;
 mod evidence;
 pub(crate) mod feedback;
+mod fix_sites;
 mod french;
 mod gate_model;
 mod git_changes;

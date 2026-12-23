@@ -1360,6 +1360,15 @@ replaces the pack and the probes' blocks. A credential-shaped path is listed wit
 fit the hook parts the lines are given by number; when that does not fit either, or git does not answer in time, the
 ordinary brief stands. It also stands when the prompt asks for more work beside the rename.
 
+### The brief of a fix
+
+A prompt that asks for a fix ("… Fix it", "corrige …"; not "which commit fixed …") gets at most 6,000 characters of
+leads instead of a region pack and the probes' blocks (`fix_sites.rs`). A report names what fails, seldom the code that
+fails, so the worker also asks the daemon's `meaning` op, even when the prompt names a symbol, and the brief interleaves
+the pack's code blocks with those chunks: no test, documentation or data file, no `#[cfg(test)]` module, no range this
+session already has. Its closing line asks for the other code paths with the same fault; the pack's own "answer from this
+context" made agents stop at the first one. Without a daemon, or with vectors not ready, the ordinary brief stands.
+
 ### A brief larger than one hook
 
 Claude Code caps the `additionalContext` of one `UserPromptSubmit` hook at

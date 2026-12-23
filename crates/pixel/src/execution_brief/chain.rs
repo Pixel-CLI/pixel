@@ -41,6 +41,7 @@ use super::answer::{self, Excerpt, Hop, Receipt};
 use super::autostart;
 use super::decision_log::{self, Record, Stages};
 use super::feedback;
+use super::fix_sites;
 use super::intent::Verdict;
 use super::kinds::{self, ChangeScope, Changes, FlowNode, KindInput, RepoMap};
 use super::probes;
@@ -1083,6 +1084,8 @@ pub(crate) struct Brief {
     reads: Vec<ReadRange>,
     /// The meaning search's leads, best first.
     leads: Vec<MeaningHit>,
+    /// The code closest to a bug report, when the prompt asks for its fix.
+    fix: Option<fix_sites::Leads>,
     /// The relevance probe's co-files, heaviest first.
     lexical: Vec<String>,
     /// Answer-sized evidence cut from the best files, or one kind's own.
@@ -3085,6 +3088,35 @@ impl Pending {
 
     /// The brief of a prompt that asks for a rename, when the brief may speak.
     fn renamed(&self, brief: &Brief) -> Option<rename_sites::Renamed> {
+        let (root, limit) = self.replacement(brief)?;
+        rename_sites::brief(root, &self.task, limit, self.deadline)
+    }
+
+    /// The brief of a prompt that asks for a fix, from the ordinary one.
+    fn fixed(&self, brief: &Brief, packed: &str) -> Option<fix_sites::Fixed> {
+        let leads = brief.fix.as_ref()?;
+        let (root, limit) = self.replacement(brief)?;
+        let in_tests = |path: &str, first: u64| {
+            std::fs::read_to_string(root.join(path)).is_ok_and(|source| {
+                let source: Vec<String> = source.lines().map(str::to_owned).collect();
+                // The block may open on the blank line or the attribute above
+                // the module.
+                answer::in_test_module(&source, first + 2)
+            })
+        };
+        fix_sites::brief(
+            &self.task,
+            packed,
+            leads,
+            brief.staleness.line(),
+            limit,
+            &|path, first, last| brief.seen.overlaps(path, first, last) || in_tests(path, first),
+        )
+    }
+
+    /// Where a brief that replaces the pack reads, and the room it has; `None`
+    /// when the brief may not speak.
+    fn replacement(&self, brief: &Brief) -> Option<(&Path, region_pack::Limit)> {
         let setup = self.probes.as_ref()?;
         if brief.silenced || matches!(brief.admission, Admission::Denied(_)) {
             return None;
@@ -3095,7 +3127,7 @@ impl Pending {
                 .chars
                 .min(max_bytes.saturating_sub(SKILL_LINE.len() + 1));
         }
-        rename_sites::brief(&setup.root, &self.task, limit, self.deadline)
+        Some((&setup.root, limit))
     }
 
     fn probe_stage(
@@ -3204,11 +3236,17 @@ impl Pending {
         let probe_started = Instant::now();
         // A rename is answered by the list of its lines alone: nothing the
         // pack or the probes quote is read.
-        let renamed = self.renamed(&brief);
-        let (text, probe_runs) = if let Some(renamed) = &renamed {
-            // The list marks no source range as sent.
+        // A fix is answered by a few short blocks, for the same reason.
+        let replaced = self
+            .renamed(&brief)
+            .map(|renamed| (renamed.text, renamed.paths, Vec::new()))
+            .or_else(|| {
+                let fixed = self.fixed(&brief, text.as_deref()?)?;
+                Some((fixed.text, fixed.paths, fixed.ranges))
+            });
+        let (text, probe_runs) = if let Some((replacement, ..)) = &replaced {
             stats = AnswerStats::default();
-            (Some(renamed.text.clone()), Vec::new())
+            (Some(replacement.clone()), Vec::new())
         } else {
             let packed = text.clone();
             let (text, runs) = self.probe_stage(&brief, text);
@@ -3219,8 +3257,10 @@ impl Pending {
         };
         let text = text.map(|text| format!("{}\n{SKILL_LINE}", text.trim_end_matches('\n')));
         let probe_ms = (!probe_runs.is_empty()).then(|| millis(probe_started.elapsed()));
-        let mut paths = if let Some(renamed) = renamed {
-            renamed.paths
+        let mut ranges = Vec::new();
+        let mut paths = if let Some((_, paths, quoted)) = replaced {
+            ranges = quoted;
+            paths
         } else if text.is_some() {
             brief.injected_paths(stats.pack_bytes > 0)
         } else {
@@ -3233,6 +3273,7 @@ impl Pending {
         {
             let projection = Instant::now();
             (text, paths) = compact::project(full, brief.staleness.line(), &paths);
+            ranges.clear();
             render_ms = render_ms.saturating_add(millis(projection.elapsed()));
             // A pointer never marks its whole source range as already sent.
             stats = AnswerStats {
@@ -3313,11 +3354,12 @@ impl Pending {
                 let _ = decision_log::append_central(root, &record.line());
             }
         }
-        // What the pack just sent is not sent to this session again.
-        if let (Some((root, session)), Some(pack), true) =
-            (&self.sent, &brief.pack, stats.pack_bytes > 0)
-        {
-            let _ = sent::record(root, session, &pack.ranges(), pixel_task::now_ms());
+        if let Some(pack) = brief.pack.as_ref().filter(|_| stats.pack_bytes > 0) {
+            ranges = pack.ranges();
+        }
+        // What was just sent is not sent to this session again.
+        if let Some((root, session)) = &self.sent {
+            let _ = sent::record(root, session, &ranges, pixel_task::now_ms());
         }
         Finished {
             text,
@@ -3678,6 +3720,15 @@ struct Job<'a, J> {
     context: &'a Option<(Receiver<SessionPaths>, Instant)>,
 }
 
+/// Collect what [`fix_sites::brief`] quotes, for a prompt that asks for a fix.
+/// First: a few milliseconds, and the searches after it may use the window.
+fn fix_leads(typed: &str, evidence: &dyn Evidence, state: &Mutex<Brief>, deadline: Instant) {
+    if fix_sites::asks_to_fix(typed) {
+        let leads = fix_sites::leads(typed, evidence, deadline);
+        edit(state, |brief| brief.fix = Some(leads));
+    }
+}
+
 /// The worker of one brief: plan, ask, run.
 fn work<F, J>(job: &Job<J>, open: F, scoped: Option<&scoped_calls::Query>)
 where
@@ -3716,6 +3767,7 @@ where
             brief.route = Some(evidence.route());
             brief.staleness = evidence.staleness();
         });
+        fix_leads(typed, evidence.as_ref(), state, deadline);
         run(&plan, evidence.as_ref(), state, deadline);
         return;
     }
@@ -3724,6 +3776,7 @@ where
         brief.route = Some(evidence.route());
         brief.staleness = evidence.staleness();
     });
+    fix_leads(typed, evidence.as_ref(), state, deadline);
     let kind = QuestionKind::heuristic(typed, &Anchors::from_text(typed));
     // The session's files: they boost the leads, and a short follow-up that
     // the words alone cannot place is let through on them.
@@ -8720,6 +8773,67 @@ mod tests {
             finished.record.pack_bytes,
             text.len() - SKILL_LINE.len() - 1
         );
+    }
+
+    /// The same evidence briefs a question and a fix: only the fix gets the
+    /// short list of leads, whether or not the prompt names code, and what it
+    /// quoted is not sent to the session again.
+    #[test]
+    fn a_prompt_that_asks_for_a_fix_should_get_leads_and_a_question_the_ordinary_brief() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(pixel_index::index::SHARD_DIR)).unwrap();
+        let run = |prompt: &str| {
+            let mut pending = try_start_with(
+                prompt,
+                OPEN,
+                SECOND,
+                |_| Box::new(confident_fake()),
+                no_verdict,
+                model_high,
+                Around {
+                    pack: region_pack::Limit::of(3),
+                    ..Around::default()
+                },
+            )
+            .expect("the prompt starts a brief");
+            pending.sent = Some((dir.path().to_path_buf(), "s".to_string()));
+            pending.probes = Some(ProbeSetup {
+                host: pixel_plugin::Host {
+                    home: dir.path().to_path_buf(),
+                    repo_root: None,
+                    path: std::ffi::OsString::new(),
+                    github_base: None,
+                },
+                root: dir.path().to_path_buf(),
+                cap: 9_000,
+                max_bytes: None,
+            });
+            pending.finish_with_record()
+        };
+        let leads = "leads for the fault, best first";
+        for asked in [
+            "how does the daemon handle changes made during startup",
+            "who calls `watch_ready` in the daemon",
+        ] {
+            let text = run(asked).text.expect("a brief");
+            assert!(!text.contains(leads), "{asked}: {text}");
+        }
+        for asked in [
+            "the daemon loses changes made during startup, fix it",
+            "`watch_ready` gives up too early. Fix it.",
+        ] {
+            let _ = std::fs::remove_dir_all(dir.path().join(pixel_index::index::SHARD_DIR));
+            std::fs::create_dir_all(dir.path().join(pixel_index::index::SHARD_DIR)).unwrap();
+            let finished = run(asked);
+            let text = finished.text.expect("a brief");
+            assert!(text.contains(leads), "{asked}: {text}");
+            assert!(text.contains("280| pub fn watch_ready"), "{asked}: {text}");
+            assert!(!text.contains(region_pack::DIRECTIVE), "{asked}: {text}");
+            assert_eq!(finished.paths, [DAEMON], "{asked}");
+            let seen = sent::load(dir.path(), "s", pixel_task::now_ms());
+            assert!(seen.overlaps(DAEMON, 280, 280), "{asked}");
+            assert!(!seen.overlaps(DAEMON, 1, 100), "{asked}");
+        }
     }
 
     #[test]
