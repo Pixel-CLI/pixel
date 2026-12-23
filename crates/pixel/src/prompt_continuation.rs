@@ -166,13 +166,30 @@ fn is_code_shaped(word: &str) -> bool {
 /// user:`, one `## <name>: <path>` per image).
 const CODEX_REQUEST_HEADINGS: [&str; 2] = ["## My request:", "## My request for Codex:"];
 
-/// The part of `prompt` the user typed: what follows the reminders the
-/// desktop app puts in front of it, then what follows the first line that is a
+/// The note the Claude desktop app writes under a prompt once the session has
+/// shown a widget: it names the widget's tool and asks for its `tool_name`,
+/// two names of the app's that were searched for in the user's repository.
+const WIDGET_HINT_OPEN: &str = "<widget_context_hint>";
+const WIDGET_HINT_CLOSE: &str = "</widget_context_hint>";
+
+/// `prompt` without the widget note that ends it. One quoted earlier in the
+/// text is the user's.
+fn before_widget_hint(prompt: &str) -> &str {
+    prompt
+        .trim_end()
+        .strip_suffix(WIDGET_HINT_CLOSE)
+        .and_then(|body| body.rfind(WIDGET_HINT_OPEN))
+        .map_or(prompt, |start| prompt[..start].trim_end())
+}
+
+/// The part of `prompt` the user typed: what precedes the widget note the
+/// desktop app ends it with, what follows the reminders the same app puts in
+/// front of it, then what follows the first line that is a
 /// Codex request heading. `## My request:\ngo next` is the acknowledgement
 /// `go next`, not a prompt about a request (#1032), and a reminder that names
 /// pull requests and sessions is no part of the question under it.
 pub(crate) fn user_request(prompt: &str) -> &str {
-    let prompt = after_reminders(prompt).unwrap_or(prompt);
+    let prompt = before_widget_hint(after_reminders(prompt).unwrap_or(prompt));
     let mut offset = 0;
     for line in prompt.split_inclusive('\n') {
         offset += line.len();
@@ -476,6 +493,33 @@ mod tests {
         }
         assert!(is_trivial_continuation(&format!("{reminder}\nok")));
         assert!(!is_trivial_continuation(&format!("{reminder}\nfix auth")));
+    }
+
+    /// The note named `widget_context_hint` and `tool_name`, and up to 25 KB of
+    /// brief about them answered a request that named neither.
+    #[test]
+    fn user_request_should_leave_out_the_widget_note_under_the_prompt() {
+        let note = "<widget_context_hint>Interactive widgets in this conversation: \
+                    mcp__x__execute_code. To read a widget's current state, call \
+                    read_widget_context with the widget's tool_name.</widget_context_hint>";
+        let asked = "Fais la carte et la PR pour l'agent";
+        assert_eq!(user_request(&format!("{asked}\n\n{note}")), asked);
+        assert_eq!(user_request(&format!("{asked}\n{note}\n")), asked);
+        assert_eq!(
+            user_request(&format!(
+                "<system-reminder>\nA note.\n</system-reminder>\n{asked}\n{note}"
+            )),
+            asked
+        );
+        assert!(is_trivial_continuation(&format!("ok\n\n{note}")));
+        // Quoted by the user, or not the app's whole block: typed text.
+        for typed in [
+            format!("{note}\nwhere is this note written"),
+            "why does </widget_context_hint>".to_string(),
+            "where is <widget_context_hint> parsed".to_string(),
+        ] {
+            assert_eq!(user_request(&typed), typed);
+        }
     }
 
     #[test]

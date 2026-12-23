@@ -1,0 +1,1 @@
+**brief:** the note the Claude desktop app adds under a prompt after a widget was shown (`<widget_context_hint>`) is no longer read as part of the request; Pixel searched the repository for `widget_context_hint` and `tool_name`, and sent up to 25 KB about them (#1731).
