@@ -96,11 +96,13 @@ pub(crate) fn is_trivial_continuation(prompt: &str) -> bool {
 /// user:`, one `## <name>: <path>` per image).
 const CODEX_REQUEST_HEADINGS: [&str; 2] = ["## My request:", "## My request for Codex:"];
 
-/// The part of `prompt` the user typed: what follows the first line that is a
-/// Codex request heading, the whole prompt when there is none. `## My
-/// request:\ngo next` is the acknowledgement `go next`, not a prompt about a
-/// request (#1032).
+/// The part of `prompt` the user typed: what follows the reminders the
+/// desktop app puts in front of it, then what follows the first line that is a
+/// Codex request heading. `## My request:\ngo next` is the acknowledgement
+/// `go next`, not a prompt about a request (#1032), and a reminder that names
+/// pull requests and sessions is no part of the question under it.
 pub(crate) fn user_request(prompt: &str) -> &str {
+    let prompt = after_reminders(prompt).unwrap_or(prompt);
     let mut offset = 0;
     for line in prompt.split_inclusive('\n') {
         offset += line.len();
@@ -115,6 +117,21 @@ pub(crate) fn user_request(prompt: &str) -> &str {
 const SYSTEM_REMINDER_OPEN: &str = "<system-reminder";
 const SYSTEM_REMINDER_CLOSE: &str = "</system-reminder>";
 
+/// `prompt` without the `<system-reminder>` blocks that open it, as given when
+/// none does; `None` when one never closes.
+fn after_reminders(prompt: &str) -> Option<&str> {
+    let mut rest = prompt;
+    while let Some(after) = rest
+        .trim_start()
+        .strip_prefix(SYSTEM_REMINDER_OPEN)
+        .filter(|after| after.starts_with(['>', ' ']))
+    {
+        let end = after.find(SYSTEM_REMINDER_CLOSE)?;
+        rest = after[end + SYSTEM_REMINDER_CLOSE.len()..].trim_start();
+    }
+    Some(rest)
+}
+
 /// A prompt the harness submitted on the user's behalf: a background-task
 /// `<task-notification>`, a slash-command or local-command wrapper, one of
 /// Codex's `<realtime_delegation>` and `<send_user_message_question_reply>`
@@ -124,16 +141,9 @@ const SYSTEM_REMINDER_CLOSE: &str = "</system-reminder>";
 /// any leading reminders), so a human prompt that quotes an envelope mid-text
 /// is still a prompt; the prefixes are recall's, so both classifiers agree.
 fn is_harness_envelope(prompt: &str) -> bool {
-    let mut rest = prompt.trim_start();
-    while let Some(after) = rest
-        .strip_prefix(SYSTEM_REMINDER_OPEN)
-        .filter(|after| after.starts_with(['>', ' ']))
-    {
-        let Some(end) = after.find(SYSTEM_REMINDER_CLOSE) else {
-            return true;
-        };
-        rest = after[end + SYSTEM_REMINDER_CLOSE.len()..].trim_start();
-    }
+    let Some(rest) = after_reminders(prompt).map(str::trim_start) else {
+        return true;
+    };
     rest.is_empty()
         || pixel_recall::intent::ORCHESTRATOR_PREFIXES
             .iter()
@@ -216,6 +226,7 @@ mod tests {
             "<system-reminder>ctx</system-reminder>",
             "<system-reminder>a</system-reminder>\n<system-reminder>b</system-reminder>\n",
             "<system-reminder>unterminated",
+            "<side-sessions-event>None of the sessions you started is working now</side-sessions-event>",
             "<system-reminder>ctx</system-reminder><task-notification>done</task-notification>",
             "<command-name>/clear</command-name>",
             "<command-message>review</command-message>",
@@ -321,6 +332,28 @@ mod tests {
             assert!(!is_harness_envelope(prompt), "{prompt}");
             assert!(!is_trivial_continuation(prompt), "{prompt}");
         }
+    }
+
+    #[test]
+    fn user_request_should_leave_out_the_reminders_put_in_front_of_it() {
+        let reminder = "<system-reminder id=\"r1\">\n`fetchUser` in src/api.rs\n</system-reminder>";
+        for (prompt, typed) in [
+            (format!("{reminder}\nfix auth\n"), "fix auth\n"),
+            (format!("{reminder}\n{reminder}\n\nfix auth"), "fix auth"),
+            (format!("{reminder}\n## My request:\nfix auth"), "fix auth"),
+            (reminder.to_owned(), ""),
+        ] {
+            assert_eq!(user_request(&prompt), typed, "{prompt}");
+        }
+        // Quoted by the user, or another tag: theirs, as typed.
+        for prompt in [
+            format!("  why does this reach the brief? {reminder}"),
+            "<system-reminder-parser>x</system-reminder> fix it".to_owned(),
+        ] {
+            assert_eq!(user_request(&prompt), prompt);
+        }
+        assert!(is_trivial_continuation(&format!("{reminder}\nok")));
+        assert!(!is_trivial_continuation(&format!("{reminder}\nfix auth")));
     }
 
     #[test]

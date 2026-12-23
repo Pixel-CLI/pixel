@@ -295,6 +295,22 @@ fn a_prompt_that_asks_nothing_about_code_should_get_no_brief() {
     }
 }
 
+/// The desktop app writes its reminders in front of what the user typed.
+#[test]
+fn a_reminder_in_front_of_a_prompt_should_not_steer_its_brief() {
+    let root = indexed("app-reminder");
+    let reminder = format!("<system-reminder>\n{RENAME}\n</system-reminder>");
+    assert_eq!(
+        hook(&root, "claude", &format!("{reminder}\nmerge the PR"), &[]),
+        json!({}),
+        "a git request stays one under a reminder that names code"
+    );
+    let event = format!("<side-sessions-event>{RENAME}</side-sessions-event>");
+    assert_eq!(hook(&root, "claude", &event, &[]), json!({}));
+    let asked = hook(&root, "claude", &format!("{reminder}\n{RENAME}"), &[]);
+    assert!(context(&asked).starts_with("[PIXEL:BRIEF]"), "{asked}");
+}
+
 /// A subagent's report names the code it worked on, and is not a question.
 #[test]
 fn a_message_from_another_agent_should_get_no_brief_unless_a_prompt_quotes_it() {

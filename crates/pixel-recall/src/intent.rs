@@ -26,6 +26,8 @@ pub const ORCHESTRATOR_PREFIXES: &[&str] = &[
     // The Claude desktop app's pull-request monitor and its create-PR button.
     "<ci-monitor-event>",
     "<create-pr-command>",
+    // The same app, when the sessions this one started have finished a turn.
+    "<side-sessions-event>",
     "<realtime_delegation",
     "<send_user_message_question_reply",
     // Claude Code relaying a subagent, another session or a teammate: the bare
@@ -75,6 +77,10 @@ mod tests {
         assert_eq!(classify_user_text("fix the login bug"), IntentSource::Human);
         assert_eq!(
             classify_user_text("<ci-monitor-event>CI failed on PR #12</ci-monitor-event>"),
+            IntentSource::Orchestrator
+        );
+        assert_eq!(
+            classify_user_text("<side-sessions-event>None is working</side-sessions-event>"),
             IntentSource::Orchestrator
         );
         assert_eq!(
