@@ -459,7 +459,9 @@ directory whose name is not in `IGNORED_DIRS`, plus `<root>/.git`, `.git/info`
 watch walks and watches every ignored directory too (15 825 watches where
 2 216 suffice) and fails past `max_user_watches`. A directory created or moved
 in later is added to the watch by the loop, and the files already inside it
-join the pending batch. A write to `.git/HEAD`, its reflog, `packed-refs` or a
+join the pending batch. In a linked worktree `.git` is a file: both watches
+follow it to the git directory it names (`pixel_git::linked_git_dir`), where that
+worktree's `HEAD` and reflog live. A write to `.git/HEAD`, its reflog, `packed-refs` or a
 branch ref reaches `Corpus::git_moved`, which drops the `Service`'s cached
 HEAD and branch; while the watch is live, retrieval ops reuse the cached dirty
 list (and HEAD and the branch when the watch covers `.git`) up to
