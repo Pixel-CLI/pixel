@@ -1,0 +1,1 @@
+**review-gate:** `uncovered-change` is now one finding per file and cause that lists every changed line range, instead of one per side of each hunk, and a file type pixel has no grammar for asks for a review by hand instead of indexing. Severities and `--fail-on` are unchanged.

@@ -25,7 +25,7 @@ use std::path::Path;
 
 use serde::Serialize;
 
-use crate::changes::{ChangedSymbol, ChangesReport};
+use crate::changes::{ChangedSymbol, ChangesReport, UncoveredChange, UncoveredMotif};
 use crate::changes::{FileDiff, FileStatus, parse_diff};
 use crate::concept::is_test_path;
 use crate::impact::{file_path_by_id, symbol_by_id};
@@ -236,19 +236,7 @@ fn graph_findings(report: &ChangesReport, caps: &mut Vec<String>) -> Vec<ReviewF
         });
     }
 
-    for u in &report.uncovered_changes {
-        out.push(ReviewFinding {
-            rule: "uncovered-change".into(),
-            severity: motif_severity(&u.motif).into(),
-            file: Some(u.path.clone()),
-            line: u.new_lines.or(u.old_lines).map(|[a, _]| a),
-            evidence: format!(
-                "changed range maps to no symbol ({motif:?})",
-                motif = u.motif
-            ),
-            fix_hint: "index the file, or add symbol anchors, so the change is attributable",
-        });
-    }
+    out.extend(uncovered_findings(&report.uncovered_changes));
     if report.uncovered_lower_bound {
         caps.push(
             "uncovered ranges truncated, or the old side of some file was not examined".to_string(),
@@ -364,11 +352,86 @@ pub fn severity_label(severity: &str) -> &str {
     }
 }
 
+/// One finding per file and motif, in the order the report first names them.
+/// The report has one entry per side of every hunk, so a version bump of a
+/// lockfile would otherwise repeat one sentence eighty times. The evidence
+/// keeps every range; the finding anchors on the first working-tree line, or
+/// on the first base line when the file only lost lines.
+fn uncovered_findings(changes: &[UncoveredChange]) -> Vec<ReviewFinding> {
+    let mut groups: Vec<(&str, UncoveredMotif, Vec<&UncoveredChange>)> = Vec::new();
+    for change in changes {
+        match groups
+            .iter_mut()
+            .find(|(path, motif, _)| *path == change.path && *motif == change.motif)
+        {
+            Some((_, _, group)) => group.push(change),
+            None => groups.push((&change.path, change.motif, vec![change])),
+        }
+    }
+    groups
+        .into_iter()
+        .map(|(path, motif, group)| {
+            let new: Vec<[u32; 2]> = group.iter().filter_map(|c| c.new_lines).collect();
+            let old: Vec<[u32; 2]> = group.iter().filter_map(|c| c.old_lines).collect();
+            let lines: Vec<String> = [("lines", &new), ("base lines", &old)]
+                .into_iter()
+                .filter(|(_, ranges)| !ranges.is_empty())
+                .map(|(label, ranges)| format!("{label} {}", line_list(ranges)))
+                .collect();
+            let mut evidence = format!("change maps to no symbol ({motif:?})");
+            if !lines.is_empty() {
+                evidence.push_str(": ");
+                evidence.push_str(&lines.join("; "));
+            }
+            ReviewFinding {
+                rule: "uncovered-change".into(),
+                severity: motif_severity(motif).into(),
+                file: Some(path.to_string()),
+                line: new.first().or(old.first()).map(|[start, _]| *start),
+                evidence,
+                fix_hint: uncovered_fix_hint(motif),
+            }
+        })
+        .collect()
+}
+
+/// Inclusive ranges as a reader writes them: `3, 10-14`.
+fn line_list(ranges: &[[u32; 2]]) -> String {
+    ranges
+        .iter()
+        .map(|[start, end]| {
+            if start == end {
+                start.to_string()
+            } else {
+                format!("{start}-{end}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// What a reader can do about an uncovered range. Nobody can index a file
+/// pixel has no grammar for, so that motif asks for the review instead.
+fn uncovered_fix_hint(motif: UncoveredMotif) -> &'static str {
+    match motif {
+        UncoveredMotif::UnsupportedLanguage => {
+            "review these lines by hand: pixel has no grammar for this file type"
+        }
+        UncoveredMotif::OutsideSymbol
+        | UncoveredMotif::ExcludedByFileCap
+        | UncoveredMotif::ExcludedBySize
+        | UncoveredMotif::NotIndexed
+        | UncoveredMotif::NonTextChange => {
+            "index the file, or add symbol anchors, so the change is attributable"
+        }
+    }
+}
+
 /// Severity of an uncovered range by what made it unanchored: a binary or
 /// mode-only change is not a coverage gap, everything else is.
-fn motif_severity(motif: &crate::changes::UncoveredMotif) -> &'static str {
+fn motif_severity(motif: UncoveredMotif) -> &'static str {
     match motif {
-        crate::changes::UncoveredMotif::NonTextChange => "LOW",
+        UncoveredMotif::NonTextChange => "LOW",
         _ => "MEDIUM",
     }
 }
@@ -606,7 +669,6 @@ fn added_secret_findings(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::changes::UncoveredMotif;
 
     /// An added-line fixture is a protocol fixture: each case names the
     /// pattern class it must land in, built as data so the scanner is
@@ -699,9 +761,134 @@ mod tests {
 
     #[test]
     fn motif_severity_treats_non_text_as_low_only() {
-        assert_eq!(motif_severity(&UncoveredMotif::NonTextChange), "LOW");
-        assert_eq!(motif_severity(&UncoveredMotif::OutsideSymbol), "MEDIUM");
-        assert_eq!(motif_severity(&UncoveredMotif::NotIndexed), "MEDIUM");
+        assert_eq!(motif_severity(UncoveredMotif::NonTextChange), "LOW");
+        assert_eq!(motif_severity(UncoveredMotif::OutsideSymbol), "MEDIUM");
+        assert_eq!(motif_severity(UncoveredMotif::NotIndexed), "MEDIUM");
+    }
+
+    /// A report that raises no finding, so a test sees only what it adds.
+    fn quiet_report() -> ChangesReport {
+        ChangesReport {
+            base: "abc".into(),
+            changed_files: 1,
+            symbols: vec![],
+            affected_processes: vec![],
+            consumers: vec![],
+            risk: "LOW".into(),
+            envelope: crate::store::Envelope {
+                lower_bound: false,
+                unresolved_same_name: 0,
+            },
+            envelope_note: String::new(),
+            suggested_tests: vec![],
+            suggested_tests_lower_bound: false,
+            suggested_tests_note: String::new(),
+            uncovered_changes: vec![],
+            unanchored: vec![],
+            uncovered_lower_bound: false,
+            uncovered_note: String::new(),
+        }
+    }
+
+    fn uncovered(
+        path: &str,
+        motif: UncoveredMotif,
+        old_lines: Option<[u32; 2]>,
+        new_lines: Option<[u32; 2]>,
+    ) -> UncoveredChange {
+        UncoveredChange {
+            path: path.into(),
+            motif,
+            old_lines,
+            new_lines,
+        }
+    }
+
+    /// A version bump touches one lockfile forty times: forty findings that
+    /// differ only by a line number bury the ones a reviewer can act on. One
+    /// finding per file and cause must still name every range, and two
+    /// causes in one file must stay apart because their fixes differ.
+    #[test]
+    fn uncovered_ranges_should_be_one_finding_per_file_and_cause_naming_every_range() {
+        use UncoveredMotif::{NonTextChange, NotIndexed, OutsideSymbol, UnsupportedLanguage};
+        let report = ChangesReport {
+            uncovered_changes: vec![
+                uncovered("Cargo.lock", UnsupportedLanguage, None, Some([10, 10])),
+                uncovered("src/a.rs", OutsideSymbol, None, Some([3, 4])),
+                uncovered("Cargo.lock", UnsupportedLanguage, None, Some([20, 22])),
+                uncovered("src/a.rs", NotIndexed, Some([7, 9]), None),
+                uncovered("Cargo.lock", UnsupportedLanguage, Some([5, 6]), None),
+                uncovered("logo.png", NonTextChange, None, None),
+            ],
+            ..quiet_report()
+        };
+        let mut caps = Vec::new();
+        let findings: Vec<_> = graph_findings(&report, &mut caps)
+            .into_iter()
+            .map(|f| (f.rule, f.severity, f.file.unwrap(), f.line, f.evidence))
+            .collect();
+        let expected = [
+            (
+                "MEDIUM",
+                "Cargo.lock",
+                Some(10),
+                "change maps to no symbol (UnsupportedLanguage): lines 10, 20-22; \
+                 base lines 5-6",
+            ),
+            (
+                "MEDIUM",
+                "src/a.rs",
+                Some(3),
+                "change maps to no symbol (OutsideSymbol): lines 3-4",
+            ),
+            (
+                "MEDIUM",
+                "src/a.rs",
+                Some(7),
+                "change maps to no symbol (NotIndexed): base lines 7-9",
+            ),
+            (
+                "LOW",
+                "logo.png",
+                None,
+                "change maps to no symbol (NonTextChange)",
+            ),
+        ]
+        .map(|(severity, file, line, evidence)| {
+            (
+                "uncovered-change".to_string(),
+                severity.to_string(),
+                file.to_string(),
+                line,
+                evidence.to_string(),
+            )
+        });
+        assert_eq!(findings, expected);
+        assert!(caps.is_empty(), "grouping drops nothing: {caps:?}");
+    }
+
+    /// No one can index a lockfile: the hint for a file without a grammar
+    /// must ask for the review pixel could not do, not for an impossible fix.
+    #[test]
+    fn uncovered_fix_hint_should_only_ask_for_indexing_where_it_can_help() {
+        let unsupported = uncovered_fix_hint(UncoveredMotif::UnsupportedLanguage);
+        assert_eq!(
+            unsupported,
+            "review these lines by hand: pixel has no grammar for this file type"
+        );
+        for motif in [
+            UncoveredMotif::OutsideSymbol,
+            UncoveredMotif::ExcludedByFileCap,
+            UncoveredMotif::ExcludedBySize,
+            UncoveredMotif::NotIndexed,
+            UncoveredMotif::NonTextChange,
+        ] {
+            assert_eq!(
+                uncovered_fix_hint(motif),
+                "index the file, or add symbol anchors, so the change is attributable",
+                "{motif:?}"
+            );
+        }
     }
 
     // --- integration: a real git repo and a built graph ---
@@ -1311,6 +1498,42 @@ mod tests {
         assert_eq!(
             report.base.as_deref(),
             Some(base_oid.as_str()),
+            "{report:?}"
+        );
+    }
+
+    /// The production path: two separate hunks of a real diff in a file
+    /// without a grammar reach the report as one finding with both ranges.
+    #[test]
+    fn review_should_report_an_unparsed_file_once_with_all_its_hunks() {
+        let dir = tmpdir("group-uncovered");
+        let root = dir.path();
+        std::fs::write(root.join("notes.toml"), "a = 1\nb = 2\nc = 3\nd = 4\n").unwrap();
+        git(root, &["init", "-q"]);
+        git(root, &["add", "."]);
+        git(root, &["commit", "-qm", "base"]);
+        let store = store_for(root);
+        std::fs::write(
+            root.join("notes.toml"),
+            "a = 9\nb = 2\nc = 3\nd = 9\ne = 9\n",
+        )
+        .unwrap();
+
+        let report = review(&store, root, Some("HEAD")).expect("review runs");
+        let found: Vec<_> = report
+            .findings
+            .iter()
+            .filter(|f| f.file.as_deref() == Some("notes.toml"))
+            .map(|f| (f.rule.as_str(), f.line, f.evidence.as_str(), f.fix_hint))
+            .collect();
+        assert_eq!(
+            found,
+            [(
+                "uncovered-change",
+                Some(1),
+                "change maps to no symbol (UnsupportedLanguage): lines 1, 4-5; base lines 1, 4",
+                uncovered_fix_hint(UncoveredMotif::UnsupportedLanguage),
+            )],
             "{report:?}"
         );
     }

@@ -99,8 +99,9 @@ incompleteness without re-running the pass.
 Four rules beyond the issue's table are also in the tree, all change-set
 level and all carrying their witness: `risk-climb` (change-set risk reached
 HIGH/CRITICAL → MEDIUM, a SUGGESTION that no edit of the change can clear),
-`uncovered-change` (a changed range maps to no symbol; LOW for a non-text
-change, MEDIUM otherwise), `unanchored-symbol` (a deleted symbol with no
+`uncovered-change` (changed ranges that map to no symbol, one finding per file
+and cause listing every range; LOW for a non-text change, MEDIUM otherwise),
+`unanchored-symbol` (a deleted symbol with no
 anchor in the current graph → HIGH), and `unresolved-callers-lower-bound`
 (`detect` reports unresolved same-name sites → MEDIUM). The review also
 records their count in `caps`. This keeps the daemon's `epistemics.lower_bound`
