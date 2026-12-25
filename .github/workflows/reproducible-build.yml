@@ -89,7 +89,7 @@ jobs:
 
       # The version release-build.yml pins.
       - name: Install cross
-        uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2
+        uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2
         with:
           tool: cross@0.2.5
 
