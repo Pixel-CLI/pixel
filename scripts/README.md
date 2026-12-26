@@ -6,9 +6,10 @@ mise/asdf shim, Homebrew or `~/.cargo/bin`), else `target/dev-release/pixel`
 then `target/release/pixel`. Install a build that matches the tree with
 
 ```bash
-pixel self-update --repo . --build "cargo build --profile dev-release -p pixel-cli"
+pixel self-update --repo . --build "cargo build --profile dev-fast -p pixel-cli"
 ```
 
+or with `--profile dev-release` before running a benchmark
 (never `cp` into `~/.local/bin` by hand; see CONTRIBUTING.md "Optional local install verification").
 
 ## Gates and contracts (CI runs these)
