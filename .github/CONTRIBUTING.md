@@ -393,7 +393,7 @@ the home install only for a change to what it writes, handing it back with
 `pixel setup` afterwards (AGENTS.md, "Side build").
 
 ```bash
-pixel self-update --repo . --build "cargo build --profile dev-release -p pixel-cli"
+pixel self-update --repo . --build "cargo build --profile dev-fast -p pixel-cli"
 pixel build-index --history .   # rebuild facts/history index
 pixel setup             # redeploy the agent prompt and hooks, Codex config
 pixel doctor . --fix --fail-on yellow   # must exit 0; report any non-green check in the PR
@@ -401,9 +401,10 @@ pixel doctor . --fix --fail-on yellow   # must exit 0; report any non-green chec
 scripts/dev/pixel-smoke-test.sh   # the installed binary end to end (read-only)
 ```
 
-`dev-release` is `release` without thin LTO and with 16 codegen units: an
-incremental rebuild takes seconds and the binary is optimised the same way.
-Drop `--build` for the exact shipped `release` profile.
+`dev-fast` is `dev-release` with incremental compilation and no LTO: a
+one-line rebuild takes seconds. Its binary is somewhat slower, so build with
+`--profile dev-release` before measuring performance: the benchmarks and the
+CI baselines use that profile. Drop `--build` for the exact shipped `release` profile.
 
 `pixel doctor` asks the account's login shell whether `pixel` is on its PATH
 (`binary.shell-path`). The login shell is read from the user database

@@ -110,9 +110,22 @@ inherits = "release"
 lto = false
 codegen-units = 16
 # Keep debug info and symbols so profilers can resolve frames to source lines.
-# This is the local iteration profile, never a shipped one.
+# This is the profile to measure with locally, never a shipped one.
 debug = "line-tables-only"
 strip = "none"
+
+# Edit, rebuild, install loop: `dev-release` with the two settings that still
+# cost most of a one-line rebuild turned off. Profiles inheriting `release`
+# compile without incremental state, and `lto = false` keeps a ThinLTO pass
+# across each crate's codegen units; only "off" skips it. Measured on an
+# M5 Pro after one-line edits to crates/pixel/src/main.rs: 32-34 s under
+# `dev-release`, 7-9 s here once the incremental state is warm (11-16 s for
+# the first edit). The binary is slower (cold `prepare-repo`: 5.84 s against
+# 5.38), so benchmarks and CI baselines stay on `dev-release`.
+[profile.dev-fast]
+inherits = "dev-release"
+incremental = true
+lto = "off"
 
 # cross reads this instead of a root Cross.toml (workspace.metadata.cross is
 # its documented manifest location). It forwards RUSTFLAGS and the CARGO_*

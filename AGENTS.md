@@ -107,9 +107,9 @@ When choosing to install, use the safe procedure below and report what passed.
 
 1. **Rebuild and reinstall the pixel binary** so the installed CLI matches the working tree:
    ```bash
-   pixel self-update --repo . --build "cargo build --profile dev-release -p pixel-cli"
+   pixel self-update --repo . --build "cargo build --profile dev-fast -p pixel-cli"
    ```
-   `dev-release` is the release profile without thin LTO and with 16 codegen units: an incremental rebuild takes seconds instead of a minute, and the binary is optimised the same way. Drop `--build` only when you need the exact shipped `release` profile. It runs that build, installs over the binary that is actually running (`pixel` resolved through any shim; `~/.local/bin/pixel` only as a last resort — never copy there by hand, a second copy shadows the managed one), stops this repo's daemon, and warns if another `pixel` earlier on PATH would still be picked up. When that binary belongs to mise (`~/.local/share/mise/installs/`) or Homebrew (a Cellar), it refuses and writes nothing: pass `--dev` from the start (`command -v pixel` under `mise/` or a Cellar tells you before the build) and follow "Side build" below, or pass `--install-path` to overwrite the managed binary on purpose. The install is an atomic rename: in-place `cp` over a mapped Mach-O invalidates the ad-hoc signature on macOS and SIGKILLs the next invocation.
+   `dev-fast` is the optimised local profile with incremental compilation and no LTO: a one-line rebuild takes seconds. Its binary is somewhat slower, so build with `--profile dev-release` to measure performance. Drop `--build` only when you need the exact shipped `release` profile. It runs that build, installs over the binary that is actually running (`pixel` resolved through any shim; `~/.local/bin/pixel` only as a last resort — never copy there by hand, a second copy shadows the managed one), stops this repo's daemon, and warns if another `pixel` earlier on PATH would still be picked up. When that binary belongs to mise (`~/.local/share/mise/installs/`) or Homebrew (a Cellar), it refuses and writes nothing: pass `--dev` from the start (`command -v pixel` under `mise/` or a Cellar tells you before the build) and follow "Side build" below, or pass `--install-path` to overwrite the managed binary on purpose. The install is an atomic rename: in-place `cp` over a mapped Mach-O invalidates the ad-hoc signature on macOS and SIGKILLs the next invocation.
 2. **In parallel** (both only need the new binary, not each other):
    - **Track A:** `pixel build-index --history .` — rebuild the facts/history index.
    - **Track B:** `pixel setup` — reinstall hooks and managed blocks. Where `build-agent-config` is installed (it regenerates per-tool rule directories from `~/.agent-config`), run it first: `build-agent-config && pixel setup`.
@@ -125,7 +125,7 @@ One check needs a human and no `--fix` clears it: `repo.codex-hook-review`. Code
 
 With a mise or Homebrew `pixel`, the home install (the Claude hooks in `~/.claude/settings.json`, the deployed skills, the Codex and pi config) belongs to that managed binary and every other repository runs it. A global `pixel-dev setup` rewires all of it to a branch build until someone runs `pixel setup` again, so the side build stays in this repository:
 
-1. `pixel self-update --dev --repo . --build "cargo build --profile dev-release -p pixel-cli"`.
+1. `pixel self-update --dev --repo . --build "cargo build --profile dev-fast -p pixel-cli"`.
 2. Track A: `pixel-dev build-index --history .`. Track B: `pixel-dev setup --repo .` (the repo-local files only).
 3. `pixel-dev doctor . --fix --fail-on yellow --skip 'install.*'`: the `install.*` checks judge the home install, which is the managed binary's. A side build's `--fix` never runs a home-install repair (it prints `left pixel setup … to the managed pixel`).
 
