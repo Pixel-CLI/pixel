@@ -98,7 +98,7 @@ jobs:
           toolchain: nightly
 
       - name: Install cargo-fuzz
-        uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2
+        uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2
         with:
           tool: cargo-fuzz@0.13.2
           # install-action ships no manifest for cargo-fuzz: build it from
@@ -109,7 +109,7 @@ jobs:
       # applies the same deny.toml (advisories, licences, sources,
       # duplicates) to what the fuzz build compiles and runs.
       - name: Install cargo-deny
-        uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2
+        uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2
         with:
           tool: cargo-deny
 
