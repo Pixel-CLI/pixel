@@ -16,6 +16,7 @@ use tree_sitter::{Language, Node, ParseOptions, ParseState, Parser, Tree};
 
 use crate::store::SymbolKind;
 
+pub(crate) mod csharp_branches;
 pub mod js_assignments;
 pub(crate) mod ruby_associations;
 pub(crate) mod ruby_callbacks;
@@ -450,6 +451,7 @@ fn extract_inner(lang: &'static str, path_rel: &str, content: &[u8]) -> Option<F
         ruby_block_owner: None,
         mixins: Vec::new(),
         script: is_script(lang),
+        uncovered: None,
     };
     let root = tree.root_node();
     match lang {
@@ -458,7 +460,18 @@ fn extract_inner(lang: &'static str, path_rel: &str, content: &[u8]) -> Option<F
         "go" => walk_go(&mut w, root, 0),
         "java" => walk_java(&mut w, root, 0),
         "python" => walk_python(&mut w, root, 0),
-        "csharp" => walk_csharp(&mut w, root, 0),
+        "csharp" => {
+            walk_csharp(&mut w, root, 0);
+            csharp_branches::visit(content, &tree, |branch, uncovered| {
+                w.uncovered = Some(uncovered.to_vec());
+                walk_csharp(&mut w, branch.root_node(), 0);
+            });
+            // Hidden branches come after the rest of the file: back to
+            // source order, as one tree would have given.
+            w.symbols.sort_by_key(|symbol| symbol.start_line);
+            w.calls.sort_by_key(|call| call.site_line);
+            w.references.sort_by_key(|reference| reference.site_line);
+        }
         "ruby" => walk_ruby(&mut w, &mut RubyLocals::default(), root, RubyIdent::Expr, 0),
         // Any other wired language — or any future language added to the lang
         // map — falls back to the heuristic node-kind walker. Coarse but better
@@ -567,9 +580,28 @@ struct Walker<'a> {
     /// A TypeScript or JavaScript file: a member passed as a value records
     /// its object ([`MEMBER_REFERENCE`]).
     script: bool,
+    /// C# only: the tree being walked repeats a file already walked, except
+    /// in these byte ranges (`csharp_branches`). `None` for the first tree.
+    uncovered: Option<Vec<std::ops::Range<usize>>>,
 }
 
 impl<'a> Walker<'a> {
+    /// Whether `n` starts in code no earlier tree of the file showed.
+    fn is_new(&self, n: Node) -> bool {
+        self.uncovered
+            .as_ref()
+            .is_none_or(|ranges| ranges.iter().any(|range| range.contains(&n.start_byte())))
+    }
+
+    /// Whether `n` holds code no earlier tree of the file showed.
+    fn holds_new(&self, n: Node) -> bool {
+        self.uncovered.as_ref().is_none_or(|ranges| {
+            ranges
+                .iter()
+                .any(|range| range.start < n.end_byte() && n.start_byte() < range.end)
+        })
+    }
+
     fn text(&self, n: Node) -> String {
         String::from_utf8_lossy(&self.src[n.byte_range()]).into_owned()
     }
@@ -2182,15 +2214,18 @@ fn walk_python(w: &mut Walker, node: Node, depth: usize) {
 // --- C# -------------------------------------------------------------------
 
 fn walk_csharp(w: &mut Walker, node: Node, depth: usize) {
-    if too_deep(depth) {
+    if too_deep(depth) || !w.holds_new(node) {
         return;
     }
+    let is_new = w.is_new(node);
     let mut pushed = false;
     match node.kind() {
         "namespace_declaration" => {
             if let Some(name) = field_text(w, node, "name") {
                 let q = w.qualify(&name, ".");
-                w.push_symbol(name.clone(), q, SymbolKind::Module, node);
+                if is_new {
+                    w.push_symbol(name.clone(), q, SymbolKind::Module, node);
+                }
                 w.stack.push(name);
                 pushed = true;
             }
@@ -2198,7 +2233,9 @@ fn walk_csharp(w: &mut Walker, node: Node, depth: usize) {
         "class_declaration" | "record_declaration" | "struct_declaration" => {
             if let Some(name) = field_text(w, node, "name") {
                 let q = w.qualify(&name, ".");
-                w.push_symbol(name.clone(), q, SymbolKind::Class, node);
+                if is_new {
+                    w.push_symbol(name.clone(), q, SymbolKind::Class, node);
+                }
                 w.stack.push(name);
                 pushed = true;
             }
@@ -2206,11 +2243,15 @@ fn walk_csharp(w: &mut Walker, node: Node, depth: usize) {
         "interface_declaration" => {
             if let Some(name) = field_text(w, node, "name") {
                 let q = w.qualify(&name, ".");
-                w.push_symbol(name.clone(), q, SymbolKind::Interface, node);
+                if is_new {
+                    w.push_symbol(name.clone(), q, SymbolKind::Interface, node);
+                }
                 w.stack.push(name);
                 pushed = true;
             }
         }
+        // Only the types above name what an uncovered branch sits in.
+        _ if !is_new => {}
         "enum_declaration" => {
             if let Some(name) = field_text(w, node, "name") {
                 let q = w.qualify(&name, ".");
