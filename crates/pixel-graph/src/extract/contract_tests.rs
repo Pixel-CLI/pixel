@@ -1223,6 +1223,199 @@ fn csharp_using_directive_should_import_the_plain_namespace() {
     assert!(paths.contains(&"Newtonsoft.Json".to_string()), "{paths:?}");
 }
 
+/// A build compiles one branch of a conditional, and the graph cannot know
+/// which: a caller under `#else` is as real as one under `#if`. The grammar
+/// parses the first branch only.
+const CS_BRANCHES: &str = "\
+#if NET
+using System.Net;
+#else
+using System.Web;
+#endif
+namespace Acme {
+  class Client {
+    void Before() { First(); }
+#if NET8
+    void Send() { Fast(); }
+  #if TRACE
+    void TraceOn() { }
+  # else
+    void TraceOff() { }
+  #endif
+#elif NET6
+    void SendSix() { Pooled(OnDone); }
+#else
+    class Legacy {
+      void SendOld() { new Socket(); }
+    }
+#endif
+    void Mixed() {
+#if A
+      OnlyA();
+#else
+      OnlyB();
+#endif
+      Shared();
+    }
+  }
+}
+";
+
+#[test]
+fn csharp_should_extract_every_conditional_branch_once_and_in_source_order() {
+    let fx = extract("Client.cs", CS_BRANCHES);
+    let found: Vec<(&str, u32)> = fx
+        .symbols
+        .iter()
+        .map(|s| (s.qualified.as_str(), s.start_line))
+        .collect();
+    assert_eq!(
+        found,
+        [
+            ("Acme", 6),
+            ("Acme.Client", 7),
+            ("Acme.Client.Before", 8),
+            ("Acme.Client.Send", 10),
+            ("Acme.Client.TraceOn", 12),
+            ("Acme.Client.TraceOff", 14),
+            ("Acme.Client.SendSix", 17),
+            ("Acme.Client.Legacy", 19),
+            ("Acme.Client.Legacy.SendOld", 20),
+            ("Acme.Client.Mixed", 23),
+        ]
+    );
+    assert_eq!(symbol(&fx, "Acme.Client").end_line, 31);
+    assert_eq!(
+        symbol(&fx, "Acme.Client.SendSix").sig,
+        "void SendSix() { Pooled(OnDone); }"
+    );
+}
+
+#[test]
+fn csharp_calls_in_every_branch_should_belong_to_their_method() {
+    let fx = extract("Client.cs", CS_BRANCHES);
+    let found: Vec<(&str, u32)> = fx
+        .calls
+        .iter()
+        .map(|c| (c.callee_name.as_str(), c.site_line))
+        .collect();
+    assert_eq!(
+        found,
+        [
+            ("First", 8),
+            ("Fast", 10),
+            ("Pooled", 17),
+            ("Socket", 20),
+            ("OnlyA", 25),
+            ("OnlyB", 27),
+            ("Shared", 29),
+        ]
+    );
+    for (callee, owner) in [
+        ("Pooled", "Acme.Client.SendSix"),
+        ("Socket", "Acme.Client.Legacy.SendOld"),
+        ("OnlyA", "Acme.Client.Mixed"),
+        ("OnlyB", "Acme.Client.Mixed"),
+        ("Shared", "Acme.Client.Mixed"),
+    ] {
+        assert_eq!(owner_of_call(&fx, callee).as_deref(), Some(owner));
+    }
+    assert_eq!(
+        references(&fx),
+        [("OnDone".to_string(), Some("Pooled".to_string()))]
+    );
+    assert_eq!(import_paths(&fx), ["System.Net", "System.Web"]);
+}
+
+#[test]
+fn csharp_branches_should_be_the_same_with_windows_line_endings() {
+    let unix = extract("Client.cs", CS_BRANCHES);
+    let windows = extract("Client.cs", &CS_BRANCHES.replace('\n', "\r\n"));
+    assert_eq!(symbols(&windows), symbols(&unix));
+    assert_eq!(calls(&windows), calls(&unix));
+}
+
+/// A branch that opens a block the shared code closes parses only with the
+/// other branches out of the way.
+#[test]
+fn csharp_branches_splitting_a_declaration_should_each_keep_their_header() {
+    let src = "\
+class C {
+#if A
+  void Run(int x) {
+#else
+  void Run(string x) {
+#endif
+    Body();
+  }
+  void After() { Last(); }
+}
+";
+    let fx = extract("C.cs", src);
+    let found: Vec<(&str, u32, u32)> = fx
+        .symbols
+        .iter()
+        .map(|s| (s.qualified.as_str(), s.start_line, s.end_line))
+        .collect();
+    assert_eq!(
+        found,
+        [
+            ("C", 1, 10),
+            ("C.Run", 3, 8),
+            ("C.Run", 5, 8),
+            ("C.After", 9, 9),
+        ]
+    );
+    assert_eq!(calls(&fx).len(), 2, "{:?}", calls(&fx));
+}
+
+/// `#else` in a string is text, and one without an `#if` is an error the
+/// compiler reports: neither hides code.
+#[test]
+fn csharp_else_outside_a_conditional_should_hide_nothing() {
+    let src = "\
+class C {
+  string s = @\"
+#if A
+#else
+void NotCode() { }
+#endif
+\";
+#else
+  void Kept() { }
+}
+";
+    let fx = extract("C.cs", src);
+    assert_eq!(
+        symbols(&fx),
+        [
+            ("C".to_string(), SymbolKind::Class),
+            ("C.Kept".to_string(), SymbolKind::Method),
+        ]
+    );
+}
+
+/// The rounds share the budget of one parse: past it, the first branch stays.
+#[test]
+fn csharp_branches_should_stop_at_the_parse_budget() {
+    let mut parser = tree_sitter::Parser::new();
+    parser
+        .set_language(&language_for("csharp").unwrap())
+        .unwrap();
+    let tree = parser.parse(CS_BRANCHES, None).unwrap();
+    let rounds = || {
+        let mut rounds = 0;
+        super::csharp_branches::visit(CS_BRANCHES.as_bytes(), &tree, |_, _| rounds += 1);
+        rounds
+    };
+    // Four leaves in the longest conditional, one of them in the first tree.
+    assert_eq!(rounds(), 3);
+    super::TEST_PARSE_BUDGET.with(|budget| budget.set(Some(std::time::Duration::ZERO)));
+    let stopped = rounds();
+    super::TEST_PARSE_BUDGET.with(|budget| budget.set(None));
+    assert_eq!(stopped, 0);
+}
+
 #[test]
 fn c_calls_should_name_the_called_function_or_field() {
     let src = "int add(int a) { return helper(a) + o->start(a); }\n";

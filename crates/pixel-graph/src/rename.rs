@@ -237,6 +237,20 @@ pub fn plan(
             continue;
         };
         let mut edits = Vec::new();
+        let mut sites = sites;
+        if extract::lang_of_file(&path, &content) == Some("csharp") {
+            // A site under `#elif` or `#else` is only in its branch's tree.
+            extract::csharp_branches::visit(&content, &tree, |branch, uncovered| {
+                sites.retain(|site| {
+                    let hidden = line_offset(&content, site.line)
+                        .is_some_and(|at| uncovered.iter().any(|range| range.contains(&at)));
+                    if hidden {
+                        verify_site(branch, &content, site, sym, &mut edits, &mut plan, &path);
+                    }
+                    !hidden
+                });
+            });
+        }
         for site in sites {
             verify_site(&tree, &content, &site, sym, &mut edits, &mut plan, &path);
         }
@@ -323,6 +337,21 @@ fn read_confined(root: &Path, rel: &str) -> std::io::Result<Vec<u8>> {
 fn write_confined(root: &Path, rel: &str, content: &[u8]) -> std::io::Result<()> {
     pixel_git::nofollow::open_rewrite(&pixel_git::repo_path::confine(root, rel)?)?
         .write_all(content)
+}
+
+/// Byte offset of the start of `line` (1-based); `None` for line 0, a site
+/// located by its text, and past the end of the file.
+fn line_offset(content: &[u8], line: u32) -> Option<usize> {
+    let before = usize::try_from(line).ok()?.checked_sub(1)?;
+    if before == 0 {
+        return Some(0);
+    }
+    content
+        .iter()
+        .enumerate()
+        .filter(|(_, byte)| **byte == b'\n')
+        .nth(before - 1)
+        .map(|(at, _)| at + 1)
 }
 
 /// Verify one nominated site against the fresh parse and push its edits.
@@ -1051,6 +1080,49 @@ mod tests {
                 "rename: memo_spec.rb:1 has no unique verified memoized helper declaration",
             );
         }
+    }
+
+    /// The compiler sees one branch of a conditional: renaming the others is
+    /// what keeps every build of the file valid.
+    #[test]
+    fn rename_should_rewrite_csharp_sites_in_every_conditional_branch() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Client.cs");
+        let source = "\
+class Client {
+#if NET8
+  void Go() { Send(); }
+#elif NET6
+  void GoSix() { Send(); }
+#else
+  void Send() { } // Send
+#endif
+  void Shared() { Send(); }
+}
+";
+        std::fs::write(&path, source).unwrap();
+        let db = dir.path().join("graph.db");
+        crate::build::build_graph(dir.path(), &db).unwrap();
+        let store = GraphStore::open(&db).unwrap();
+        let syms = store.symbols_by_name("Send", None, 10).unwrap();
+        assert_eq!(syms.len(), 1);
+        let plan = plan(&store, dir.path(), &syms[0], "Post").unwrap();
+        assert!(plan.skipped.is_empty(), "{:?}", plan.skipped);
+        apply(dir.path(), &plan, "Send", "Post").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(path).unwrap(),
+            source.replace("Send(", "Post("),
+        );
+    }
+
+    #[test]
+    fn line_offset_should_point_at_the_first_byte_of_the_line() {
+        let content = b"ab\n\ncd";
+        assert_eq!(line_offset(content, 0), None);
+        assert_eq!(line_offset(content, 1), Some(0));
+        assert_eq!(line_offset(content, 2), Some(3));
+        assert_eq!(line_offset(content, 3), Some(4));
+        assert_eq!(line_offset(content, 4), None);
     }
 
     /// The plan the CLI test proved end-to-end, asserted at the engine
