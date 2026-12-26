@@ -1060,13 +1060,11 @@ retention remain those described below.
   No workflow interpolates `github.event.*` or
   `inputs.*` directly in a `run:` script; workflows default to `contents:
   read`; runs of outside contributors wait for a maintainer's approval;
-  CodeQL always scans workflows, Python and JavaScript with default security
-  queries on every PR. Rust analysis also runs on PRs changing Rust sources, Cargo manifests
-  or lockfiles, or the CodeQL workflow. Main pushes, nightly runs and manual
-  dispatches scan all four languages. The CodeQL merge-protection rule retains its error/medium-security
-  alert thresholds. The main ruleset also requires all three PR analysis
-  jobs from GitHub Actions; a missing or failed analysis cannot be hidden by
-  the aggregate CodeQL check's neutral warning about the omitted Rust config on other PRs.
+  CodeQL scans Rust, workflows, Python and JavaScript with default security
+  queries on every PR, main push, nightly run and manual dispatch. The CodeQL merge-protection rule retains its error/medium-security
+  alert thresholds and blocks a PR whose Rust results are missing. The main
+  ruleset also requires the workflow, Python and JavaScript analysis jobs
+  from GitHub Actions.
   Its Rust extraction cache is separate from build/test caches;
   only successful main analyses save executable build-script/proc-macro
   outputs, while manual branch analyses may restore them. A cache hit never
@@ -1075,7 +1073,7 @@ retention remain those described below.
   through environment variables, and skips the PR-close cancellation step
   for foreign repositories; changing its fallback cadence grants no new access.
 - **Status**: Partial.
-- **Residual**: Rust CodeQL findings may be discovered after merge; triage
+- **Residual**: a new query pack may report Rust CodeQL findings after merge; triage
   them before the next release. Any pull request can link an issue with a
   closing keyword (`Closes #<n>`) and move that issue's board status; workflows that compile pull-request code on the
   persistent self-hosted runner depend on that runner's isolation, which is
@@ -1201,11 +1199,10 @@ Across all of them:
   request touching `fuzz/`, `pixel-graph`, `pixel-index`, `pixel-git`, the
   root `Cargo.toml` or `deny.toml`, for 600 s weekly, and for 120 s on every
   `v*` tag before `release.yml` builds anything.
-- **Static analysis**: `codeql.yml` scans workflows, Python and
-  JavaScript/TypeScript on every pull request into `main`. Rust also runs on PRs changing Rust sources, Cargo manifests or lockfiles,
-  or the workflow itself. Rust runs after merge, nightly at 05:41 UTC and manually on a selected branch; those
-  events scan all four languages. Rust findings require triage before the
-  next release; `cargo clippy` with warnings denied remains in PR CI.
+- **Static analysis**: `codeql.yml` scans Rust, workflows, Python and
+  JavaScript/TypeScript on every pull request into `main`, after merge,
+  nightly at 05:41 UTC and manually on a selected branch. Rust findings
+  require triage before the next release; `cargo clippy` with warnings denied remains in PR CI.
 - **Dependencies**: `cargo deny check` and `scripts/ci/check-advisory-ignores.py`
   in CI; Dependabot weekly for Cargo and GitHub Actions.
 

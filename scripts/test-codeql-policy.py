@@ -2,14 +2,10 @@
 # SPDX-FileCopyrightText: The Pixel contributors
 # SPDX-License-Identifier: MIT
 
-"""Keep real PR security scans and select Rust from the change being merged."""
+"""Keep real security scans of every language on every pull request."""
 
-import json
 from pathlib import Path
-import os
-import subprocess
-import tempfile
-import textwrap
+import re
 import unittest
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -21,43 +17,18 @@ def step(name):
 
 
 class CodeQLPolicy(unittest.TestCase):
-    def test_matrix_scans_rust_inputs_in_the_pr_diff(self):
-        selector = textwrap.dedent(step("Select analysis languages").split("        run: |\n")[1]
-                                   .split("\n  analyze:")[0])
-        self.assertIn("matrix: ${{ steps.select.outputs.matrix }}", WORKFLOW)
-        self.assertIn("language: ${{ fromJSON(needs.languages.outputs.matrix) }}", WORKFLOW)
-        fast = ["actions", "python", "javascript-typescript"]
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            def git(*args):
-                subprocess.run(["git", "-c", "user.name=test", "-c", "user.email=t@example.org",
-                                "-c", "commit.gpgsign=false", *args], cwd=root, check=True,
-                               stdout=subprocess.DEVNULL)
-            def select(event):
-                output = root / ".git/output"
-                output.write_text("")
-                subprocess.run(["bash", "-eu", "-o", "pipefail", "-c", selector], cwd=root,
-                               env=dict(os.environ, GITHUB_EVENT_NAME=event, GITHUB_OUTPUT=str(output)),
-                               check=True)
-                return json.loads(output.read_text().removeprefix("matrix="))
-            git("init", "-q")
-            git("commit", "--allow-empty", "-qm", "base")
-            for path, want in [("README.md", fast), ("src/a.rs", ["rust", *fast]),
-                               ("nested/Cargo.toml", ["rust", *fast]), ("Cargo.lock", ["rust", *fast]),
-                               (".github/workflows/codeql.yml", ["rust", *fast])]:
-                with self.subTest(path=path):
-                    file = root / path
-                    file.parent.mkdir(parents=True, exist_ok=True)
-                    file.write_text("changed")
-                    git("add", path)
-                    git("commit", "-qm", path)
-                    self.assertCountEqual(select("pull_request"), want)
-            git("mv", "src/a.rs", "notes.txt")
-            git("commit", "-qm", "rename away from Rust")
-            self.assertCountEqual(select("pull_request"), ["rust", *fast])
-            git("commit", "--allow-empty", "-qm", "no changes")
-            for event in ("push", "schedule", "workflow_dispatch"):
-                self.assertCountEqual(select(event), ["rust", *fast])
+    def test_every_run_scans_every_language_main_has_a_configuration_for(self):
+        # The ruleset's code-scanning rule compares a pull request with main: one
+        # configuration main has and the pull request lacks blocks the merge
+        # ("1 configuration not found") while every required check is green.
+        analyze = WORKFLOW.split("\njobs:\n", 1)[1]
+        self.assertEqual(re.findall(r"^  ([\w-]+):$", analyze, re.M), ["analyze"])
+        matrix = re.search(r"^        language: \[(.+)\]$", analyze, re.M)
+        self.assertIsNotNone(matrix, "the language list must be literal, not computed from the change")
+        self.assertCountEqual(matrix[1].split(", "), ["rust", "actions", "python", "javascript-typescript"])
+        job = analyze.split("    steps:\n", 1)[0]
+        for skip in ("if:", "needs:", "exclude:"):
+            self.assertNotIn(skip, job)
 
     def test_security_feedback_runs_after_every_merge_and_every_night(self):
         self.assertIn("  push:\n    branches: [main]\n", WORKFLOW)

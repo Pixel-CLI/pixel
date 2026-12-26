@@ -467,4 +467,3 @@ Read the reference before acting:
 | a failed Release run, or a bad published binary | [recovery.md](references/recovery.md) |
 | `main` holds work that must not ship yet | [maintenance-release.md](references/maintenance-release.md) |
 | the change fixes an advisory | [security-release.md](references/security-release.md) |
-| a PR is blocked on a missing `/language:rust` CodeQL configuration | [missing-rust-codeql.md](references/missing-rust-codeql.md) |
