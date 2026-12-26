@@ -90,7 +90,7 @@ fn paths(line: &Value, key: &str) -> BTreeSet<String> {
 
 /// `numerator / denominator`, `None` when there is nothing to divide by.
 fn ratio(numerator: u64, denominator: u64) -> Option<f64> {
-    (denominator > 0).then(|| numerator as f64 / denominator as f64)
+    (denominator > 0).then_some(numerator as f64 / denominator as f64)
 }
 
 /// The briefs the decision log judged: delivered when they carried bytes,
