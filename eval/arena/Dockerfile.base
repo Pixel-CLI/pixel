@@ -1,7 +1,7 @@
 # pixel-arena base: identical footing for every arm — codex + python + git.
 # The tag stays for the reader; the multi-arch index digest is what Docker
 # pulls, and Dependabot (docker, /eval/arena) moves it.
-FROM node:22-trixie@sha256:d09116e794549cf944cff440eefab7edd3bc111ee53ecc9cca27dafdc22ad534
+FROM node:22-trixie@sha256:797b650165d4bcb42a5b09cf1322cd75269a46d9aa4c7dcfae4442f30b0380ea
 RUN apt-get update \
  && apt-get install -y --no-install-recommends python3 python3-pip git curl ca-certificates jq \
  && rm -rf /var/lib/apt/lists/* \
