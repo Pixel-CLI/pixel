@@ -55,15 +55,32 @@ class Cadence(unittest.TestCase):
         self.assertEqual(cross_lanes('pull_request', 'release/0.48'),
                          {(target, 'release') for target in LINUX | {MAC}})
 
-    def test_homebrew_prs_are_linux_but_native_checks_remain_reachable(self):
-        text = (WORKFLOWS / 'homebrew-core.yml').read_text()
-        self.assertIn('  schedule:', text)
-        self.assertIn('  workflow_dispatch:', text)
-        for event, expected in [('pull_request', ['ubuntu-26.04']),
-                                ('schedule', ['macos-15', 'ubuntu-26.04']),
-                                ('workflow_dispatch', ['macos-15', 'ubuntu-26.04'])]:
-            with self.subTest(event=event):
-                self.assertEqual(expression(text, 'os', event, ''), expected)
+    def test_only_overnight_checks_wait_for_apple_silicon(self):
+        plugins = ['ubuntu-26.04', 'ubuntu-26.04-arm', 'macos-15-intel']
+        cases = [
+            ('plugins-install', plugins, [*plugins, 'macos-15'], '*'),
+            ('setup-pixel', ['ubuntu-24.04', 'ubuntu-24.04-arm'], ['macos-15'], '*'),
+            ('homebrew-core', ['ubuntu-26.04'], ['macos-15', 'ubuntu-26.04'], '1'),
+        ]
+        for workflow, regular, overnight, weekday in cases:
+            text = (WORKFLOWS / f'{workflow}.yml').read_text()
+            with self.subTest(workflow=workflow, event='schedule'):
+                self.assertRegex(text, r'  schedule:\n    - cron: "\d+ \d+ \* \* '
+                                 + re.escape(weekday) + '"')
+                self.assertIn('runs-on: ${{ matrix.os }}', text)
+                self.assertEqual(expression(text, 'os', 'schedule', ''), overnight)
+            events = ['pull_request', 'workflow_dispatch']
+            if workflow != 'homebrew-core':
+                events.append('push')
+            for event in events:
+                with self.subTest(workflow=workflow, event=event):
+                    self.assertIn(f'\n  {event}:', text)
+                    self.assertEqual(expression(text, 'os', event, ''), regular)
+
+    def test_published_darwin_binary_still_runs_on_apple_silicon(self):
+        smoke = (WORKFLOWS / 'release.yml').read_text().split('\n  smoke:\n', 1)[1]
+        self.assertIn('runs-on: ${{ matrix.os }}', smoke)
+        self.assertRegex(smoke, rf'- target: {MAC}\n\s+os: macos-15\n')
 
 
 if __name__ == '__main__':

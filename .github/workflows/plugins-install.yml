@@ -22,7 +22,7 @@ name: Plugins install
 #
 # The daily schedule is the point: plugin releases change on their own, and
 # a lane that only ran on this repository's pull requests would let a
-# published release break the promise silently. The runners are one per
+# published release break the promise silently. The nightly runners are one per
 # released triple, so the lane exercises every asset the five repositories
 # publish: x86_64-musl, aarch64-musl, aarch64-darwin and x86_64-darwin (the
 # intel runner is the only machine that can run that asset together with a
@@ -66,7 +66,7 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name == 'push' && github.sha || github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event_name == 'push' && github.sha || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
@@ -90,14 +90,9 @@ jobs:
       # One runner's failure must not hide the others'.
       fail-fast: false
       matrix:
-        # One runner per released triple; the runner that cannot install the
-        # released core is the one that still must install the *plugin* the
-        # core would read on that machine (macos-15-intel, x86_64-darwin).
-        include:
-          - { os: ubuntu-26.04 }
-          - { os: ubuntu-26.04-arm }
-          - { os: macos-15 }
-          - { os: macos-15-intel }
+        # Keep Intel plugin coverage on every run. Only the nightly smoke
+        # waits for an Apple Silicon runner to execute the ARM64 Darwin assets.
+        os: ${{ fromJSON(github.event_name == 'schedule' && '["ubuntu-26.04", "ubuntu-26.04-arm", "macos-15-intel", "macos-15"]' || '["ubuntu-26.04", "ubuntu-26.04-arm", "macos-15-intel"]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:

@@ -8,6 +8,8 @@ on:
   push:
     branches: [main]
     paths: ['.github/actions/setup-pixel/**', '.github/workflows/setup-pixel.yml', 'scripts/test-setup-pixel*.py', 'crates/pixel/**', 'crates/pixel-setup/**']
+  schedule:
+    - cron: "17 3 * * *"
   workflow_dispatch:
 permissions:
   contents: read
@@ -16,7 +18,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15]
+        # Only the Apple Silicon smoke moves to the nightly run.
+        os: ${{ fromJSON(github.event_name == 'schedule' && '["macos-15"]' || '["ubuntu-24.04", "ubuntu-24.04-arm"]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 10
     steps:
@@ -81,6 +84,7 @@ jobs:
       - name: Execute released hooks in an isolated home
         run: python3 scripts/test-setup-pixel-hooks.py --bin "$(command -v pixel)" --agent all
   source-hooks:
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
