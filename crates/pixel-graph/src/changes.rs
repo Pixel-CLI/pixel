@@ -6,6 +6,8 @@
 //! processes, the call sites that may be affected, and the depth-1 upstream
 //! callers outside each changed symbol's own file feeding risk.
 
+mod lost;
+
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use std::collections::btree_map::Entry as BTreeEntry;
 use std::collections::hash_map::Entry;
@@ -170,6 +172,20 @@ pub struct UnanchoredSymbol {
     pub old_lines: [u32; 2],
 }
 
+/// One prior caller and, when only tests still use the function, a test witness.
+#[derive(Debug, Clone, Serialize)]
+pub struct LostUse {
+    pub uid: String,
+    pub file: String,
+    pub line: u32,
+    pub previous_file: String,
+    pub previous_line: u32,
+    pub remaining_test: Option<String>,
+}
+
+/// Shared by change and review responses when sampling lost uses.
+pub const LOST_USE_CAP: &str = "lost_uses incomplete (candidate or result limit)";
+
 #[derive(Debug, Clone, Serialize)]
 pub struct ChangesReport {
     pub base: String,
@@ -203,6 +219,8 @@ pub struct ChangesReport {
     /// Symbols the change touched in the base state with no anchor in the
     /// current graph (deleted symbols, and symbols of deleted files).
     pub unanchored: Vec<UnanchoredSymbol>,
+    pub lost_uses: Vec<LostUse>,
+    pub lost_uses_capped: bool,
     /// True when a cap truncated `uncovered_changes`, or when the old side
     /// of some file was not examined: more uncovered ranges may exist.
     pub uncovered_lower_bound: bool,
@@ -598,6 +616,8 @@ fn compacted_sites(
 
 /// What the change touches that no symbol covers.
 struct Uncovered<'diff> {
+    lost_uses: Vec<LostUse>,
+    lost_uses_capped: bool,
     changes: Vec<UncoveredChange>,
     /// Base symbol identity paired with the diff's destination path.
     unanchored: Vec<(UnanchoredSymbol, &'diff str)>,
@@ -619,6 +639,7 @@ fn scan_uncovered<'diff>(
     file_diffs: &'diff [FileDiff],
 ) -> Result<Uncovered<'diff>, BoxError> {
     let mut changes = UncoveredRanges::default();
+    let mut prior = lost::Candidates::default();
     let mut unanchored = Vec::new();
     let mut seen_uids: BTreeSet<String> = BTreeSet::new();
     let mut notes: Vec<String> = Vec::new();
@@ -707,6 +728,9 @@ fn scan_uncovered<'diff>(
         // Numbered over the whole old file, as the build numbers a second
         // same-named definition, so the uid looked up is the one it wrote.
         let uids = symbol_uids(&fd.old_path, &extraction.symbols);
+        if !cap_hit {
+            prior.record(fd, &extraction, &uids);
+        }
         for &(start, end) in &fd.old_ranges {
             // Same overlap rule the new side uses, so a range touching a
             // symbol's first or last line anchors on it either way.
@@ -757,7 +781,10 @@ fn scan_uncovered<'diff>(
              (cap {BASE_EXTRACTION_CAP}); their removed ranges are reported as not_indexed"
         ));
     }
+    let (lost_uses, lost_uses_capped) = prior.finish(store, blobs, file_diffs)?;
     Ok(Uncovered {
+        lost_uses,
+        lost_uses_capped,
         lower_bound: truncated.is_some() || base_capped > 0,
         note: notes.join("; "),
         changes: changes.entries,
@@ -1014,6 +1041,8 @@ pub fn detect(
                 suggested_tests_note: String::new(),
                 uncovered_changes: Vec::new(),
                 unanchored: Vec::new(),
+                lost_uses: vec![],
+                lost_uses_capped: false,
                 uncovered_lower_bound: false,
                 uncovered_note: String::new(),
             });
@@ -1340,6 +1369,8 @@ pub(crate) fn detect_diffs(
         suggested_tests_file_cap,
         suggested_tests_note,
         uncovered_changes: uncovered.changes,
+        lost_uses: uncovered.lost_uses,
+        lost_uses_capped: uncovered.lost_uses_capped,
         unanchored: uncovered
             .unanchored
             .into_iter()

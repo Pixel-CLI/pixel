@@ -1490,3 +1490,55 @@ fn review_should_abstain_only_for_the_symbol_with_a_cutoff_test_search() {
         .collect();
     assert_eq!(untested, ["fee changed with no suggested test"]);
 }
+
+#[test]
+fn review_should_report_a_lost_production_use_outside_the_diff() {
+    let dir = fixture("lost-use");
+    std::fs::write(
+        dir.join("prices.ts"),
+        "export function legacy() { return 7; }\nexport function price() { return 1; }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("prices.test.ts"),
+        "import { legacy } from './prices';\nexport function verify() { return legacy(); }\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("cart.ts"), "import { legacy as old, price } from './prices';\nexport function total() { return old() + price(); }\n").unwrap();
+    git(&dir, &["add", "."]);
+    git(
+        &dir,
+        &["-c", "commit.gpgsign=false", "commit", "-qm", "prices"],
+    );
+    std::fs::write(
+        dir.join("cart.ts"),
+        "export function total() { return 8; }\n",
+    )
+    .unwrap();
+    let changes = pixel(&dir, &["what-changed", "--base", "HEAD", "--json"]);
+    assert!(changes.status.success(), "{changes:?}");
+    let doc = &parse_stdout_lines(&changes, "what-changed")[0];
+    assert_eq!(doc["lost_uses"][0]["uid"], "prices.ts#legacy#function");
+    assert_eq!(doc["lost_uses"][0]["remaining_test"], "prices.test.ts");
+    let out = pixel(&dir, &["review-gate", "--base", "HEAD", "--json"]);
+    assert!(out.status.success(), "{out:?}");
+    let review = &parse_stdout_lines(&out, "review-gate")[0];
+    let lost: Vec<_> = review["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| f["rule"].as_str().unwrap().starts_with("lost-last"))
+        .collect();
+    assert_eq!(lost.len(), 2, "{review}");
+    assert_eq!(lost[0]["rule"], "lost-last-production-use");
+    assert_eq!(lost[0]["severity"], "LOW");
+    assert!(
+        lost[0]["evidence"]
+            .as_str()
+            .unwrap()
+            .contains("prices.test.ts")
+    );
+    assert_eq!(lost[1]["rule"], "lost-last-use");
+    assert_eq!(lost[1]["file"], "prices.ts");
+    assert!(lost[1]["evidence"].as_str().unwrap().contains("cart.ts:2"));
+}

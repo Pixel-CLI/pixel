@@ -210,6 +210,32 @@ pub fn review(
 fn graph_findings(report: &ChangesReport, caps: &mut Vec<String>) -> Vec<ReviewFinding> {
     let mut out = Vec::new();
 
+    if report.lost_uses_capped {
+        caps.push(crate::changes::LOST_USE_CAP.into());
+    }
+    for lost in &report.lost_uses {
+        let (rule, remaining) = match &lost.remaining_test {
+            Some(test) => (
+                "lost-last-production-use",
+                format!("only tests remain, including {test}"),
+            ),
+            None => (
+                "lost-last-use",
+                "no indexed calls or references remain".into(),
+            ),
+        };
+        out.push(ReviewFinding {
+            rule: rule.into(),
+            severity: "LOW".into(),
+            file: Some(lost.file.clone()),
+            line: Some(lost.line),
+            evidence: format!(
+                "{} was called at {}:{} in the base, {remaining}",
+                lost.uid, lost.previous_file, lost.previous_line
+            ),
+            fix_hint: "check external and dynamic uses before considering removal",
+        });
+    }
     if let Some(finding) = risk_finding(&report.risk) {
         out.push(finding);
     }
@@ -784,6 +810,8 @@ mod tests {
             suggested_tests_note: String::new(),
             uncovered_changes: vec![],
             unanchored: vec![],
+            lost_uses: vec![],
+            lost_uses_capped: false,
             uncovered_lower_bound: false,
             uncovered_note: String::new(),
         }
@@ -1574,6 +1602,8 @@ mod tests {
             suggested_tests_note: String::new(),
             uncovered_changes: vec![],
             unanchored: vec![],
+            lost_uses: vec![],
+            lost_uses_capped: false,
             uncovered_lower_bound: false,
             uncovered_note: String::new(),
         };
