@@ -225,3 +225,67 @@ fn changes_rust_file_surfaces_extraction_caveat() {
 
     let _ = std::fs::remove_dir_all(root);
 }
+
+#[test]
+fn depth_limit_should_only_hide_absence_when_an_unvisited_caller_remains() {
+    let dir = tmpdir("test-frontier");
+    let root = dir.path();
+    git(root, &["init", "-q"]);
+    git(
+        root,
+        &[
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "--allow-empty",
+            "-qm",
+            "base",
+        ],
+    );
+    std::fs::write(root.join("price.ts"), body("price", 1)).unwrap();
+    git(root, &["add", "price.ts"]);
+    let mut store = GraphStore::open_in_memory().unwrap();
+    let file = store.replace_file("price.ts", "oid", "ts").unwrap();
+    let price = sym(&store, file, "price.ts", "price");
+    let _unrelated = sym(&store, file, "price.ts", "unrelated");
+    let chain = store.replace_file("chain.ts", "oid", "ts").unwrap();
+    let mid = sym(&store, chain, "chain.ts", "mid");
+    let outer = sym(&store, chain, "chain.ts", "outer");
+    let test_file = store.replace_file("cart.test.ts", "oid", "ts").unwrap();
+    let test = sym(&store, test_file, "cart.test.ts", "testCart");
+    call(&store, mid, price);
+    call(&store, outer, mid);
+    call(&store, test, outer);
+    call(&store, mid, test); // The only caller beyond depth three is already visited.
+    let full = detect(&store, root, Some("HEAD"), true).unwrap();
+    assert!(!full.suggested_tests_lower_bound);
+    assert_eq!(full.suggested_tests[0].depth, 3);
+    assert!(
+        full.suggested_tests[0]
+            .matched_symbols
+            .iter()
+            .any(|name| name == "price")
+    );
+
+    let far = store.replace_file("far.test.ts", "oid", "ts").unwrap();
+    let far_test = sym(&store, far, "far.test.ts", "testFar");
+    call(&store, far_test, test);
+    let partial = detect(&store, root, Some("HEAD"), true).unwrap();
+    assert!(partial.suggested_tests_lower_bound);
+    assert_eq!(
+        partial.suggested_tests_note,
+        "lower bound: unvisited callers beyond depth 3"
+    );
+    let price = partial.symbols.iter().find(|s| s.name == "price").unwrap();
+    assert!(price.test_depth_limited);
+    assert!(
+        !partial
+            .symbols
+            .iter()
+            .find(|s| s.name == "unrelated")
+            .unwrap()
+            .test_depth_limited
+    );
+    assert_eq!(partial.suggested_tests.len(), 1);
+    assert_eq!(partial.suggested_tests[0].file, "cart.test.ts");
+}

@@ -574,6 +574,11 @@ Invariants enforced by `Service::handle`:
 `what-changed` names incomplete `uncovered_changes` and `suggested_tests`
 in `caps`. Both set `epistemics.lower_bound` even on the last page, as
 paging through symbols, processes and consumers cannot recover either list.
+A test walk sets `test_depth_limited` on a changed symbol when an unvisited
+caller remains beyond three hops. This sets `suggested_tests_lower_bound`
+and suppresses the missing-test finding for that symbol. Truncating the
+file list sets `suggested_tests_file_cap` and suppresses missing-test
+findings for the entire change. The note and caps name the limits hit.
 
 `impact` reports the strongest complete path among shortest call paths: any
 probable hop makes that path probable; an exact alternative at the same

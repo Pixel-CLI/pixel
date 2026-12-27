@@ -1436,3 +1436,57 @@ fn json_search_stats_should_stay_in_the_metadata_instead_of_stderr() {
     assert_eq!(stats["matches"], 3);
     assert!(stats["elapsed_us"].is_u64(), "{stats}");
 }
+
+#[test]
+fn review_should_abstain_only_for_the_symbol_with_a_cutoff_test_search() {
+    let dir = fixture("test-depth");
+    let cost = dir.join("cost.ts");
+    std::fs::write(
+        &cost,
+        "export function cost() { return 7; }\nexport function fee() { return 1; }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("chain.ts"),
+        [
+            "import { cost } from './cost';",
+            "function step1() { return cost(); }",
+            "function step2() { return step1(); }",
+            "export function step3() { return step2(); }",
+            "",
+        ]
+        .join("\n"),
+    )
+    .unwrap();
+    std::fs::write(dir.join("cost.test.ts"), "import { step3 } from './chain';\nexport function verifyCost() { return step3() === 7; }\n").unwrap();
+    git(&dir, &["add", "."]);
+    git(
+        &dir,
+        &["-c", "commit.gpgsign=false", "commit", "-qm", "chain"],
+    );
+    std::fs::write(
+        cost,
+        "export function cost() { return 8; }\nexport function fee() { return 2; }\n",
+    )
+    .unwrap();
+
+    let changes = pixel(&dir, &["what-changed", "--tests", "--json"]);
+    assert!(changes.status.success(), "{changes:?}");
+    let doc = &parse_stdout_lines(&changes, "what-changed")[0];
+    assert_eq!(doc["suggested_tests"], serde_json::json!([]));
+    assert_eq!(doc["suggested_tests_lower_bound"], true);
+    assert_eq!(doc["epistemics"]["lower_bound"], true);
+    assert!(doc["caps"][0].as_str().unwrap().contains("depth 3"));
+    let review = pixel(&dir, &["review-gate", "--json"]);
+    assert!(review.status.success(), "{review:?}");
+    let verdict = &parse_stdout_lines(&review, "review-gate")[0];
+    assert_eq!(verdict["caps"], doc["caps"]);
+    let untested: Vec<_> = verdict["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| f["rule"] == "changed-symbol-without-test")
+        .map(|f| f["evidence"].as_str().unwrap())
+        .collect();
+    assert_eq!(untested, ["fee changed with no suggested test"]);
+}

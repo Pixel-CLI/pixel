@@ -280,12 +280,13 @@ fn graph_findings(report: &ChangesReport, caps: &mut Vec<String>) -> Vec<ReviewF
 
     // A truncated test walk cannot prove absence: abstain, and say why.
     if report.suggested_tests_lower_bound {
-        caps.push(
-            "suggested tests truncated; a changed symbol without a listed test may still \
-                   have one"
-                .to_string(),
-        );
-        return out;
+        caps.push(format!(
+            "suggested_tests incomplete ({})",
+            report.suggested_tests_note
+        ));
+        if report.suggested_tests_file_cap {
+            return out;
+        }
     }
     let covered: BTreeSet<&str> = report
         .suggested_tests
@@ -293,7 +294,7 @@ fn graph_findings(report: &ChangesReport, caps: &mut Vec<String>) -> Vec<ReviewF
         .flat_map(|t| t.matched_symbols.iter().map(String::as_str))
         .collect();
     for s in &report.symbols {
-        if is_test_path(&s.path) || covered.contains(s.name.as_str()) {
+        if s.test_depth_limited || is_test_path(&s.path) || covered.contains(s.name.as_str()) {
             continue;
         }
         out.push(ReviewFinding {
@@ -782,6 +783,7 @@ mod tests {
             envelope_note: String::new(),
             suggested_tests: vec![],
             suggested_tests_lower_bound: false,
+            suggested_tests_file_cap: false,
             suggested_tests_note: String::new(),
             uncovered_changes: vec![],
             unanchored: vec![],
@@ -1553,6 +1555,7 @@ mod tests {
                 change: "modified".into(),
                 change_basis: "symbol".into(),
                 signature_changed: None,
+                test_depth_limited: false,
                 processes: vec![],
             }],
             affected_processes: vec![],
@@ -1570,6 +1573,7 @@ mod tests {
                 depth: 1,
             }],
             suggested_tests_lower_bound: false,
+            suggested_tests_file_cap: false,
             suggested_tests_note: String::new(),
             uncovered_changes: vec![],
             unanchored: vec![],
@@ -1582,6 +1586,32 @@ mod tests {
             findings.is_empty(),
             "a suggested test covers the change: {findings:?}"
         );
+    }
+
+    #[test]
+    fn test_search_should_abstain_per_seed_until_the_file_list_is_truncated() {
+        let mut report = quiet_report();
+        report.suggested_tests_lower_bound = true;
+        report.suggested_tests_note = "depth limit".into();
+        for name in ["cost", "fee"] {
+            report.symbols.push(ChangedSymbol {
+                uid: name.into(),
+                name: name.into(),
+                path: "cost.ts".into(),
+                change: "modified".into(),
+                change_basis: "symbol".into(),
+                signature_changed: None,
+                test_depth_limited: name == "cost",
+                processes: vec![],
+            });
+        }
+        let mut caps = Vec::new();
+        let findings = graph_findings(&report, &mut caps);
+        assert_eq!(caps, ["suggested_tests incomplete (depth limit)"]);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].evidence, "fee changed with no suggested test");
+        report.suggested_tests_file_cap = true;
+        assert!(graph_findings(&report, &mut Vec::new()).is_empty());
     }
 
     /// The scan reads exactly the added ranges: secrets outside them — even
