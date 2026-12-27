@@ -1061,3 +1061,68 @@ fn compacted_callers_should_require_matching_bytes_and_a_bare_call() {
     let stale = detect(&store, root, Some("HEAD"), false).unwrap();
     assert!(stale.consumers.is_empty());
 }
+
+#[test]
+fn lost_uses_should_distinguish_the_last_production_caller_from_the_last_caller() {
+    let dir = repo("lost-use");
+    let root = dir.path();
+    std::fs::write(
+        root.join("src/lib.ts"),
+        format!("{}export function unused() {{ return 1; }}\n", lib_v1()),
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("src/check.test.ts"),
+        "import { keep } from './lib';\nexport function check() { return keep(0); }\n",
+    )
+    .unwrap();
+    git(root, &["add", "."]);
+    git(
+        root,
+        &["-c", "commit.gpgsign=false", "commit", "-qm", "test"],
+    );
+    std::fs::remove_file(root.join("src/use.ts")).unwrap();
+
+    let data = report(root, None);
+    assert_eq!(data.lost_uses.len(), 2);
+    let gone = &data.lost_uses[0];
+    assert_eq!(gone.uid, "src/lib.ts#gone#function");
+    assert_eq!(gone.previous_file, "src/use.ts");
+    assert_eq!(gone.previous_line, 6);
+    assert_eq!(gone.remaining_test, None);
+    let kept = &data.lost_uses[1];
+    assert_eq!(kept.uid, "src/lib.ts#keep#function");
+    assert_eq!(kept.previous_line, 3);
+    assert_eq!(kept.remaining_test.as_deref(), Some("src/check.test.ts"));
+
+    // A replacement caller preserves keep. A removed declaration cannot
+    // itself become a candidate for cleanup.
+    std::fs::write(
+        root.join("src/lib.ts"),
+        "export function keep(n: number) { return n; }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("src/use.ts"),
+        "import { keep } from './lib';\nexport function other() { return keep(9); }\n",
+    )
+    .unwrap();
+    assert!(report(root, Some("HEAD")).lost_uses.is_empty());
+}
+
+#[test]
+fn lost_uses_should_abstain_on_ambiguous_names_and_unresolved_remaining_calls() {
+    let dir = repo("lost-ambiguous");
+    let root = dir.path();
+    std::fs::write(
+        root.join("src/other.ts"),
+        "export function keep() { return 1; }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("src/use.ts"),
+        "export function other(obj: any) { return obj.gone(); }\n",
+    )
+    .unwrap();
+    assert!(report(root, Some("HEAD")).lost_uses.is_empty());
+}

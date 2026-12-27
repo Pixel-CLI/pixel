@@ -51,6 +51,9 @@ works; an ambiguous one prints candidate uids: re-run with one. The second
 An empty test list with `suggested_tests_lower_bound` means the search was
 incomplete. Check `suggested_tests_note` before recommending a new test.
 
+Treat `lost_uses` as leads for review. Check public APIs and dynamic callers
+before removing a function whose last indexed production caller disappeared.
+
 ## One call, then read
 
 Run one call, then read only the cited lines; runs of 3+ Pixel calls with no

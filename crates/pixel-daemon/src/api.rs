@@ -6787,6 +6787,9 @@ mod bridge {
         if report.uncovered_lower_bound {
             caps.push("uncovered_changes incomplete (range cap or unexamined base)".to_string());
         }
+        if report.lost_uses_capped {
+            caps.push(pixel_graph::changes::LOST_USE_CAP.into());
+        }
         if let Some(cap) = report.test_cap() {
             caps.push(cap);
         }

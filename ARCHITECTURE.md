@@ -574,6 +574,15 @@ Invariants enforced by `Service::handle`:
 `what-changed` names incomplete `uncovered_changes` and `suggested_tests`
 in `caps`. Both set `epistemics.lower_bound` even on the last page, as
 paging through symbols, processes and consumers cannot recover either list.
+`lost_uses` traces removed bare calls to surviving functions with a unique
+name. The old file must define that function or explicitly import it by
+name (including aliases) through a path resolvable in the base file list.
+Receiver calls and project-specific import mappings are outside this check.
+Unresolved same-name calls or a capped graph prevent a claim. A former
+caller and one remaining test, if any, witness the advisory. Current call
+and reference edges count. This is repository evidence only. At most 500
+old sites and 20 results are considered, with limits named in `caps`.
+
 A test walk sets `test_depth_limited` on a changed symbol when an unvisited
 caller remains beyond three hops. This sets `suggested_tests_lower_bound`
 and suppresses the missing-test finding for that symbol. Truncating the
