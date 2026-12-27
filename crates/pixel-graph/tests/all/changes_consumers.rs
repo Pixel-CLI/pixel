@@ -1126,3 +1126,37 @@ fn lost_uses_should_abstain_on_ambiguous_names_and_unresolved_remaining_calls() 
     .unwrap();
     assert!(report(root, Some("HEAD")).lost_uses.is_empty());
 }
+
+#[test]
+fn lost_uses_should_bound_witnesses_and_count_a_callback_as_a_surviving_use() {
+    let dir = repo("lost-callback");
+    let root = dir.path();
+    let source = root.join("src/local.ts");
+    let functions: String = (0..22)
+        .map(|n| format!("function task{n}() {{ return {n}; }}\n"))
+        .collect();
+    let calls: String = (0..22).map(|n| format!("task{n}();\n")).collect();
+    std::fs::write(
+        &source,
+        format!("{functions}function run() {{\n{calls}}}\n"),
+    )
+    .unwrap();
+    git(root, &["add", "."]);
+    git(
+        root,
+        &["-c", "commit.gpgsign=false", "commit", "-qm", "calls"],
+    );
+    std::fs::write(
+        source,
+        format!("{functions}function run() {{ register(task0); }}\n"),
+    )
+    .unwrap();
+    let data = report(root, Some("HEAD"));
+    assert!(data.lost_uses_capped);
+    assert_eq!(data.lost_uses.len(), 20);
+    assert!(
+        data.lost_uses
+            .iter()
+            .all(|u| u.uid != "src/local.ts#task0#function")
+    );
+}

@@ -85,7 +85,7 @@ impl Candidates {
         };
         let lookup = PathSet::new(&paths);
         let changed: BTreeSet<_> = files.iter().map(|f| f.path.as_str()).collect();
-        let mut previous = BTreeMap::new();
+        let mut previous = BTreeMap::<_, BTreeSet<_>>::new();
         for Site {
             import,
             name,
@@ -110,7 +110,7 @@ impl Candidates {
             // Prefer a production witness when both production and tests disappeared.
             previous
                 .entry((file, name))
-                .or_insert_with(BTreeSet::new)
+                .or_default()
                 .insert((is_test_path(&path), path, line));
         }
         let mut out = Vec::new();
