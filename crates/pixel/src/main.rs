@@ -801,6 +801,9 @@ enum Command {
         /// gate sets it, a plain review leaves it off.
         #[arg(long, value_enum)]
         fail_on: Option<ReviewFailOn>,
+        /// Recheck a signal_id:evidence_hash pair. Exit 1 for stale or unknown.
+        #[arg(long, value_name = "ID:HASH")]
+        verify: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -2266,6 +2269,37 @@ fn review_gate_blocked(data: &Value, threshold: u8) -> bool {
     worst >= threshold
 }
 
+/// A missing, malformed or ambiguous citation cannot be confirmed. Older
+/// daemons can still serve the report without supporting verification.
+fn verify_finding(data: &Value, pair: &str) -> &'static str {
+    let Some((id, hash)) = pair.split_once(':') else {
+        return "unknown";
+    };
+    if [id, hash].iter().any(|s| {
+        s.len() != 32
+            || !s
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    }) {
+        return "unknown";
+    }
+    let mut matches = data["findings"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|f| f["signal_id"] == id);
+    let Some(current) = matches.next().and_then(|f| f["evidence_hash"].as_str()) else {
+        return "unknown";
+    };
+    if matches.next().is_some() {
+        "unknown"
+    } else if current == hash {
+        "valid"
+    } else {
+        "stale"
+    }
+}
+
 /// Findings list for `review-gate`: severity, anchor, rule, witness, fix —
 /// the code review's problems and where they are, nothing else.
 fn pretty_review_gate(d: &Value) -> Option<String> {
@@ -2281,6 +2315,9 @@ fn pretty_review_gate(d: &Value) -> Option<String> {
         )
     });
     let mut output = String::new();
+    if let Some(verdict) = d.get("verification").and_then(Value::as_str) {
+        output.push_str(&format!("verification: {verdict}\n"));
+    }
     if findings.is_empty() {
         let status = if d
             .get("caps")
@@ -4225,7 +4262,11 @@ fn logged_args(args: &[String]) -> String {
     args.iter()
         .enumerate()
         .map(|(i, arg)| {
-            if arg.starts_with(&url_flag) {
+            if arg.starts_with("--verify=") {
+                "--verify=<redacted>".to_owned()
+            } else if i > 0 && args[i - 1] == "--verify" {
+                "<redacted>".to_owned()
+            } else if arg.starts_with(&url_flag) {
                 format!("--var={url_name}=<redacted>")
             } else if arg.starts_with(&url_var) {
                 format!("{url_name}=<redacted>")
@@ -5409,9 +5450,17 @@ fn run_command(
             path,
             base,
             fail_on,
+            verify,
             json,
         } => {
-            let data = execute(&path, Request::ReviewGate { base }, false)?;
+            let mut data = execute(&path, Request::ReviewGate { base }, false)?;
+            if let Some(pair) = verify {
+                let verdict = verify_finding(&data, &pair);
+                data["verification"] = Value::from(verdict);
+                if verdict != "valid" {
+                    owned_exit.set(Some(1));
+                }
+            }
             if let Some(fail_on) = fail_on
                 && review_gate_blocked(&data, fail_on.threshold())
             {

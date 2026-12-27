@@ -1579,3 +1579,39 @@ fn a_declared_read_should_suggest_a_test_without_claiming_symbol_coverage() {
             .contains("declared test: login.test.ts reads src/login.rs")
     );
 }
+
+#[test]
+fn review_gate_replays_the_same_subject_after_body_edits_and_line_shifts() {
+    let dir = fixture("review-replay");
+    let file = dir.join("src/login.rs");
+    let original = std::fs::read_to_string(&file).unwrap();
+    let edited = original.replace("!name.is_empty()", "name.len() > 2");
+    std::fs::write(&file, &edited).unwrap();
+    let out = pixel(&dir, &["review-gate", "--base", "HEAD", "--json"]);
+    let doc = &parse_stdout_lines(&out, "review-gate")[0];
+    let row = doc["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["rule"] == "changed-symbol-without-test")
+        .unwrap();
+    let id = row["signal_id"].as_str().unwrap();
+    let citation = format!("{id}:{}", row["evidence_hash"].as_str().unwrap());
+    let verify = |pair: &str, expected: &str| {
+        let run = pixel(
+            &dir,
+            &["review-gate", "--base", "HEAD", "--verify", pair, "--json"],
+        );
+        let doc = &parse_stdout_lines(&run, "review-gate")[0];
+        assert_eq!(doc["verification"], expected, "{doc}");
+        assert_eq!(run.status.code(), Some(i32::from(expected != "valid")));
+    };
+    verify(&citation, "valid");
+    verify(&format!("{id}:bad"), "unknown");
+    std::fs::write(&file, format!("\n{edited}")).unwrap();
+    verify(&citation, "stale");
+    std::fs::write(&file, edited.replace('2', "3")).unwrap();
+    verify(&citation, "stale");
+    std::fs::write(&file, original).unwrap();
+    verify(&citation, "unknown");
+}
