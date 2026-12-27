@@ -242,7 +242,11 @@ fn depth_limit_should_only_hide_absence_when_an_unvisited_caller_remains() {
             "base",
         ],
     );
-    std::fs::write(root.join("price.ts"), body("price", 1)).unwrap();
+    std::fs::write(
+        root.join("price.ts"),
+        "export function price() { return 7; }\nexport function unrelated() { return 1; }\n",
+    )
+    .unwrap();
     git(root, &["add", "price.ts"]);
     let mut store = GraphStore::open_in_memory().unwrap();
     let file = store.replace_file("price.ts", "oid", "ts").unwrap();
