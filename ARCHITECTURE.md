@@ -184,6 +184,33 @@ exits 1 independently of `--fail-on`. Missing base, invalid config (1–32
 rules, 64 KiB), unreadable files and failed extraction are errors. Exclude
 generated sources with globs. Without `--policy`, no rules are loaded.
 
+### Refactoring priorities
+
+Run `pixel plan --coverage-lcov hits.info --limit 20 --json` from the
+repository, or append its directory. This read-only CLI mode leaves the
+checklist and `pixel coverage` (index coverage) alone. Supply a UTF-8 LCOV
+file up to 16 MiB, relative to the shell's working directory. Each record
+starts with `SF:src/pay.py` (repository-relative or absolute under the
+root), includes `DA:12,3` for line 12 executed three times and ends with
+`end_of_record`. Repeated lines count once and any positive count wins.
+Only line data is used. Generate the report on the same checkout. Pixel
+cannot detect an outdated mapping.
+
+The CLI walks tracked source files outside recognized test paths.
+Each function or method receives a score of
+`complexity × (1 + commits) × missed / measured`. Only reported lines in
+its inclusive span enter the ratio. Missing measurements produce null
+coverage and score and sort last. Complexity starts at one and counts
+recognized conditional, loop, case and exception nodes in that span.
+This proxy varies by grammar and can include nested functions. Commits
+count touches of the current file path in the latest 100 non-merge
+commits available locally. Renames start fresh.
+
+Higher scores sort first, then path, line and qualified name. Output
+defaults to 20 rows, capped at 200. Totals include rows beyond the limit.
+`skipped_files` counts unreadable or unparsed supported sources and
+`unmatched_sources` counts report paths outside the analyzed files.
+
 ## On-disk state
 
 The optional repository-root `.pixel-tests.json` declares tests that read

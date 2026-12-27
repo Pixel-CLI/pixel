@@ -63,6 +63,9 @@ To recheck a review finding, keep the same repo and base and pass its JSON
 For repository quality limits use `review-gate --policy --base <trusted-sha>`
 when the base provides `.pixel-gates.json`. Stage new sources before evaluating them.
 
+For refactoring with measured test coverage use `plan --coverage-lcov hits.info`.
+A null score means no measured lines for that function.
+
 ## One call, then read
 
 Run one call, then read only the cited lines; runs of 3+ Pixel calls with no

@@ -69,6 +69,7 @@ mod prompt_continuation;
 mod prompt_intent;
 mod prompt_key;
 mod prompts_cmd;
+mod refactor_plan;
 mod reference_cmd;
 mod removed_commands;
 mod report_cmd;
@@ -1088,7 +1089,10 @@ enum Command {
         /// Tag filter for dead-interactive (e.g. button, a, Link).
         #[arg(long)]
         tag: Option<String>,
-        /// Limit for hotspots/recent-changes.
+        /// Rank refactoring candidates using an LCOV report and recent Git history.
+        #[arg(long, value_name="FILE", conflicts_with_all=["query","tag","no_verify","no_gates","max_todos","status","done","undone","prune"])]
+        coverage_lcov: Option<PathBuf>,
+        /// Limit for hotspots, recent changes and LCOV candidates.
         #[arg(long)]
         limit: Option<usize>,
         /// Output format: markdown | json | compact.
@@ -6201,6 +6205,7 @@ fn run_command(
         },
         Command::TaskState { cmd } => task_commands::run(cmd),
         Command::Plan {
+            coverage_lcov,
             prompt,
             path,
             query,
@@ -6217,6 +6222,25 @@ fn run_command(
             json,
         } => {
             let format = if json { "json".to_string() } else { format };
+            if let Some(report) = coverage_lcov {
+                let root = match prompt {
+                    Some(dir) if path == Path::new(".") && Path::new(&dir).is_dir() => {
+                        discover_root(Path::new(&dir))?
+                    }
+                    Some(_) => {
+                        return Err(
+                            "--coverage-lcov accepts a repository directory without a prompt"
+                                .into(),
+                        );
+                    }
+                    None => discover_root(&path)?,
+                };
+                if !matches!(format.as_str(), "json" | "compact" | "markdown") {
+                    return Err("unknown plan format".into());
+                }
+                return refactor_plan::run(&root, &report, limit, format == "json")
+                    .map_err(|e| format!("LCOV plan: {e}"));
+            }
             plan_cmd::run(plan_cmd::PlanOptions {
                 prompt,
                 path,
