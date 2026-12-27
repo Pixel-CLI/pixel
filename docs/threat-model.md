@@ -325,6 +325,12 @@ matches input globs against diff paths only. Declared test paths must
 stay inside the repository. Pixel neither runs tests from this file nor
 credits them as proof of symbol coverage.
 
+For `review-gate --policy`, CI must supply a trusted base commit. Only
+that commit supplies the bounded JSON rules. The CLI confines tracked
+paths, reads bounded regular files and interprets two fixed syntactic
+checks. A branch can change the code being checked or evade a name
+match. It cannot change the limits by editing its copy of the policy.
+
 ### 3.8 Network (B6)
 
 - `pixel classify --engine remote`: the presets in

@@ -72,6 +72,7 @@ mod prompts_cmd;
 mod reference_cmd;
 mod removed_commands;
 mod report_cmd;
+mod review_policy;
 mod search_compat;
 mod search_filter;
 mod serve_trace;
@@ -804,6 +805,9 @@ enum Command {
         /// Recheck a signal_id:evidence_hash pair. Exit 1 for stale or unknown.
         #[arg(long, value_name = "ID:HASH")]
         verify: Option<String>,
+        /// Enforce .pixel-gates.json from the specified base commit.
+        #[arg(long, requires = "base")]
+        policy: bool,
         #[arg(long)]
         json: bool,
     },
@@ -2318,7 +2322,28 @@ fn pretty_review_gate(d: &Value) -> Option<String> {
     if let Some(verdict) = d.get("verification").and_then(Value::as_str) {
         output.push_str(&format!("verification: {verdict}\n"));
     }
-    if findings.is_empty() {
+    if let Some(results) = d.get("policy").and_then(Value::as_array) {
+        for row in results {
+            let status = if row["blocked"] == true {
+                "blocked"
+            } else {
+                "passed"
+            };
+            let rule = &row["rule"];
+            output.push_str(&format!(
+                "policy {status}: {} {} count {} max {}\n",
+                rule["scope"], rule["check"], row["count"], rule["max"]
+            ));
+            if let Some(examples) = row["examples"].as_array() {
+                for hit in examples {
+                    output.push_str(&format!("  {hit}\n"));
+                }
+            }
+        }
+    }
+    if findings.is_empty() && d.get("policy").is_some() {
+        output.push_str("0 review findings\n");
+    } else if findings.is_empty() {
         let status = if d
             .get("caps")
             .and_then(Value::as_array)
@@ -5451,9 +5476,24 @@ fn run_command(
             base,
             fail_on,
             verify,
+            policy,
             json,
         } => {
-            let mut data = execute(&path, Request::ReviewGate { base }, false)?;
+            let mut data = if policy {
+                let (oid, results, blocked) = review_policy::evaluate(
+                    &discover_root(&path)?,
+                    base.as_deref().ok_or("--policy requires --base")?,
+                )
+                .map_err(|e| format!("review policy: {e}"))?;
+                let mut report = execute(&path, Request::ReviewGate { base: Some(oid) }, false)?;
+                report["policy"] = results;
+                if blocked {
+                    owned_exit.set(Some(1));
+                }
+                report
+            } else {
+                execute(&path, Request::ReviewGate { base }, false)?
+            };
             if let Some(pair) = verify {
                 let verdict = verify_finding(&data, &pair);
                 data["verification"] = Value::from(verdict);
