@@ -138,6 +138,28 @@ ARCHITECTURE, CONTRIBUTING, `docs/manual-setup.md`, the site's `website/content/
 
 ## On-disk state
 
+The optional repository-root `.pixel-tests.json` declares tests that read
+files without importing them. It is versionable input to `pixel-graph`.
+For example, to suggest an integration test when a JSON fixture changes
+or disappears, commit this array.
+
+```json
+[{"test":"tests/prices.test.ts","globs":["fixtures/**/*.json","!fixtures/archive/**"]}]
+```
+
+`what-changed --tests` and `review-gate` read the current file each time.
+Patterns use the same ordering and exclusions as `search-content -g`.
+Test paths must be existing, regular, repository-relative files matching
+Pixel's test naming conventions. Rules use the diff's old and new paths
+where available, including deletions. A match produces a depth-one
+`declared` suggestion with a `declared_input` witness. An existing graph
+match keeps its depth and matched symbols. The shared file cap applies.
+Review lists `declared_tests` separately. A declaration cannot demonstrate
+symbol coverage or silence a finding. Invalid rules, a missing test, or
+an unreadable or oversized configuration surface in `caps`. A malformed
+document disables declarations. Valid entries survive invalid paths or
+globs. Limits are 64 KiB and 256 rules.
+
 Per repository, under `.pixel/` (git-ignored):
 
 | Path | Owner | Contents |

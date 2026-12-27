@@ -1542,3 +1542,40 @@ fn review_should_report_a_lost_production_use_outside_the_diff() {
     assert_eq!(lost[1]["file"], "prices.ts");
     assert!(lost[1]["evidence"].as_str().unwrap().contains("cart.ts:2"));
 }
+
+#[test]
+fn a_declared_read_should_suggest_a_test_without_claiming_symbol_coverage() {
+    let dir = fixture("test-reads");
+    std::fs::write(dir.join("login.test.ts"), "// reads sources").unwrap();
+    std::fs::write(
+        dir.join(".pixel-tests.json"),
+        r#"[{"test":"login.test.ts","globs":["src/*.rs"]}]"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("src/login.rs"),
+        "pub fn login_user() -> bool { false }\n",
+    )
+    .unwrap();
+    let changes = pixel(&dir, &["what-changed", "--tests", "--json"]);
+    let doc = &parse_stdout_lines(&changes, "what-changed")[0];
+    assert_eq!(doc["suggested_tests"][0]["declared_input"], "src/login.rs");
+    let out = pixel(&dir, &["review-gate", "--json"]);
+    let review = &parse_stdout_lines(&out, "review-gate")[0];
+    assert_eq!(
+        review["declared_tests"],
+        serde_json::json!({"login.test.ts":"src/login.rs"})
+    );
+    assert!(
+        review["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["rule"] == "changed-symbol-without-test")
+    );
+    let rendered = pixel(&dir, &["review-gate"]);
+    assert!(
+        String::from_utf8_lossy(&rendered.stdout)
+            .contains("declared test: login.test.ts reads src/login.rs")
+    );
+}

@@ -100,6 +100,9 @@ pub struct ReviewFinding {
 pub struct ReviewReport {
     /// Findings, CRITICAL first, then by file/line/rule.
     pub findings: Vec<ReviewFinding>,
+    /// Suggested tests and one input each, separate from the verdict.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub declared_tests: std::collections::BTreeMap<String, String>,
     /// The ref the diff ran against: `None` means the working tree's
     /// uncommitted diff against the index/HEAD; `Some(oid)` on a feature
     /// branch is the merge-base with the remote default branch.
@@ -197,7 +200,13 @@ pub fn review(
         findings.truncate(MAX_FINDINGS);
     }
 
+    let declared_tests = report
+        .suggested_tests
+        .into_iter()
+        .filter_map(|test| test.declared_input.map(|input| (test.file, input)))
+        .collect();
     Ok(ReviewReport {
+        declared_tests,
         findings,
         base,
         caps,
@@ -210,6 +219,9 @@ pub fn review(
 fn graph_findings(report: &ChangesReport, caps: &mut Vec<String>) -> Vec<ReviewFinding> {
     let mut out = Vec::new();
 
+    if let Some(warning) = &report.test_reads_warning {
+        caps.push(warning.to_owned());
+    }
     if report.lost_uses_capped {
         caps.push(crate::changes::LOST_USE_CAP.into());
     }
@@ -808,6 +820,7 @@ mod tests {
             suggested_tests_lower_bound: false,
             suggested_tests_file_cap: false,
             suggested_tests_note: String::new(),
+            test_reads_warning: None,
             uncovered_changes: vec![],
             unanchored: vec![],
             lost_uses: vec![],
@@ -1594,12 +1607,14 @@ mod tests {
             suggested_tests: vec![crate::changes::SuggestedTest {
                 file: "tests/produce_test.rs".into(),
                 matched_symbols: vec!["produce".into()],
+                declared_input: None,
                 via: "direct-caller".into(),
                 depth: 1,
             }],
             suggested_tests_lower_bound: false,
             suggested_tests_file_cap: false,
             suggested_tests_note: String::new(),
+            test_reads_warning: None,
             uncovered_changes: vec![],
             unanchored: vec![],
             lost_uses: vec![],

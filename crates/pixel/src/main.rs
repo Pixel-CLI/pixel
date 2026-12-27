@@ -2327,6 +2327,12 @@ fn pretty_review_gate(d: &Value) -> Option<String> {
             output.push_str(&format!("cap: {}\n", cap.as_str().unwrap_or("?")));
         }
     }
+    if let Some(tests) = d.get("declared_tests").and_then(Value::as_object) {
+        for (test, input) in tests {
+            let input = input.as_str().unwrap_or("?");
+            output.push_str(&format!("declared test: {test} reads {input}\n"));
+        }
+    }
     Some(output)
 }
 
