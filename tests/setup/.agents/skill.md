@@ -63,6 +63,9 @@ index unavailable: continue normally.
 works; an ambiguous one prints candidate uids: re-run with one. The second
 `search-content` argument is a path, not a pattern; use `-F` for literal text.
 
+An empty test list with `suggested_tests_lower_bound` means the search was
+incomplete. Check `suggested_tests_note` before recommending a new test.
+
 ## One call, then read
 
 Run one call, then read only the cited lines; runs of 3+ Pixel calls with no

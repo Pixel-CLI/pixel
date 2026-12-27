@@ -6785,10 +6785,10 @@ mod bridge {
         // separately from the symbol/process/consumer pagination warning.
         let mut caps = Vec::new();
         if report.uncovered_lower_bound {
-            caps.push("uncovered_changes incomplete (range cap or unexamined base)");
+            caps.push("uncovered_changes incomplete (range cap or unexamined base)".to_string());
         }
-        if report.suggested_tests_lower_bound {
-            caps.push("suggested_tests incomplete (test file cap)");
+        if let Some(cap) = report.test_cap() {
+            caps.push(cap);
         }
         let mut out = to_val(report);
         out["caps"] = serde_json::json!(caps);

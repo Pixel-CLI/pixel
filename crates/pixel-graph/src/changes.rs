@@ -61,6 +61,9 @@ pub struct ChangedSymbol {
     /// aside. Absent when there is no base symbol to compare with.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub signature_changed: Option<bool>,
+    /// An unvisited caller remains beyond the test walk for this symbol.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub test_depth_limited: bool,
     pub processes: Vec<String>,
 }
 
@@ -186,8 +189,9 @@ pub struct ChangesReport {
     /// Test files that exercise the changed symbols (empty unless
     /// `include_tests` was requested). Sorted by (depth, file).
     pub suggested_tests: Vec<SuggestedTest>,
-    /// True when `suggested_tests` was truncated at the cap — more test
-    /// files exist than are listed (T2: every cap surfaces).
+    /// File truncation affects every seed, unlike a per-symbol depth limit.
+    pub suggested_tests_file_cap: bool,
+    /// The test walk left callers unexplored or omitted matching files.
     pub suggested_tests_lower_bound: bool,
     /// Honest limitations of the mapping (caps hit, extraction blind spots).
     pub suggested_tests_note: String,
@@ -204,6 +208,22 @@ pub struct ChangesReport {
     pub uncovered_lower_bound: bool,
     /// Which cap or blind spot `uncovered_lower_bound` stands for.
     pub uncovered_note: String,
+}
+
+impl ChangesReport {
+    /// Name the test limits separately from the paginated results.
+    pub fn test_cap(&self) -> Option<String> {
+        let reason = match (
+            self.suggested_tests_file_cap,
+            self.symbols.iter().any(|s| s.test_depth_limited),
+        ) {
+            (false, false) => return None,
+            (true, false) => "test file cap".to_owned(),
+            (false, true) => format!("depth {SUGGESTED_TESTS_MAX_DEPTH}"),
+            (true, true) => format!("test file cap and depth {SUGGESTED_TESTS_MAX_DEPTH}"),
+        };
+        Some(format!("suggested_tests incomplete ({reason})"))
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -990,6 +1010,7 @@ pub fn detect(
                 envelope_note: "clean or non-git tree; no changes detected".to_string(),
                 suggested_tests: Vec::new(),
                 suggested_tests_lower_bound: false,
+                suggested_tests_file_cap: false,
                 suggested_tests_note: String::new(),
                 uncovered_changes: Vec::new(),
                 unanchored: Vec::new(),
@@ -1064,9 +1085,8 @@ pub(crate) fn detect_diffs(
     let mut reach = UnresolvedReach::default();
     let mut risk_names = BTreeSet::new();
     let mut envelopes = BTreeMap::new();
-    // (symbol rowid, name, path) of every affected symbol — the seeds for
-    // the upstream test-file walk when `include_tests` is set.
-    let mut changed_seeds: Vec<(i64, String, String)> = Vec::new();
+    // One rowid per changed symbol in discovery order when mapping tests.
+    let mut changed_seeds = Vec::new();
     let mut consumers: BTreeSet<Consumer> = BTreeSet::new();
     let mut base_reads = 0usize;
 
@@ -1206,7 +1226,7 @@ pub(crate) fn detect_diffs(
                 risk_names.insert(sym.name.clone());
             }
             if include_tests {
-                changed_seeds.push((sym.id, sym.name.clone(), fd.path.clone()));
+                changed_seeds.push(sym.id);
             }
             symbols.push(ChangedSymbol {
                 uid: sym.uid,
@@ -1215,6 +1235,7 @@ pub(crate) fn detect_diffs(
                 change: change.to_string(),
                 change_basis: change_basis.to_string(),
                 signature_changed,
+                test_depth_limited: false,
                 processes: procs,
             });
         }
@@ -1297,12 +1318,14 @@ pub(crate) fn detect_diffs(
         "all call sites for changed symbols resolved".to_string()
     };
 
-    let (suggested_tests, suggested_tests_lower_bound, suggested_tests_note) = if include_tests {
-        suggest_tests(store, &changed_seeds)?
+    let (suggested_tests, suggested_tests_file_cap, suggested_tests_note) = if include_tests {
+        suggest_tests(store, &changed_seeds, &mut symbols)?
     } else {
         (Vec::new(), false, String::new())
     };
 
+    let suggested_tests_lower_bound =
+        suggested_tests_file_cap || symbols.iter().any(|s| s.test_depth_limited);
     Ok(ChangesReport {
         base,
         changed_files: file_diffs.len() as u64,
@@ -1314,6 +1337,7 @@ pub(crate) fn detect_diffs(
         envelope_note,
         suggested_tests,
         suggested_tests_lower_bound,
+        suggested_tests_file_cap,
         suggested_tests_note,
         uncovered_changes: uncovered.changes,
         unanchored: uncovered
@@ -1341,7 +1365,8 @@ pub(crate) fn detect_diffs(
 /// helper symbols in `tests/` integration files ARE indexed and do resolve.
 fn suggest_tests(
     store: &GraphStore,
-    seeds: &[(i64, String, String)],
+    seeds: &[i64],
+    symbols: &mut [ChangedSymbol],
 ) -> Result<(Vec<SuggestedTest>, bool, String), BoxError> {
     // file -> (min depth, matched changed-symbol names)
     let mut by_file: BTreeMap<String, (u8, BTreeSet<String>)> = BTreeMap::new();
@@ -1354,32 +1379,44 @@ fn suggest_tests(
         entry.1.insert(symbol.to_string());
     };
 
-    for (seed_id, seed_name, seed_path) in seeds {
+    // Stream IDs so probing a high-fan-in boundary stops on the first
+    // unvisited caller without loading another layer of edges.
+    let mut callers = store
+        .conn()
+        .prepare_cached("SELECT src_id FROM edges WHERE dst_id = ?1 AND kind = 'calls'")?;
+    for (&seed_id, symbol) in seeds.iter().zip(symbols.iter_mut()) {
+        let seed_name = &symbol.name;
+        let seed_path = &symbol.path;
         // Source 1: the changed symbol is itself in a test file.
         if is_test_path(seed_path) {
             record(seed_path.clone(), 0, seed_name, &mut by_file);
         }
         // Source 2: BFS upstream over `calls` edges, depth ≤ 3.
         let mut visited: HashSet<i64> = HashSet::default();
-        visited.insert(*seed_id);
+        visited.insert(seed_id);
         let mut queue: VecDeque<(i64, u8)> = VecDeque::new();
-        queue.push_back((*seed_id, 0));
-        while let Some((id, depth)) = queue.pop_front() {
-            if depth >= SUGGESTED_TESTS_MAX_DEPTH {
-                continue;
-            }
-            for e in store.edges_to(id, Some(EdgeKind::Calls))? {
-                if !visited.insert(e.src_id) {
+        queue.push_back((seed_id, 0));
+        // BFS discovers every node within budget before probing the
+        // boundary. Back edges and shared callers cannot trigger a cutoff.
+        'walk: while let Some((id, depth)) = queue.pop_front() {
+            let mut rows = callers.query([id])?;
+            while let Some(row) = rows.next()? {
+                let src_id = row.get::<_, i64>(0)?;
+                if !visited.insert(src_id) {
                     continue;
                 }
+                if depth == SUGGESTED_TESTS_MAX_DEPTH {
+                    symbol.test_depth_limited = true;
+                    break 'walk;
+                }
                 let d = depth + 1;
-                if let Some(caller) = symbol_by_id(store, e.src_id)? {
+                if let Some(caller) = symbol_by_id(store, src_id)? {
                     let path = file_path_by_id(store, caller.file_id)?;
                     if is_test_path(&path) {
                         record(path, d, seed_name, &mut by_file);
                     }
                 }
-                queue.push_back((e.src_id, d));
+                queue.push_back((src_id, d));
             }
         }
     }
@@ -1413,7 +1450,12 @@ fn suggest_tests(
             "lower bound: {total} test files matched, truncated to {SUGGESTED_TESTS_CAP}"
         ));
     }
-    if seeds.iter().any(|(_, _, p)| p.ends_with(".rs")) {
+    if symbols.iter().any(|s| s.test_depth_limited) {
+        notes.push(format!(
+            "lower bound: unvisited callers beyond depth {SUGGESTED_TESTS_MAX_DEPTH}"
+        ));
+    }
+    if symbols.iter().any(|s| s.path.ends_with(".rs")) {
         notes.push(
             "Rust #[test] functions and #[cfg(test)] modules are not in the graph \
              (extraction skips test containers); in-file Rust unit tests cannot be \
