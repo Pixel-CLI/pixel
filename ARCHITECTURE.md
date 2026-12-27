@@ -155,6 +155,35 @@ value of the same class in place cannot be detected. The XXH3 identifiers
 support comparison within the same repo and rule version. They provide
 no authentication or guarantee that the review was exhaustive.
 
+### Differential quality rules
+
+Commit `.pixel-gates.json` in the repository root before enabling CI.
+Run `pixel review-gate --policy --base <trusted-base-sha> --json`.
+The CLI pins that commit for both the diff and the policy. For example,
+forbid new calls to a legacy API and tolerate two long functions in edited files.
+
+```json
+[
+  {"check":{"forbid_call":"legacy"},"scope":"introduced","max":0},
+  {"check":{"function_lines":80},"scope":"changed","max":2,"globs":["src/**/*.rs"]}
+]
+```
+
+`all` covers tracked working-tree files with supported source extensions.
+`changed` considers all violations in those files touched since the base.
+`introduced` subtracts base counts by check, path and qualified owner,
+ignoring line shifts. A rename starts a new subject. Replacing an existing
+violation in the same subject can leave its count unchanged. Calls match
+the extracted callee name regardless of receiver or alias resolution.
+Function and method lengths include both boundary lines. These are
+syntactic checks subject to extractor coverage. Stage new files first.
+
+Rules use optional search globs. Each `policy` row has the full count,
+up to ten examples and a blocking verdict. Any count above its `max`
+exits 1 independently of `--fail-on`. Missing base, invalid config (1–32
+rules, 64 KiB), unreadable files and failed extraction are errors. Exclude
+generated sources with globs. Without `--policy`, no rules are loaded.
+
 ## On-disk state
 
 The optional repository-root `.pixel-tests.json` declares tests that read

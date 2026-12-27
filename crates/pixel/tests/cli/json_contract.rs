@@ -1615,3 +1615,86 @@ fn review_gate_replays_the_same_subject_after_body_edits_and_line_shifts() {
     std::fs::write(&file, original).unwrap();
     verify(&citation, "unknown");
 }
+
+#[test]
+fn review_policy_enforces_the_base_even_if_the_branch_drops_its_limits() {
+    let dir = fixture("gate-debt");
+    let policy = dir.join(".pixel-gates.json");
+    std::fs::write(
+        &policy,
+        r#"[
+      {"scope":"all","check":{"forbid_call":"login_user"},"max":3},
+      {"scope":"changed","check":{"forbid_call":"login_user"},"max":2},
+      {"scope":"introduced","check":{"forbid_call":"login_user"},"max":0},
+      {"scope":"all","check":{"function_lines":2},"max":1,"globs":["src/login.rs"]}
+    ]"#,
+    )
+    .unwrap();
+    let caller = dir.join("src/caller.rs");
+    let old = std::fs::read_to_string(&caller).unwrap();
+    std::fs::write(dir.join("src/other.rs"), old.replace("go()", "also()")).unwrap();
+    git(&dir, &["add", "."]);
+    git(
+        &dir,
+        &[
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-qm",
+            "policy and debt",
+        ],
+    );
+    std::fs::write(&policy, "[]").unwrap();
+    let check = |code| {
+        let run = pixel(
+            &dir,
+            &["review-gate", "--policy", "--base", "HEAD", "--json"],
+        );
+        assert_eq!(run.status.code(), Some(code), "{run:?}");
+        parse_stdout_lines(&run, "review-gate")[0]["policy"].clone()
+    };
+    std::fs::write(&caller, format!("\n{old}")).unwrap();
+    let shifted = check(0);
+    assert_eq!(shifted[0]["count"], 2, "{shifted}");
+    assert_eq!(shifted[1]["count"], 1);
+    assert_eq!(shifted[2]["count"], 0);
+    assert_eq!(shifted[3]["examples"][0]["measured"], 3);
+    std::fs::write(&caller, old.replace("; }", ";\n login_user(\"b\"); }")).unwrap();
+    let added = check(1);
+    assert_eq!(added[2]["count"], 1, "{added}");
+    assert_eq!(added[2]["blocked"], true);
+    let hit = &added[2]["examples"][0];
+    assert_eq!(hit["file"], "src/caller.rs");
+    assert_eq!(hit["line"], 3);
+    assert!(hit["signal_id"].is_string());
+    assert_eq!(hit["signal_id"], shifted[1]["examples"][0]["signal_id"]);
+    let human = pixel(&dir, &["review-gate", "--policy", "--base", "HEAD"]);
+    assert_eq!(human.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&human.stdout).contains("policy blocked"));
+}
+
+#[test]
+fn review_policy_never_invents_a_baseline_or_ignores_a_bad_rule() {
+    let dir = fixture("gate-reject");
+    let check = |base: &str| {
+        let run = pixel(&dir, &["review-gate", "--policy", "--base", base, "--json"]);
+        assert!(!run.status.success(), "{run:?}");
+        assert!(
+            String::from_utf8_lossy(&run.stderr).contains("review policy"),
+            "{run:?}"
+        );
+    };
+    check("nonexistent");
+    check("HEAD");
+    std::fs::write(
+        dir.join(".pixel-gates.json"),
+        r#"[{"scope":"introduced","check":{"function_lines":99},"max":0,"typo":1}]"#,
+    )
+    .unwrap();
+    git(&dir, &["add", ".pixel-gates.json"]);
+    git(
+        &dir,
+        &["-c", "commit.gpgsign=false", "commit", "-qm", "typo"],
+    );
+    check("HEAD");
+}
