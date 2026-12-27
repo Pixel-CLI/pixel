@@ -331,6 +331,11 @@ paths, reads bounded regular files and interprets two fixed syntactic
 checks. A branch can change the code being checked or evade a name
 match. It cannot change the limits by editing its copy of the policy.
 
+The LCOV plan reads a user-selected regular file up to 16 MiB. Source
+records are untrusted join keys. Only tracked paths can trigger bounded
+source reads within the repository. Treat rankings as advisory because a
+stale or fabricated report can change the priorities.
+
 ### 3.8 Network (B6)
 
 - `pixel classify --engine remote`: the presets in

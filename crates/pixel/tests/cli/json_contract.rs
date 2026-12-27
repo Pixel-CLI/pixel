@@ -1698,3 +1698,96 @@ fn review_policy_never_invents_a_baseline_or_ignores_a_bad_rule() {
     );
     check("HEAD");
 }
+
+#[test]
+fn lcov_plan_separates_branching_churn_and_unknown_coverage() {
+    let dir = fixture("refactor");
+    let branch = "def run(x):\n    if x: return 7\n    return x\n";
+    for file in ["cold.py", "hot.py", "half.py", "done.py"] {
+        std::fs::write(dir.join(file), branch).unwrap();
+    }
+    std::fs::write(
+        dir.join("simple.py"),
+        "def run(x):\n    x += 1\n    return x\n",
+    )
+    .unwrap();
+    git(&dir, &["add", "."]);
+    git(
+        &dir,
+        &["-c", "commit.gpgsign=false", "commit", "-qm", "same age"],
+    );
+    std::fs::write(dir.join("hot.py"), branch.replace('7', "8")).unwrap();
+    git(
+        &dir,
+        &["-c", "commit.gpgsign=false", "commit", "-qam", "hotter"],
+    );
+    std::fs::write(
+        dir.join("hits.info"),
+        concat!(
+            "SF:./cold.py\nDA:2,0\nDA:3,0\nend_of_record\n",
+            "SF:hot.py\nDA:2,0\nDA:3,0\nend_of_record\n",
+            "SF:half.py\nDA:2,1\nDA:3,0\nend_of_record\n",
+            "SF:half.py\nDA:2,0\nend_of_record\n",
+            "SF:done.py\nDA:2,2\nDA:3,1\nend_of_record\n",
+            "SF:simple.py\nDA:2,0\nDA:3,0\nend_of_record\n",
+            "SF:untracked.py\nDA:1,0\nend_of_record\n"
+        ),
+    )
+    .unwrap();
+    let run = pixel(&dir, &["plan", "--coverage-lcov", "hits.info", "--json"]);
+    assert!(run.status.success(), "{run:?}");
+    let doc = &parse_stdout_lines(&run, "plan")[0];
+    let rows = doc["refactors"].as_array().unwrap();
+    let names: Vec<_> = rows
+        .iter()
+        .take(5)
+        .map(|r| r["file"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        ["hot.py", "cold.py", "half.py", "simple.py", "done.py"],
+        "{doc}"
+    );
+    assert_eq!(rows[0]["commits"], 2);
+    assert_eq!(rows[0]["complexity"], 2);
+    assert_eq!(rows[0]["covered"], 0);
+    assert_eq!(rows[0]["score"], 6.0);
+    assert_eq!(rows[1]["score"], 4.0);
+    assert_eq!(rows[2]["covered"], 1);
+    assert_eq!(rows[2]["measured"], 2);
+    assert_eq!(rows[2]["score"], 2.0);
+    assert_eq!(rows[3]["complexity"], 1);
+    assert_eq!(rows[3]["score"], 2.0);
+    assert_eq!(rows[4]["score"], 0.0);
+    assert_eq!(doc["unmatched_sources"], 1);
+    assert_eq!(doc["unknown"], 2);
+    assert_eq!(rows[5]["measured"], 0);
+    assert!(rows[5]["covered"].is_null() && rows[5]["score"].is_null());
+    let human = pixel(
+        &dir,
+        &["plan", "--coverage-lcov", "hits.info", "--limit", "1"],
+    );
+    assert!(human.status.success());
+    let text = String::from_utf8(human.stdout).unwrap();
+    assert!(
+        text.contains("hot.py:1") && !text.contains("cold.py"),
+        "{text}"
+    );
+    assert!(!dir.join(".pixel/plan.json").exists());
+}
+
+#[test]
+fn lcov_plan_rejects_malformed_measurements_before_ranking() {
+    let dir = fixture("lcov-bad");
+    std::fs::write(
+        dir.join("broken"),
+        "SF:src/login.rs\nDA:2,-1\nend_of_record\n",
+    )
+    .unwrap();
+    let run = pixel(&dir, &["plan", "--coverage-lcov", "broken", "--json"]);
+    assert!(!run.status.success());
+    assert!(
+        String::from_utf8_lossy(&run.stderr).contains("LCOV plan"),
+        "{run:?}"
+    );
+}
