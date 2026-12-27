@@ -6787,11 +6787,8 @@ mod bridge {
         if report.uncovered_lower_bound {
             caps.push("uncovered_changes incomplete (range cap or unexamined base)".to_string());
         }
-        if report.suggested_tests_lower_bound {
-            caps.push(format!(
-                "suggested_tests incomplete ({})",
-                report.suggested_tests_note
-            ));
+        if let Some(cap) = report.test_cap() {
+            caps.push(cap);
         }
         let mut out = to_val(report);
         out["caps"] = serde_json::json!(caps);

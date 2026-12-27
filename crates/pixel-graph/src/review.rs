@@ -279,11 +279,8 @@ fn graph_findings(report: &ChangesReport, caps: &mut Vec<String>) -> Vec<ReviewF
     }
 
     // A truncated test walk cannot prove absence: abstain, and say why.
-    if report.suggested_tests_lower_bound {
-        caps.push(format!(
-            "suggested_tests incomplete ({})",
-            report.suggested_tests_note
-        ));
+    if let Some(cap) = report.test_cap() {
+        caps.push(cap);
         if report.suggested_tests_file_cap {
             return out;
         }
@@ -1607,11 +1604,20 @@ mod tests {
         }
         let mut caps = Vec::new();
         let findings = graph_findings(&report, &mut caps);
-        assert_eq!(caps, ["suggested_tests incomplete (depth limit)"]);
+        assert_eq!(caps, ["suggested_tests incomplete (depth 3)"]);
         assert_eq!(findings.len(), 1);
         assert_eq!(findings[0].evidence, "fee changed with no suggested test");
         report.suggested_tests_file_cap = true;
+        assert_eq!(
+            report.test_cap().as_deref(),
+            Some("suggested_tests incomplete (test file cap and depth 3)")
+        );
         assert!(graph_findings(&report, &mut Vec::new()).is_empty());
+        report.symbols.clear();
+        assert_eq!(
+            report.test_cap().as_deref(),
+            Some("suggested_tests incomplete (test file cap)")
+        );
     }
 
     /// The scan reads exactly the added ranges: secrets outside them — even

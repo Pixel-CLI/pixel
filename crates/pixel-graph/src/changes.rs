@@ -210,6 +210,22 @@ pub struct ChangesReport {
     pub uncovered_note: String,
 }
 
+impl ChangesReport {
+    /// Name the test limits separately from the paginated results.
+    pub fn test_cap(&self) -> Option<String> {
+        let reason = match (
+            self.suggested_tests_file_cap,
+            self.symbols.iter().any(|s| s.test_depth_limited),
+        ) {
+            (false, false) => return None,
+            (true, false) => "test file cap".to_owned(),
+            (false, true) => format!("depth {SUGGESTED_TESTS_MAX_DEPTH}"),
+            (true, true) => format!("test file cap and depth {SUGGESTED_TESTS_MAX_DEPTH}"),
+        };
+        Some(format!("suggested_tests incomplete ({reason})"))
+    }
+}
+
 #[derive(Debug, PartialEq)]
 pub(crate) enum FileStatus {
     Added,
