@@ -69,6 +69,9 @@ incomplete. Check `suggested_tests_note` before recommending a new test.
 Treat `lost_uses` as leads for review. Check public APIs and dynamic callers
 before removing a function whose last indexed production caller disappeared.
 
+A `declared_input` in a test suggestion comes from `.pixel-tests.json`.
+Treat it as a file dependency. It gives no evidence of symbol coverage.
+
 ## One call, then read
 
 Run one call, then read only the cited lines; runs of 3+ Pixel calls with no

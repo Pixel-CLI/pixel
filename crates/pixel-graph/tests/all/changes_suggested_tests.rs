@@ -293,3 +293,78 @@ fn depth_limit_should_only_hide_absence_when_an_unvisited_caller_remains() {
     assert_eq!(partial.suggested_tests.len(), 1);
     assert_eq!(partial.suggested_tests[0].file, "cart.test.ts");
 }
+
+#[test]
+fn declared_tests_should_survive_input_deletion_and_merge_with_actual_callers() {
+    let (dir, store) = fixture("declared");
+    let root = dir.path();
+    std::fs::write(root.join("prices.json"), "{}").unwrap();
+    git(root, &["add", "prices.json"]);
+    git(
+        root,
+        &["-c", "commit.gpgsign=false", "commit", "-qm", "prices"],
+    );
+    std::fs::remove_file(root.join("prices.json")).unwrap();
+    std::fs::write(root.join("tests/prices.test.ts"), "// reads prices").unwrap();
+    std::fs::write(
+        root.join(".pixel-tests.json"),
+        r#"[
+      {"test":"tests/prices.test.ts","globs":["*.json"]},
+      {"test":"tests/prices.test.ts","globs":["prices.json"]},
+      {"test":"tests/alpha.test.ts","globs":["src/**"]},
+      {"test":"tests/mid.test.ts","globs":["*.json","!prices.json"]}
+    ]"#,
+    )
+    .unwrap();
+
+    let data = detect(&store, root, None, true).unwrap();
+    assert_eq!(data.suggested_tests.len(), 4);
+    let alpha = &data.suggested_tests[1];
+    assert_eq!(alpha.via, "direct-caller");
+    assert_eq!(alpha.matched_symbols, ["alpha"]);
+    assert_eq!(alpha.declared_input.as_deref(), Some("src/alpha.ts"));
+    let prices = &data.suggested_tests[2];
+    assert_eq!(prices.file, "tests/prices.test.ts");
+    assert_eq!(prices.declared_input.as_deref(), Some("prices.json"));
+    assert_eq!(prices.via, "declared");
+    assert_eq!(prices.depth, 1);
+    assert!(prices.matched_symbols.is_empty());
+    assert_eq!(data.suggested_tests[3].declared_input, None);
+    assert!(!data.suggested_tests_lower_bound);
+    assert!(
+        detect(&store, root, None, false)
+            .unwrap()
+            .suggested_tests
+            .is_empty()
+    );
+}
+
+#[test]
+fn invalid_test_reads_should_preserve_callers_and_warn_without_echoing_content() {
+    let (dir, store) = fixture("bad-reads");
+    let root = dir.path();
+    let config = root.join(".pixel-tests.json");
+    for invalid in [
+        "private fixture contents",
+        r#"[{"test":"../tests/escape.ts","globs":["*"]}]"#,
+        r#"[{"test":"tests/own.test.ts","globs":[]}]"#,
+        r#"[{"test":"tests/deleted.test.ts","globs":["*"]}]"#,
+        r#"[{"test":"tests/own.test.ts","globs":["["]}]"#,
+    ] {
+        std::fs::write(&config, invalid).unwrap();
+        let data = detect(&store, root, None, true).unwrap();
+        assert_eq!(data.suggested_tests.len(), 3);
+        assert!(data.suggested_tests_lower_bound, "{invalid}");
+        assert_eq!(
+            data.test_reads_warning.as_deref(),
+            Some("invalid .pixel-tests.json entry or missing test")
+        );
+    }
+    std::fs::remove_file(&config).unwrap();
+    std::os::unix::fs::symlink("src/alpha.ts", &config).unwrap();
+    assert!(
+        detect(&store, root, None, true)
+            .unwrap()
+            .suggested_tests_lower_bound
+    );
+}

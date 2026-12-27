@@ -6,6 +6,7 @@
 //! processes, the call sites that may be affected, and the depth-1 upstream
 //! callers outside each changed symbol's own file feeding risk.
 
+mod declared;
 mod lost;
 
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
@@ -106,7 +107,11 @@ pub struct SuggestedTest {
     pub file: String,
     /// Changed symbols this test file was reached from (sorted, deduped).
     pub matched_symbols: Vec<String>,
-    /// "direct" (a changed symbol lives in this test file, depth 0)
+    /// One changed input named by a repository rule, independent of call edges.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub declared_input: Option<String>,
+    /// "declared" (a file dependency, depth 1)
+    /// | "direct" (a changed symbol lives in this test file, depth 0)
     /// | "direct-caller" (a test symbol calls a changed symbol, depth 1)
     /// | "transitive" (depth 2-3 through intermediate callers).
     pub via: String,
@@ -211,6 +216,8 @@ pub struct ChangesReport {
     pub suggested_tests_lower_bound: bool,
     /// Honest limitations of the mapping (caps hit, extraction blind spots).
     pub suggested_tests_note: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub test_reads_warning: Option<String>,
     /// Changed ranges this report maps to no symbol, with the motif that
     /// explains each one. Empty means every changed line sits inside an
     /// indexed symbol on both sides of the diff — the only case in which
@@ -1039,6 +1046,7 @@ pub fn detect(
                 suggested_tests_lower_bound: false,
                 suggested_tests_file_cap: false,
                 suggested_tests_note: String::new(),
+                test_reads_warning: None,
                 uncovered_changes: Vec::new(),
                 unanchored: Vec::new(),
                 lost_uses: vec![],
@@ -1347,14 +1355,23 @@ pub(crate) fn detect_diffs(
         "all call sites for changed symbols resolved".to_string()
     };
 
-    let (suggested_tests, suggested_tests_file_cap, suggested_tests_note) = if include_tests {
-        suggest_tests(store, &changed_seeds, &mut symbols)?
+    let mut reads = declared::Reads::default();
+    let (suggested_tests, suggested_tests_file_cap, mut suggested_tests_note) = if include_tests {
+        reads = declared::Reads::load(root, file_diffs);
+        suggest_tests(store, &changed_seeds, &mut symbols, reads.inputs)?
     } else {
         (Vec::new(), false, String::new())
     };
 
-    let suggested_tests_lower_bound =
-        suggested_tests_file_cap || symbols.iter().any(|s| s.test_depth_limited);
+    if let Some(warning) = &reads.warning {
+        if !suggested_tests_note.is_empty() {
+            suggested_tests_note.push_str("; ");
+        }
+        suggested_tests_note.push_str(warning);
+    }
+    let suggested_tests_lower_bound = reads.warning.is_some()
+        || suggested_tests_file_cap
+        || symbols.iter().any(|s| s.test_depth_limited);
     Ok(ChangesReport {
         base,
         changed_files: file_diffs.len() as u64,
@@ -1368,6 +1385,7 @@ pub(crate) fn detect_diffs(
         suggested_tests_lower_bound,
         suggested_tests_file_cap,
         suggested_tests_note,
+        test_reads_warning: reads.warning,
         uncovered_changes: uncovered.changes,
         lost_uses: uncovered.lost_uses,
         lost_uses_capped: uncovered.lost_uses_capped,
@@ -1383,7 +1401,7 @@ pub(crate) fn detect_diffs(
 
 /// Map affected symbols to the test files that exercise them.
 ///
-/// Two sources, deduped by file with the minimal depth kept:
+/// Graph sources, deduped by file with declared reads:
 /// 1. depth 0, via "direct" — a changed symbol lives in a test file itself
 ///    (a changed test is its own suggested test);
 /// 2. depth 1..=3 — UPSTREAM callers of each changed symbol (tests call the
@@ -1398,6 +1416,7 @@ fn suggest_tests(
     store: &GraphStore,
     seeds: &[i64],
     symbols: &mut [ChangedSymbol],
+    mut inputs: BTreeMap<String, String>,
 ) -> Result<(Vec<SuggestedTest>, bool, String), BoxError> {
     // file -> (min depth, matched changed-symbol names)
     let mut by_file: BTreeMap<String, (u8, BTreeSet<String>)> = BTreeMap::new();
@@ -1452,18 +1471,27 @@ fn suggest_tests(
         }
     }
 
+    // A declaration can suggest an unindexed fixture's test. Keep any
+    // stronger graph witness and never infer symbol coverage from a glob.
+    for file in inputs.keys() {
+        by_file
+            .entry(file.to_owned())
+            .or_insert_with(|| (1, BTreeSet::new()));
+    }
     let mut out: Vec<SuggestedTest> = by_file
         .into_iter()
         .map(|(file, (depth, matched))| SuggestedTest {
+            declared_input: inputs.remove(&file),
             file,
-            matched_symbols: matched.into_iter().collect(),
             via: match depth {
                 0 => "direct",
+                1 if matched.is_empty() => "declared",
                 1 => "direct-caller",
                 _ => "transitive",
             }
             .to_string(),
             depth,
+            matched_symbols: matched.into_iter().collect(),
         })
         .collect();
     // Nearest tests first; BTreeMap already ordered by file for ties.

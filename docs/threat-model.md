@@ -319,6 +319,12 @@ keys are global only: `config_cmd::remote_key`, `classify_engine`,
 `web_search_perplexity_key` read `global_config_path()` and never the
 repository file.
 
+The root `.pixel-tests.json` is untrusted repository data. The graph
+reads a bounded regular file without following a final symlink and
+matches input globs against diff paths only. Declared test paths must
+stay inside the repository. Pixel neither runs tests from this file nor
+credits them as proof of symbol coverage.
+
 ### 3.8 Network (B6)
 
 - `pixel classify --engine remote`: the presets in
@@ -852,6 +858,10 @@ stays so references to the later threats hold.
 - **Residual**: the defence is the model's; Pixel cannot sanitise meaning.
   Anything that follows from a successful injection is bounded by the
   agent's own permissions, which T1 can widen.
+
+Test suggestions from `.pixel-tests.json` are untrusted paths. The reader
+rejects leading dashes and control characters and only suggests existing
+test files. Treat them as data when building a runner argument list.
 
 ### T13. Withdrawn
 
