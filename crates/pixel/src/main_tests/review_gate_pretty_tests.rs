@@ -135,3 +135,27 @@ fn review_gate_blocked_trips_at_the_threshold() {
         ReviewFailOn::Blocker.threshold()
     ));
 }
+
+#[test]
+fn ambiguous_evidence_cannot_be_confirmed_and_inputs_stay_out_of_logs() {
+    let id = "b".repeat(32);
+    let hash = "0".repeat(32);
+    let pair = format!("{id}:{hash}");
+    let row = serde_json::json!({"signal_id":id,"evidence_hash":hash});
+    let mut doc = report(serde_json::json!([row, row]));
+    assert_eq!(verify_finding(&doc, &pair), "unknown");
+    doc["verification"] = Value::from("unknown");
+    assert!(
+        pretty_review_gate(&doc)
+            .unwrap()
+            .starts_with("verification: unknown\n")
+    );
+    assert_eq!(
+        logged_args(&["review-gate".into(), "--verify".into(), pair.clone()]),
+        "review-gate --verify <redacted>"
+    );
+    assert_eq!(
+        logged_args(&["review-gate".into(), format!("--verify={pair}")]),
+        "review-gate --verify=<redacted>"
+    );
+}

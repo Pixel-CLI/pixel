@@ -72,6 +72,9 @@ before removing a function whose last indexed production caller disappeared.
 A `declared_input` in a test suggestion comes from `.pixel-tests.json`.
 Treat it as a file dependency. It gives no evidence of symbol coverage.
 
+To recheck a review finding, keep the same repo and base and pass its JSON
+`signal_id:evidence_hash` to `review-gate --verify`. Re-read stale or unknown evidence.
+
 ## One call, then read
 
 Run one call, then read only the cited lines; runs of 3+ Pixel calls with no

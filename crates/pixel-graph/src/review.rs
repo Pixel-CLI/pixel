@@ -78,10 +78,39 @@ const SECRET_NAME_ASSIGN: &[&str] = &[
     "credential",
 ];
 
+/// A stable rule subject and the particular observation an agent reviewed.
+/// These are change detectors, never authentication tokens.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Citation {
+    pub signal_id: String,
+    pub evidence_hash: String,
+}
+
+/// Length delimiters keep adjacent fields distinct even for unusual paths.
+pub fn signal_id(parts: &[&str]) -> String {
+    let mut hash = xxhash_rust::xxh3::Xxh3::new();
+    for part in parts {
+        hash.update(&(part.len() as u64).to_le_bytes());
+        hash.update(part.as_bytes());
+    }
+    format!("{:032x}", hash.digest128())
+}
+
+impl Citation {
+    fn new(subject: &[&str]) -> Self {
+        Self {
+            signal_id: signal_id(subject),
+            evidence_hash: String::new(),
+        }
+    }
+}
+
 /// One deterministic finding: a rule that fired, its severity, the anchor it
 /// points at, and the witness — the evidence text — that reconstructs it.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ReviewFinding {
+    #[serde(flatten)]
+    pub citation: Citation,
     pub rule: String,
     /// "LOW" | "MEDIUM" | "HIGH" | "CRITICAL"
     pub severity: String,
@@ -184,6 +213,7 @@ pub fn review(
 
     let (secrets, secret_caps) = added_secret_findings(root, &file_diffs)?;
     caps.extend(secret_caps);
+    let sensitive: BTreeSet<_> = secrets.iter().filter_map(|s| s.file.clone()).collect();
     findings.extend(secrets);
 
     findings.sort_by(|a, b| {
@@ -198,6 +228,26 @@ pub fn review(
             "findings truncated at {MAX_FINDINGS}; lower-severity tail not listed"
         ));
         findings.truncate(MAX_FINDINGS);
+    }
+
+    for finding in &mut findings {
+        // A body edit can leave the diagnostic unchanged. Include the indexed
+        // anchor's content stamp, except where we detected sensitive data.
+        let blob = match finding.file.as_deref() {
+            Some(path) if !sensitive.contains(path) => {
+                store.file_by_path(path)?.map(|f| f.blob_oid)
+            }
+            _ => None,
+        };
+        let witness = serde_json::to_string(&(
+            &finding.severity,
+            &finding.file,
+            finding.line,
+            &finding.evidence,
+            finding.fix_hint,
+            blob,
+        ))?;
+        finding.citation.evidence_hash = signal_id(&[&finding.citation.signal_id, &witness]);
     }
 
     let declared_tests = report
@@ -237,6 +287,7 @@ fn graph_findings(report: &ChangesReport, caps: &mut Vec<String>) -> Vec<ReviewF
             ),
         };
         out.push(ReviewFinding {
+            citation: Citation::new(&[rule, &lost.uid]),
             rule: rule.into(),
             severity: "LOW".into(),
             file: Some(lost.file.clone()),
@@ -264,6 +315,7 @@ fn graph_findings(report: &ChangesReport, caps: &mut Vec<String>) -> Vec<ReviewF
             report.envelope.unresolved_same_name
         ));
         out.push(ReviewFinding {
+            citation: Citation::new(&["unresolved-callers-lower-bound"]),
             rule: "unresolved-callers-lower-bound".into(),
             severity: REPORT_LEVEL_SEVERITY.into(),
             file: None,
@@ -307,6 +359,7 @@ fn graph_findings(report: &ChangesReport, caps: &mut Vec<String>) -> Vec<ReviewF
             )
         };
         out.push(ReviewFinding {
+            citation: Citation::new(&["unanchored-symbol", &u.uid]),
             rule: "unanchored-symbol".into(),
             severity: severity.into(),
             file: Some(u.path.clone()),
@@ -333,6 +386,7 @@ fn graph_findings(report: &ChangesReport, caps: &mut Vec<String>) -> Vec<ReviewF
             continue;
         }
         out.push(ReviewFinding {
+            citation: Citation::new(&["changed-symbol-without-test", &s.uid]),
             rule: "changed-symbol-without-test".into(),
             severity: "MEDIUM".into(),
             file: Some(s.path.clone()),
@@ -366,6 +420,7 @@ fn risk_finding(risk: &str) -> Option<ReviewFinding> {
 /// The change-set-level finding shape shared by the report-remap rules.
 fn report_level(rule: &str, severity: &str, risk: &str) -> ReviewFinding {
     ReviewFinding {
+        citation: Citation::new(&[rule]),
         rule: rule.into(),
         severity: severity.into(),
         file: None,
@@ -420,6 +475,7 @@ fn uncovered_findings(changes: &[UncoveredChange]) -> Vec<ReviewFinding> {
                 evidence.push_str(&lines.join("; "));
             }
             ReviewFinding {
+                citation: Citation::new(&["uncovered-change", path, &format!("{motif:?}")]),
                 rule: "uncovered-change".into(),
                 severity: motif_severity(motif).into(),
                 file: Some(path.to_string()),
@@ -526,6 +582,7 @@ fn consumers_outside_change(
         }
         for (caller, path) in callers.into_iter().take(CONSUMER_CAP) {
             out.push(ReviewFinding {
+                citation: Citation::new(&["producer-reader-divergence", &cs.uid, &caller.uid]),
                 rule: "producer-reader-divergence".into(),
                 severity: "MEDIUM".into(),
                 file: Some(cs.path.clone()),
@@ -664,6 +721,7 @@ fn added_secret_findings(
                     || bare_literal
                     || test_region_start.is_some_and(|t| start + i as u32 >= t);
                 out.push(ReviewFinding {
+                    citation: Citation::new(&["possible-secret", &fd.path, class]),
                     rule: "possible-secret".into(),
                     severity: match (strong, test_fixture) {
                         (true, false) => "CRITICAL",
@@ -705,6 +763,12 @@ fn added_secret_findings(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn similar_paths_and_rule_subjects_do_not_share_a_citation() {
+        assert_ne!(signal_id(&["ab", "c"]), signal_id(&["a", "bc"]));
+        assert_ne!(signal_id(&["a", "bc"]), signal_id(&["a", "cb"]));
+    }
 
     /// An added-line fixture is a protocol fixture: each case names the
     /// pattern class it must land in, built as data so the scanner is
