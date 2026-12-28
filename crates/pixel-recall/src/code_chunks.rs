@@ -724,6 +724,7 @@ mod tests {
             end_line,
             sig: String::new(),
             trait_impl: false,
+            trait_signature: false,
             module_decl: false,
             sig_is_definition: false,
         }

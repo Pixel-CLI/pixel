@@ -43,7 +43,7 @@
 //!   | `Call` | `Qualified`: `<T as Tr>::m()` | the path on one line (`<T as Tr>::m`) |
 //!   | `Call` | `Method`: `x.f()`, with what the code states of `x` ([`Receiver`]) | `x.f`, the receiver cut to its last 47 characters past 48 |
 //!   | `Call` | `Binding`: a local bound to an item, resolved in the initializer scope | the local name |
-//!   | `Reference` | `Binding`: the path that supplies a called local | the path, with the last identifier offset stored in context |
+//!   | `Reference` | `Binding`: the path that supplies a called local or a borrowed argument | the path, with the last identifier offset stored in context |
 //!   | `Call` | `Opaque`: a local or a parameter called by name (a closure), a path rooted at a generic parameter | as above |
 //!   | `Reference` | `Path`: a function, constant or constructor passed as an argument (`run(helper)`, `map(Self::wrap)`) | as above |
 //!   | `Import` | `Use`: one per `use` leaf | the leaf path without whitespace (`crate::a::b`, `crate::a::self`, `a::*`) |
@@ -156,7 +156,7 @@ use crate::mvp_index::codec;
 use crate::mvp_index::lang::{Extraction, Rules, World};
 
 /// Bumped by any change to the grammar or these rules.
-pub const VERSION: u32 = 11;
+pub const VERSION: u32 = 14;
 
 pub struct Rust;
 
@@ -209,7 +209,7 @@ pub enum Form {
     /// A path, generic arguments dropped: `["a", "b", "f"]`; `[""]` first
     /// for a leading `::`.
     Path(Vec<String>),
-    /// A called local or its initializer. The byte locates the local at a call,
+    /// A called local, its initializer or a borrowed argument. The byte locates the local at a call,
     /// the item identifier at a reference. Only the latter is renamed.
     Binding { path: Vec<String>, byte: u32 },
     /// `<T as Tr>::rest` (`trait_path` empty for `<T>::rest`).
@@ -409,6 +409,9 @@ pub enum ScopeKind {
         /// A file-level impl with no attribute that could rewrite it.
         /// Attributes recorded on other items in the file cannot replace it.
         plain_top_level: bool,
+        /// For a trait impl, the unique file-level inherent impl with
+        /// identical type and parameter text, if extraction proved one.
+        inherent_scope: Option<u32>,
         /// The self type's path, `None` when it is not a path, or a generic
         /// parameter of the impl (`blanket`).
         self_type: Option<Layer>,
@@ -1071,6 +1074,7 @@ impl Facts {
                 ScopeKind::Block => record.push("block".to_owned()),
                 ScopeKind::Impl {
                     plain_top_level,
+                    inherent_scope,
                     self_type,
                     by_ref,
                     mutable,
@@ -1088,6 +1092,7 @@ impl Facts {
                     join(trait_path),
                     codec::record(trait_args),
                     flag(*plain_top_level),
+                    optional(*inherent_scope),
                 ]),
                 ScopeKind::Trait { item } => {
                     record.extend(["trait".to_owned(), item.to_string()]);
@@ -1303,6 +1308,7 @@ fn decode_scope(record: &[String]) -> Option<Scope> {
         "impl" => ScopeKind::Impl {
             // Older rows cannot distinguish a sibling from this impl.
             plain_top_level: field(9) == Some("1"),
+            inherent_scope: field(10).and_then(number),
             self_type: Layer::decode(field(4)?),
             by_ref: !field(5)?.is_empty(),
             mutable: field(5)? == "mut",
@@ -1819,6 +1825,7 @@ mod contract_tests {
                     cfg: Vec::new(),
                     kind: ScopeKind::Impl {
                         plain_top_level: true,
+                        inherent_scope: Some(2),
                         mutable: true,
                         self_type: Some(Layer {
                             path: vec!["B".to_owned()],

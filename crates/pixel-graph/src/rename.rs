@@ -109,6 +109,16 @@ pub fn plan(
     if sym.name == new_name {
         return Err("rename: new name is the old name".to_string());
     }
+    if sym.kind == crate::SymbolKind::Method
+        && store
+            .is_trait_signature(sym.id)
+            .map_err(|e| e.to_string())?
+    {
+        return Err(
+            "rename: a required trait method must be renamed together with its implementations"
+                .to_string(),
+        );
+    }
     let files = file_paths(store)?;
     let def_path = files
         .get(&sym.file_id)
@@ -428,8 +438,12 @@ fn verify_site(
                     && !in_text_node(*node)
                     && match site.kind {
                         SiteKind::Reference => node.parent().is_some_and(|p| {
-                            p.kind() == "scoped_identifier"
-                                && p.child_by_field_name("name") == Some(*node)
+                            (p.kind() == "scoped_identifier"
+                                && p.child_by_field_name("name") == Some(*node))
+                                || (p.kind() == "reference_expression"
+                                    && p.child_by_field_name("value") == Some(*node)
+                                    && p.parent()
+                                        .is_some_and(|parent| parent.kind() == "arguments"))
                         }),
                         _ => extract::ruby_callee_token(*node),
                     }

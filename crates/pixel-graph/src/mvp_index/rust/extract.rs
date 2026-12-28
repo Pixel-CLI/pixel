@@ -159,6 +159,7 @@ impl<'a> Walker<'a> {
         self.scope_of.insert(root.id(), 0);
         self.scopes.push(0);
         self.node(root, 0);
+        self.pair_impls(root);
         Extraction {
             defs: self.defs,
             sites: self.sites,
@@ -665,6 +666,65 @@ impl<'a> Walker<'a> {
         }
     }
 
+    /// Rust Reference, "Implementations". In the same module, the same
+    /// self type under identical generic parameters has the same bounds.
+    /// Compare the original bytes before lowering erases lifetimes and
+    /// nested arguments. Skip where clauses, macros and parameter attributes.
+    /// Collect both sides before pairing so source order cannot decide a call.
+    fn pair_impls(&mut self, root: Node) {
+        let mut inherent = HashMap::default();
+        let mut traits = Vec::new();
+        let mut cursor = root.walk();
+        for node in root
+            .named_children(&mut cursor)
+            .filter(|n| n.kind() == "impl_item")
+        {
+            let Some(&id) = self.scope_of.get(&node.id()) else {
+                continue;
+            };
+            if !matches!(
+                self.facts.scopes[id as usize].kind,
+                ScopeKind::Impl {
+                    plain_top_level: true,
+                    ..
+                }
+            ) || node.has_error()
+                || named_children(node)
+                    .iter()
+                    .any(|n| n.kind() == "where_clause")
+            {
+                continue;
+            }
+            let Some(ty) = node.child_by_field_name("type") else {
+                continue;
+            };
+            let params = node
+                .child_by_field_name("type_parameters")
+                .map_or(&[][..], |p| &self.src[p.byte_range()]);
+            let key = (params, &self.src[ty.byte_range()]);
+            if [key.0, key.1]
+                .iter()
+                .any(|s| s.contains(&b'!') || s.contains(&b'#'))
+            {
+                continue;
+            }
+            if node.child_by_field_name("trait").is_some() {
+                traits.push((id, key));
+            } else {
+                inherent
+                    .entry(key)
+                    .and_modify(|slot| *slot = None)
+                    .or_insert(Some(id));
+            }
+        }
+        for (id, key) in traits {
+            if let ScopeKind::Impl { inherent_scope, .. } = &mut self.facts.scopes[id as usize].kind
+            {
+                *inherent_scope = inherent.get(&key).copied().flatten();
+            }
+        }
+    }
+
     fn implementation(&mut self, node: Node, depth: usize) {
         let ty = node.child_by_field_name("type");
         let tr = node.child_by_field_name("trait");
@@ -717,6 +777,7 @@ impl<'a> Walker<'a> {
             node,
             ScopeKind::Impl {
                 plain_top_level,
+                inherent_scope: None,
                 self_type,
                 by_ref,
                 mutable,
@@ -1405,6 +1466,21 @@ impl<'a> Walker<'a> {
             return;
         };
         for argument in named_children(arguments) {
+            // Rust Reference, "Borrow operators". In pass(&fetch)
+            // the item is read at fetch. It is not called here. Keep
+            // the token offset so rename leaves other::fetch() alone.
+            let borrowed = argument.kind() == "reference_expression";
+            let argument = if borrowed {
+                let Some(value) = argument
+                    .child_by_field_name("value")
+                    .filter(|v| v.kind() == "identifier")
+                else {
+                    continue;
+                };
+                value
+            } else {
+                argument
+            };
             match argument.kind() {
                 "identifier" => {
                     let name = text(self.src, argument);
@@ -1414,12 +1490,16 @@ impl<'a> Walker<'a> {
                     {
                         continue;
                     }
-                    self.site(
-                        EdgeKind::Reference,
-                        line(argument),
-                        name.clone(),
-                        Form::Path(vec![name]),
-                    );
+                    let path = vec![name.clone()];
+                    let form = if borrowed {
+                        Form::Binding {
+                            path,
+                            byte: argument.start_byte() as u32,
+                        }
+                    } else {
+                        Form::Path(path)
+                    };
+                    self.site(EdgeKind::Reference, line(argument), name, form);
                 }
                 "scoped_identifier" => {
                     let form = self.path_form(argument);

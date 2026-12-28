@@ -952,7 +952,20 @@ envelope talks to the daemon socket directly.
   variants keep precedence. Rust rule version 11 links a default method's
   direct call to a method with a body in the same trait when both borrow
   `self` identically. The edge identifies the trait method, leaving the
-  concrete implementation open. Graph extractor 62 rebuilds older rows.
+  concrete implementation open. Rust rule version 12 extends this to
+  required methods. Graph extractor 64 stores their declarations as
+  methods with `symbols.trait_signature`. The typed adapter can pair them
+  with trait calls. Both name-only indexes exclude them because a name
+  cannot establish a trait bound. Dead-code checks ignore them and
+  rename refuses to change a signature independently of its impls.
+  Rust rule version 13 and graph extractor 65 link a trait impl to a
+  unique file-level inherent impl with identical generic parameters and
+  self type in the same file. Only a direct first-step receiver match
+  with the required guards can use this link across item macros.
+  Rust rule version 14 and graph extractor 66 track an identifier passed
+  as a borrowed argument (`pass(&fetch)`) as a reference. Rename checks
+  the file hash and the identifier at its stored byte, leaving local
+  parameters and other names on the same line intact.
   Where pixel-mvp cannot index (no
   `Cargo.toml` at the root, the root is not the top level of a git work
   tree, a tracked `.pixel/`), the graph keeps this resolver's Rust edges
