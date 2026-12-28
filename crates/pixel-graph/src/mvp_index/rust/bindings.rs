@@ -288,8 +288,11 @@ fn self_receiver(w: &Walker, call: Node) -> Receiver {
     match typed_self {
         Some(Bound::Typed(receiver, _)) => receiver,
         Some(Bound::Untyped | Bound::Generic) => Receiver::Unknown,
-        None if function.is_some_and(|f| w.self_kind(f) == SelfKind::RefMut) => Receiver::MutSelf,
-        None => Receiver::SelfValue,
+        None => match function.map(|f| w.self_kind(f)) {
+            Some(SelfKind::RefMut) => Receiver::MutSelf,
+            Some(SelfKind::Ref) => Receiver::RefSelf,
+            _ => Receiver::SelfValue,
+        },
     }
 }
 

@@ -1278,12 +1278,68 @@ impl Index<'_> {
         }
     }
 
+    /// An item macro can add an impl, but cannot beat an inherent method
+    /// at the very first receiver step. Require the same impl block, so
+    /// its type arguments and bounds necessarily apply at the call site.
+    /// No dereference or reborrow is safe here: a generated trait method
+    /// could then take an earlier step.
+    fn first_in_impl(&self, pos: Pos, receiver: &Receiver, name: &str) -> Option<Def> {
+        let first = match receiver {
+            Receiver::MutSelf => SelfKind::RefMut,
+            Receiver::RefSelf => SelfKind::Ref,
+            _ => return None,
+        };
+        let source = &self.files[pos.file];
+        let scopes = &source.facts.scopes;
+        let mut owner = pos.scope;
+        while matches!(scopes[owner as usize].kind, ScopeKind::Block) {
+            owner = scopes[owner as usize].parent?;
+        }
+        let ScopeKind::Impl {
+            self_type: Some(layer),
+            by_ref: false,
+            blanket: false,
+            trait_path,
+            ..
+        } = &scopes[owner as usize].kind
+        else {
+            return None;
+        };
+        if !trait_path.is_empty() || layer.dynamic {
+            return None;
+        }
+        let &[target] = source.assocs_named(owner, name) else {
+            return None;
+        };
+        if self.self_kind(pos.file, target) != first || !self.assoc(pos.file, target).cfg.is_empty()
+        {
+            return None;
+        }
+        // A procedural attribute could rewrite the impl or a method.
+        // Derives on surrounding types can only add items.
+        let mut scope = Some(owner);
+        while let Some(id) = scope {
+            if source
+                .facts
+                .attributes
+                .iter()
+                .any(|a| a.scope == id && (id == owner || a.name != "derive"))
+            {
+                return None;
+            }
+            scope = scopes[id as usize].parent;
+        }
+        Some(Def::Assoc(pos.file, target))
+    }
+
     /// A method call: the receiver's type, then its method.
     pub fn method_call(&self, pos: Pos, receiver: &Receiver, name: &str) -> Res {
         // An impl a macro writes may take the call (D23): an inherent
         // method of the receiver's type, a trait's, or one on `dyn Tr`.
         if self.macro_probe(pos) {
-            return Res::Unknown;
+            return self
+                .first_in_impl(pos, receiver, name)
+                .map_or(Res::Unknown, Res::Found);
         }
         match self.receiver_type(pos, receiver) {
             Some(Recv::Type { ty, pointer, args }) => {
@@ -1302,22 +1358,24 @@ impl Index<'_> {
 
     fn receiver_type(&self, pos: Pos, receiver: &Receiver) -> Option<Recv> {
         match receiver {
-            Receiver::SelfValue | Receiver::MutSelf => match self.self_type(pos, 0) {
-                Res::Found(Def::Item(file, item)) if self.is_trait((file, item)) => {
-                    Some(Recv::Trait {
-                        tr: (file, item),
-                        pointer: false,
-                    })
+            Receiver::SelfValue | Receiver::MutSelf | Receiver::RefSelf => {
+                match self.self_type(pos, 0) {
+                    Res::Found(Def::Item(file, item)) if self.is_trait((file, item)) => {
+                        Some(Recv::Trait {
+                            tr: (file, item),
+                            pointer: false,
+                        })
+                    }
+                    Res::Found(Def::Item(file, item)) if self.is_type((file, item)) => {
+                        Some(Recv::Type {
+                            ty: (file, item),
+                            pointer: false,
+                            args: self.self_args(pos),
+                        })
+                    }
+                    _ => None,
                 }
-                Res::Found(Def::Item(file, item)) if self.is_type((file, item)) => {
-                    Some(Recv::Type {
-                        ty: (file, item),
-                        pointer: false,
-                        args: self.self_args(pos),
-                    })
-                }
-                _ => None,
-            },
+            }
             Receiver::Type(ty) => self.type_ref(pos, ty),
             Receiver::Ctor {
                 scope,
@@ -1800,20 +1858,22 @@ impl Index<'_> {
                 Some(ty) => (ty, self.written_args(at(*scope), path)),
                 None => return Some(Res::Unknown),
             },
-            Receiver::SelfValue | Receiver::MutSelf => match self.self_type(pos, 0) {
-                // `self` in a trait's body is of a generic type.
-                Res::Found(Def::Item(f, i)) if self.is_trait((f, i)) => {
-                    return Some(if (f, i) == tr && kept.is_empty() {
-                        own
-                    } else {
-                        Res::Unknown
-                    });
+            Receiver::SelfValue | Receiver::MutSelf | Receiver::RefSelf => {
+                match self.self_type(pos, 0) {
+                    // `self` in a trait's body is of a generic type.
+                    Res::Found(Def::Item(f, i)) if self.is_trait((f, i)) => {
+                        return Some(if (f, i) == tr && kept.is_empty() {
+                            own
+                        } else {
+                            Res::Unknown
+                        });
+                    }
+                    Res::Found(Def::Item(f, i)) if self.is_type((f, i)) => {
+                        ((f, i), self.self_args(pos))
+                    }
+                    _ => return Some(Res::Unknown),
                 }
-                Res::Found(Def::Item(f, i)) if self.is_type((f, i)) => {
-                    ((f, i), self.self_args(pos))
-                }
-                _ => return Some(Res::Unknown),
-            },
+            }
             Receiver::Unknown => return Some(Res::Unknown),
         };
         // The trait's arguments are inferred here, from a turbofish,
