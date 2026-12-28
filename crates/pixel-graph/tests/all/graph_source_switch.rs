@@ -2883,3 +2883,92 @@ fn glob_import_can_shadow_a_dependency_so_only_suggest_its_qualified_calls() {
     update_file(&root, &db, dep).unwrap();
     check(true, false);
 }
+
+#[test]
+fn one_unique_method_needs_a_full_local_or_initializer_name_and_a_visible_owner() {
+    const LIB: &str = "mod pool;
+use pool::JobQueue;
+fn run() {
+    let job_queue = connect();
+    job_queue.enqueue();
+}";
+    const POOL: &str = "pub struct JobQueue;
+impl JobQueue {
+    pub fn enqueue(&self) {}
+    pub fn open() -> Option<Self> { None }
+}";
+    let (_dir, root, db) = built(RustSource::Mvp);
+    let lib = "src/lib.rs";
+    let pool = "src/pool.rs";
+    fs::write(root.join(lib), LIB).unwrap();
+    fs::write(root.join(pool), POOL).unwrap();
+    build_graph_from(&root, &db, RustSource::Mvp).unwrap();
+    let check = |label: Option<&str>| {
+        let store = GraphStore::open(&db).unwrap();
+        let uid = id(&store, pool, "JobQueue::enqueue");
+        let target = store.symbol_by_id(uid).unwrap().unwrap();
+        let via =
+            pixel_graph::mvp_adapter::rust_via::indirect_callers(&root, &store, &target).unwrap();
+        assert!(
+            store
+                .edges_to(uid, Some(EdgeKind::Calls))
+                .unwrap()
+                .is_empty()
+        );
+        let plan = pixel_graph::rename::plan(&store, &root, &target, "replacement").unwrap();
+        assert!(!plan.files.contains_key(lib));
+        assert_eq!(via.len(), usize::from(label.is_some()));
+        if let Some(expected) = label {
+            let (edge, why) = &via[0];
+            assert_eq!(why, expected);
+            assert_eq!(
+                (
+                    edge.src_id,
+                    edge.dst_id,
+                    edge.site_line,
+                    edge.tier,
+                    edge.site_byte
+                ),
+                (id(&store, lib, "run"), uid, 5, Tier::Probable, None)
+            );
+        }
+    };
+    let named = Some("unique method, local job_queue");
+    check(named);
+    let change = |file, content: &str, label| {
+        fs::write(root.join(file), content).unwrap();
+        update_file(&root, &db, file).unwrap();
+        check(label);
+    };
+    change(
+        pool,
+        &format!("{POOL}\nstruct Other; impl Other {{ fn enqueue(&self) {{}} }}"),
+        None,
+    );
+    change(pool, POOL, named);
+    let init = LIB
+        .replace("use pool::JobQueue;", "")
+        .replace(
+            "let job_queue = connect();",
+            "let Some(q) = pool::JobQueue::open() else { return };",
+        )
+        .replace("job_queue.enqueue", "q.enqueue");
+    change(
+        lib,
+        &init,
+        Some("unique method, initializer pool::JobQueue"),
+    );
+    for code in [
+        init.replace("pool::JobQueue", "other::JobQueue"),
+        init.replace("q.enqueue", "let q = connect(); q.enqueue"),
+        LIB.replace("use pool::JobQueue;", ""),
+        LIB.replace("job_queue", "queue")
+            .replace("connect()", "self.queue.clone()"),
+        LIB.replace("job_queue =", "job_queue: External ="),
+        LIB.replace("connect()", "external::JobQueue::new()"),
+        LIB.replace("job_queue", "other")
+            .replace("connect()", "parse(\"JobQueue\")"),
+    ] {
+        change(lib, &code, None);
+    }
+}
