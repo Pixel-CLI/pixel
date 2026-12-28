@@ -1423,7 +1423,7 @@ impl<'a> Walker<'a> {
                 };
                 let name = text(self.src, field);
                 let value = function.child_by_field_name("value");
-                let receiver = value.map_or(super::Receiver::Unknown, |value| {
+                let (receiver, local) = value.map_or((super::Receiver::Unknown, None), |value| {
                     bindings::receiver(self, call, value)
                 });
                 let shown = value
@@ -1434,6 +1434,7 @@ impl<'a> Walker<'a> {
                     line(field),
                     format!("{shown}.{name}"),
                     Form::Method {
+                        local,
                         name,
                         receiver,
                         byte: (!self.cfg.is_empty() && shown == "self")

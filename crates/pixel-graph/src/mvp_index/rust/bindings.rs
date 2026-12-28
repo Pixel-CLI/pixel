@@ -327,19 +327,37 @@ pub fn pattern_binds(src: &[u8], pattern: Node, ident: &str) -> bool {
 /// The type a method call's receiver is when the code states it (v1's
 /// `rust_receiver_type`): `self`, a local whose binding states a type, or a
 /// constructor written as the receiver itself (`Runner::new(root).run()`).
-pub fn receiver(w: &Walker, call: Node, value: Node) -> Receiver {
-    match value.kind() {
+pub fn receiver(w: &Walker, call: Node, value: Node) -> (Receiver, Option<u32>) {
+    let mut local = None;
+    let receiver = match value.kind() {
         "self" => self_receiver(w, call),
         "field_expression" => self_fields(w, call, value).unwrap_or(Receiver::Unknown),
-        "identifier" => match local(w, call, &text(w.src, value)) {
-            Some(Bound::Typed(receiver, _)) => receiver,
+        "identifier" => match local_until(w, call, &text(w.src, value), false) {
+            Some((Bound::Typed(receiver, _), _)) => receiver,
+            Some((Bound::Untyped, binding)) => {
+                // A let chain may bind the same name twice. Never group
+                // its calls by the shared if/while node.
+                let eligible = match binding.kind() {
+                    "let_declaration" => binding.child_by_field_name("type").is_none(),
+                    "match_arm" | "for_expression" => true,
+                    "if_expression" | "while_expression" => binding
+                        .child_by_field_name("condition")
+                        .is_some_and(|c| c.kind() == "let_condition"),
+                    _ => false,
+                };
+                if eligible && !binding.has_error() {
+                    local = u32::try_from(binding.start_byte()).ok();
+                }
+                Receiver::Unknown
+            }
             _ => Receiver::Unknown,
         },
         "call_expression" | "struct_expression" | "try_expression" => {
             constructed(w, value).unwrap_or(Receiver::Unknown)
         }
         _ => Receiver::Unknown,
-    }
+    };
+    (receiver, local)
 }
 
 /// Rust Reference, "Field access expressions". Walk only named projections.

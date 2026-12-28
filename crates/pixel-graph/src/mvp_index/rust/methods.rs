@@ -1406,6 +1406,132 @@ impl Index<'_> {
         Some(Def::Assoc(pos.file, target))
     }
 
+    /// Rust Reference, "Scopes" and "Method-call expressions". Two
+    /// methods on one untyped binding may suggest a visible type. A
+    /// dependency can implement the same pair, so this never proves a call.
+    pub(super) fn local_hints(&self) -> Vec<mvp_model::CallHint> {
+        use super::{Context, Form};
+        use mvp_model::{CallEvidence, CallHint, EdgeKind, SymbolKind};
+        let mut unique = HashMap::default();
+        for (i, symbol) in self.world.symbols.iter().enumerate() {
+            if symbol.kind == SymbolKind::Method && self.by_path.contains_key(symbol.file.as_str())
+            {
+                unique
+                    .entry(mvp_model::leaf(&symbol.name))
+                    .and_modify(|slot| *slot = None)
+                    .or_insert(Some(i));
+            }
+        }
+        let mut groups = HashMap::default();
+        for edge in self.world.edges {
+            if edge.kind != EdgeKind::Call || !edge.context.starts_with("local") {
+                continue;
+            }
+            let Some(Context {
+                scope,
+                cfg,
+                form:
+                    Form::Method {
+                        name,
+                        local: Some(at),
+                        ..
+                    },
+            }) = Context::decode(&edge.context)
+            else {
+                continue;
+            };
+            let Some((local, _)) = edge.target.rsplit_once('.') else {
+                continue;
+            };
+            if local.starts_with('…') {
+                continue;
+            }
+            let Some(&Some(i)) = unique.get(name.as_str()) else {
+                continue;
+            };
+            let target = &self.world.symbols[i];
+            let Some((owner, _)) = target.name.rsplit_once("::") else {
+                continue;
+            };
+            let Some(&src) = self.symbols.get(edge.src.as_str()) else {
+                continue;
+            };
+            let Some(&file) = self.by_path.get(self.world.symbols[src].file.as_str()) else {
+                continue;
+            };
+            let Some(module) = self.sole_instance(file, scope) else {
+                continue;
+            };
+            let pos = Pos {
+                file,
+                scope,
+                module,
+            };
+            let caller = cfg::union(&cfg, &self.tree.modules[module].cfg);
+            if cfg::is_false(&caller) {
+                continue;
+            }
+            let ty = self.as_caller(caller, || self.visible_owner(pos, owner, &name, i));
+            if let Some(ty) = ty {
+                groups
+                    .entry((&edge.src, at, local, cfg))
+                    .or_insert_with(Vec::new)
+                    .push((ty, edge, target, name));
+            }
+        }
+        let mut hints = Vec::new();
+        for group in groups.values_mut() {
+            if group.len() < 2 {
+                continue;
+            }
+            // Keep the witness stable when incremental updates reorder sites.
+            group.sort_unstable_by(|a, b| a.3.cmp(&b.3));
+            let first = &group[0];
+            if group.iter().any(|row| row.0 != first.0) {
+                continue;
+            }
+            let Some(second) = group.iter().find(|row| row.3 != first.3) else {
+                continue;
+            };
+            for (_, edge, target, name) in &*group {
+                let peer = if name == &first.3 {
+                    &second.3
+                } else {
+                    &first.3
+                };
+                hints.push(CallHint {
+                    src: edge.src.clone(),
+                    dst: target.uid.clone(),
+                    line: edge.line,
+                    evidence: CallEvidence::SameLocal(peer.clone()),
+                });
+            }
+        }
+        hints
+    }
+
+    fn visible_owner(
+        &self,
+        pos: Pos,
+        owner: &str,
+        name: &str,
+        target: usize,
+    ) -> Option<(usize, u32)> {
+        let Res::Found(Def::Item(f, t)) = self.path(pos, &[owner.to_owned()], Ns::Type, 0) else {
+            return None;
+        };
+        let ty = (f, t);
+        if !self.is_type(ty) {
+            return None;
+        }
+        let Res::Found(found) =
+            self.method_on(pos, ty, name, false, &Receiver::Unknown, &Args::Unknown)
+        else {
+            return None;
+        };
+        (self.symbol(found) == Some(target)).then_some(ty)
+    }
+
     /// A method call: the receiver's type, then its method.
     pub fn method_call(&self, pos: Pos, receiver: &Receiver, name: &str) -> Res {
         if let Some(target) = self.first_self_method(pos, receiver, name) {

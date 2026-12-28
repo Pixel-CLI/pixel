@@ -34,8 +34,15 @@ pub struct CallHint {
     pub src: String,
     pub dst: String,
     pub line: u32,
-    /// Repository-relative crate root for a per-target decision. Macro hints have none.
-    pub entry: Option<String>,
+    pub evidence: CallEvidence,
+}
+
+/// What makes a possible target worth showing to the caller.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CallEvidence {
+    Macro,
+    CrateRoot(String),
+    SameLocal(String),
 }
 
 /// The next generation, as changes to the current one. The store applies
