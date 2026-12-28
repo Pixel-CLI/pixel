@@ -14,7 +14,8 @@
 //! items go, its own or one of a workspace library it depends on,
 //! transitively, as an impl reaches a caller only from a crate compiled
 //! into it. A trait cannot preempt a proven function in the same inherent
-//! impl at the first receiver step or through a direct `Self::function`
+//! impl at the first receiver step, from a trait impl with the same
+//! type and bounds at that step, or through a direct `Self::function`
 //! path on a struct or union. A direct borrow in a default method can
 //! likewise name a method of its own trait at that first receiver step
 //! (see `local_function`).

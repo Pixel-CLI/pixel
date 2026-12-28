@@ -1290,3 +1290,60 @@ impl Tty {
     build_graph_from(&root, &db, RustSource::V1).unwrap();
     assert_eq!(edges(&db), before);
 }
+
+#[test]
+fn changing_an_inherent_bound_invalidates_a_trait_impl_call_and_its_rename() {
+    const SOURCE: &str = "pub mod util;
+pub trait Bound {}
+pub struct Reader<W: Bound>(W);
+pub trait Run { fn run(&self); }
+impl<W: Bound> Run for Reader<W> {
+    fn run(&self) { self.read(); }
+}
+impl<W: Bound> Reader<W> {
+    fn read(&self) {}
+}
+use util::Extra;
+";
+    const EXTRA: &str = "macro_rules! add { () => {
+    pub trait Extra { fn read(&self); }
+    impl<T> Extra for T { fn read(&self) {} }
+} }
+add!();
+";
+    let (_dir, root, db) = built(RustSource::Mvp);
+    let narrow = SOURCE.replace("impl<W: Bound> Reader", "impl<W: Bound + Clone> Reader");
+    saves_store_what_a_full_build_stores(
+        &root,
+        &db,
+        &[
+            ("src/lib.rs", Some(SOURCE)),
+            ("src/util.rs", Some(EXTRA)),
+            ("src/lib.rs", Some(&narrow)),
+        ],
+    );
+    let check = |body: &str, linked: bool| {
+        let store = GraphStore::open(&db).unwrap();
+        let target = id(&store, "src/lib.rs", "Reader::read");
+        let callers = store.edges_to(target, Some(EdgeKind::Calls)).unwrap();
+        let sym = store.symbol_by_id(target).unwrap().unwrap();
+        let plan = pixel_graph::rename::plan(&store, &root, &sym, "fetch").unwrap();
+        let mut edited = body.to_owned();
+        for edit in plan.files["src/lib.rs"].iter().rev() {
+            edited.replace_range(edit.start_byte..edit.end_byte, "fetch");
+        }
+        if linked {
+            assert_eq!(callers.len(), 1);
+            assert_eq!(callers[0].src_id, id(&store, "src/lib.rs", "Reader::run"));
+            assert_eq!(callers[0].tier, Tier::Exact);
+            assert_eq!(callers[0].site_line, 6);
+            assert_eq!(edited, body.replace("read", "fetch"));
+        } else {
+            assert!(callers.is_empty());
+            assert_eq!(edited, body.replace("fn read", "fn fetch"));
+        }
+    };
+    check(&narrow, false);
+    saves_store_what_a_full_build_stores(&root, &db, &[("src/lib.rs", Some(SOURCE))]);
+    check(SOURCE, true);
+}
