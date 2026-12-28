@@ -986,6 +986,12 @@ envelope talks to the daemon socket directly.
   standalone interpretation. All interpretations of a site must agree.
   Path overrides, item macros, possible attribute macros or more than 32
   entry files leave the index with file-local resolution only.
+  Rust rule version 21 and graph extractor 73 preserve a call with
+  different proven destinations in different crate roots as a set of
+  hints. Every instance must resolve. Companion schema 11 keeps the
+  root path with each hint. For each target and caller line, `who-calls`
+  reports one probable result with a matching up-to-date root, for
+  example `via: crate root src/main.rs`. These hints never enter rename.
   The graph still uses its fallback when there is no `Cargo.toml` at
   the root, the root is not the top level of a Git worktree, or Git
   tracks `.pixel/`. It keeps this resolver's Rust edges

@@ -28,12 +28,19 @@ pub struct Store {
 
 impl Store {
     /// Possible callers by target UID. Kept apart from every Graph edge query.
-    pub fn possible_callers(&self, dst: &str) -> Result<Vec<(String, u32)>, StoreError> {
+    pub fn possible_callers(&self, dst: &str) -> Result<Vec<mvp_model::CallHint>, StoreError> {
         let mut stmt = self.conn.prepare_cached(
-            "SELECT s.uid, h.line FROM call_hints h JOIN symbols s ON s.id=h.src
-             WHERE h.dst=(SELECT id FROM symbols WHERE uid=?1) ORDER BY h.line, s.uid",
+            "SELECT s.uid, h.line, nullif(h.entry, '') FROM call_hints h JOIN symbols s ON s.id=h.src
+             WHERE h.dst=(SELECT id FROM symbols WHERE uid=?1) ORDER BY h.line, s.uid, h.entry",
         )?;
-        let rows = stmt.query_map([dst], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        let rows = stmt.query_map([dst], |r| {
+            Ok(mvp_model::CallHint {
+                src: r.get(0)?,
+                dst: dst.to_owned(),
+                line: r.get(1)?,
+                entry: r.get(2)?,
+            })
+        })?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
 

@@ -34,6 +34,8 @@ pub struct CallHint {
     pub src: String,
     pub dst: String,
     pub line: u32,
+    /// Repository-relative crate root for a per-target decision. Macro hints have none.
+    pub entry: Option<String>,
 }
 
 /// The next generation, as changes to the current one. The store applies

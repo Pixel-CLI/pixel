@@ -2282,3 +2282,79 @@ use crate::Shelf; impl Shelf {
     change(caller, &CALLER.replace("self.jar.size()", "0"), None);
     change(caller, CALLER, Some(target));
 }
+
+#[test]
+fn crate_roots_can_disagree_about_one_call_without_giving_rename_either_target() {
+    const LIB: &str = "mod api;
+use self::api::work;
+pub fn start() -> u8 { work() }";
+    const MAIN: &str = "mod lib; fn main() { println!(\"{}\", lib::start()); }";
+    const TARGET: &str = "pub fn work() -> u8 { 22 }";
+    let (_dir, root, db) = built(RustSource::Mvp);
+    let lib = "src/lib.rs";
+    let main = "src/main.rs";
+    let first = "src/api.rs";
+    let second = "src/lib/api.rs";
+    fs::create_dir_all(root.join("src/lib")).unwrap();
+    fs::write(root.join(lib), LIB).unwrap();
+    fs::write(root.join(main), MAIN).unwrap();
+    fs::write(root.join(first), "pub fn work() -> u8 { 11 }").unwrap();
+    fs::write(root.join(second), TARGET).unwrap();
+    crate::mvp_adapter::git(&root, &["add", "src"]);
+    build_graph_from(&root, &db, RustSource::Mvp).unwrap();
+    let check = |file: &str, via: Option<&str>, exact: bool| {
+        let store = GraphStore::open(&db).unwrap();
+        let symbol = store
+            .symbol_by_id(id(&store, file, "work"))
+            .unwrap()
+            .unwrap();
+        let start = id(&store, lib, "start");
+        let callers =
+            pixel_graph::mvp_adapter::rust_via::indirect_callers(&root, &store, &symbol).unwrap();
+        let actual: Vec<_> = callers
+            .iter()
+            .map(|(edge, label)| {
+                assert_eq!(
+                    (edge.src_id, edge.dst_id, edge.site_line),
+                    (start, symbol.id, 3)
+                );
+                assert_eq!(
+                    (edge.kind, edge.tier, edge.site_byte),
+                    (EdgeKind::Calls, Tier::Probable, None)
+                );
+                label.as_str()
+            })
+            .collect();
+        assert_eq!(actual, via.into_iter().collect::<Vec<_>>(), "{file}");
+        let direct = store.edges_to(symbol.id, Some(EdgeKind::Calls)).unwrap();
+        assert_eq!(direct.len(), usize::from(exact));
+        if exact {
+            assert_eq!((direct[0].src_id, direct[0].tier), (start, Tier::Exact));
+        } else {
+            let plan = pixel_graph::rename::plan(&store, &root, &symbol, "perform").unwrap();
+            assert!(!plan.files.contains_key(lib));
+        }
+    };
+    check(first, Some("crate root src/lib.rs"), false);
+    check(second, Some("crate root src/main.rs"), false);
+    fs::write(root.join(main), "fn main() {}").unwrap();
+    // Caller and target hashes still match. The separate root is stale.
+    check(second, None, false);
+    update_file(&root, &db, main).unwrap();
+    check(first, None, true);
+    check(second, None, false);
+    fs::write(root.join(main), MAIN).unwrap();
+    update_file(&root, &db, main).unwrap();
+    check(second, Some("crate root src/main.rs"), false);
+    // Missing a decision in one root is not a pair of proven alternatives.
+    fs::write(root.join(second), "pub fn other() -> u8 { 22 }").unwrap();
+    update_file(&root, &db, second).unwrap();
+    check(first, None, false);
+    fs::write(root.join(second), TARGET).unwrap();
+    update_file(&root, &db, second).unwrap();
+    check(first, Some("crate root src/lib.rs"), false);
+    fs::write(root.join(lib), LIB.replace("work()", "11")).unwrap();
+    update_file(&root, &db, lib).unwrap();
+    check(first, None, false);
+    check(second, None, false);
+}
