@@ -1603,6 +1603,24 @@ impl Index<'_> {
         if !self.is_type(ty) {
             return None;
         }
+        // Rust Reference, "Enumerations" and "Call expressions". A
+        // tuple variant constructs its enum even if an associated function
+        // has the same name. A unit value could call through Deref. An
+        // unwrap on the resulting enum can return a different type.
+        if matches!(
+            self.files[file].item_kind(item),
+            Some(ItemKind::Enum { .. })
+        ) {
+            match self.variant(file, item, method).alone(true) {
+                Res::Found(Def::Variant(f, v)) => {
+                    let variant = self.files[f].facts.variants.get(v as usize)?;
+                    return (variant.tuple && projection == Projection::Direct)
+                        .then_some((ty, true));
+                }
+                Res::Absent => {}
+                _ => return None,
+            }
+        }
         let found = self.candidates(pos, ty, method, false, &Args::Unknown);
         if found.macro_made || found.overridden || found.unsure {
             return None;

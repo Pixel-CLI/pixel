@@ -1910,3 +1910,53 @@ fn c10_rust_bare_module_limit_never_selects_only_the_first_roots() {
     files.push(("root0/api.rs", "pub fn work() {}"));
     assert_eq!(calls(&files), [edge("run", "api::work", None)]);
 }
+
+#[test]
+fn tuple_variant_receivers_require_a_direct_unconditional_constructor() {
+    // Choice::Pick(2) constructs the variant even with a function named Pick.
+    // A unit variant can instead dereference to a function returning Other.
+    for (variant, extra, expr, proven) in [
+        ("Pick(u8)", "", "Choice::Pick(2)", true),
+        (
+            "Pick(u8)",
+            "fn Pick(_:u8) -> Other { Other }",
+            "Choice::Pick(2)",
+            true,
+        ),
+        (
+            "Pick(u8)",
+            "fn unwrap(self) -> Other { Other }",
+            "Choice::Pick(2).unwrap()",
+            false,
+        ),
+        (
+            "#[cfg(on)] Pick(u8), Unit",
+            "fn Pick(_:u8) -> Other { Other }",
+            "Choice::Pick(2)",
+            false,
+        ),
+        ("Pick", "", "Choice::Pick(2)", false),
+        ("Pick { value:u8 }", "", "Choice::Pick(2)", false),
+    ] {
+        let src = format!(
+            "enum Choice {{ {variant} }}
+struct Other;
+impl Choice {{ fn score(&self) -> u8 {{ 11 }} {extra} }}
+impl Other {{ fn score(&self) -> u8 {{ 22 }} }}
+fn run() -> u8 {{ {expr}.score() }}"
+        );
+        let scores: Vec<_> = calls(&[("Cargo.toml", APP), ("src/lib.rs", &src)])
+            .into_iter()
+            .filter(|(_, name, _)| name.ends_with(".score"))
+            .collect();
+        assert_eq!(
+            scores,
+            [edge(
+                "run",
+                &format!("{expr}.score"),
+                proven.then_some("src/lib.rs#Choice::score#method")
+            )],
+            "{src}"
+        );
+    }
+}
