@@ -2438,3 +2438,102 @@ pub fn start() -> u8 { work() }";
     check(first, None, false);
     check(second, None, false);
 }
+
+#[test]
+fn tuple_variant_calls_refresh_on_constructor_shape_and_import_changes() {
+    const LIB: &str = "pub mod left; pub mod right;
+use left::Choice;
+pub fn run() -> u8 {
+    let pick = Choice::Pick(2);
+    pick.score() + Choice::Pick(3).score()
+}";
+    const TARGET: &str = "pub enum Choice { Pick(u8) }
+impl Choice { pub fn score(&self) -> u8 { 11 } }";
+    let (_dir, root, db) = built(RustSource::Mvp);
+    let lib = "src/lib.rs";
+    let left = "src/left.rs";
+    let right = "src/right.rs";
+    fs::write(root.join(lib), LIB).unwrap();
+    fs::write(root.join(left), TARGET).unwrap();
+    fs::write(root.join(right), TARGET.replace("11", "22")).unwrap();
+    build_graph_from(&root, &db, RustSource::Mvp).unwrap();
+    let check = |expected| {
+        let store = GraphStore::open(&db).unwrap();
+        let caller = id(&store, lib, "run");
+        for file in [left, right] {
+            let score = store
+                .symbol_by_id(id(&store, file, "Choice::score"))
+                .unwrap()
+                .unwrap();
+            let hits = store.edges_to(score.id, Some(EdgeKind::Calls)).unwrap();
+            let plan = pixel_graph::rename::plan(&store, &root, &score, "points").unwrap();
+            let edits = plan
+                .files
+                .get(lib)
+                .into_iter()
+                .flatten()
+                .map(|edit| edit.line)
+                .collect::<Vec<_>>();
+            if expected == Some(file) {
+                assert_eq!(hits.len(), 2, "{file}");
+                for hit in hits {
+                    assert_eq!(
+                        (hit.src_id, hit.site_line, hit.tier),
+                        (caller, 5, Tier::Exact)
+                    );
+                }
+                assert_eq!(edits, [5, 5]);
+            } else {
+                assert!(hits.is_empty(), "{file}");
+                assert!(edits.is_empty());
+            }
+        }
+    };
+    check(Some(left));
+    let change = |file, content: &str, expected| {
+        fs::write(root.join(file), content).unwrap();
+        update_file(&root, &db, file).unwrap();
+        check(expected);
+    };
+    change(left, &TARGET.replace("Pick(u8)", "Pick"), None);
+    change(left, TARGET, Some(left));
+    change(
+        lib,
+        &LIB.replace("left::Choice", "right::Choice"),
+        Some(right),
+    );
+    change(
+        lib,
+        &LIB.replace("use left::Choice;", "use left::Choice; use right::Choice;"),
+        None,
+    );
+    change(lib, LIB, Some(left));
+
+    // An unexpanded macro could add an earlier method. The same two
+    // calls now give a single probable caller line and no rename edits.
+    change(lib, &format!("{LIB}\ngenerate!();"), None);
+    {
+        let store = GraphStore::open(&db).unwrap();
+        let caller = id(&store, lib, "run");
+        for file in [left, right] {
+            let score = store
+                .symbol_by_id(id(&store, file, "Choice::score"))
+                .unwrap()
+                .unwrap();
+            let via = pixel_graph::mvp_adapter::rust_via::indirect_callers(&root, &store, &score)
+                .unwrap();
+            if file == left {
+                assert_eq!(via.len(), 1);
+                let (edge, label) = &via[0];
+                assert_eq!(
+                    (edge.src_id, edge.dst_id, edge.site_line, edge.tier),
+                    (caller, score.id, 5, Tier::Probable)
+                );
+                assert_eq!(label, "unexpanded macro");
+            } else {
+                assert!(via.is_empty());
+            }
+        }
+    }
+    change(lib, LIB, Some(left));
+}

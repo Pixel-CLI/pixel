@@ -990,6 +990,9 @@ impl<'a> Walker<'a> {
         let (def, uid) = self.def(SymbolKind::Variant, &format!("{enum_name}::{name}"), node);
         let cfg = self.cfg_now();
         self.facts.variants.push(Variant {
+            tuple: node
+                .child_by_field_name("body")
+                .is_some_and(|body| body.kind() == "ordered_field_declaration_list"),
             item,
             name,
             uid,

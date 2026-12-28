@@ -997,6 +997,11 @@ envelope talks to the daemon socket directly.
   resolves the next type in its declaring module. An unknown field,
   intermediate smart pointer or non-field operation ends the lookup.
   Above 32 fields the receiver is unknown.
+  Rust rule version 23 and graph extractor 75 distinguish tuple variants
+  from unit and record variants. A direct tuple constructor supplies the
+  enum type for method lookup. A conditional variant must be present
+  whenever the caller is compiled. Unwrapping its result can change the
+  type, so the constructor rule stops there.
   The graph still uses its fallback when there is no `Cargo.toml` at
   the root, the root is not the top level of a Git worktree, or Git
   tracks `.pixel/`. It keeps this resolver's Rust edges

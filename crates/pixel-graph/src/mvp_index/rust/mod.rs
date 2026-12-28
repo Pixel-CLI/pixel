@@ -162,7 +162,7 @@ use crate::mvp_index::codec;
 use crate::mvp_index::lang::{Extraction, Rules, World};
 
 /// Bumped by any change to the grammar or these rules.
-pub const VERSION: u32 = 22;
+pub const VERSION: u32 = 23;
 
 pub struct Rust;
 
@@ -585,6 +585,8 @@ impl ModPath {
 /// A variant of the enum at `item`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Variant {
+    /// Only tuple variants introduce a function constructor.
+    pub tuple: bool,
     pub item: u32,
     pub name: String,
     pub uid: String,
@@ -1233,6 +1235,7 @@ impl Facts {
                 variant.name.clone(),
                 variant.uid.clone(),
                 conjuncts(&variant.cfg),
+                flag(variant.tuple),
             ]);
         }
         for assoc in &self.assocs {
@@ -1460,6 +1463,7 @@ fn decode_item(record: &[String]) -> Option<Item> {
 fn decode_variant(record: &[String]) -> Option<Variant> {
     let field = |i: usize| record.get(i).map(String::as_str);
     Some(Variant {
+        tuple: field(5) == Some("1"),
         item: number(field(1)?)?,
         name: field(2)?.to_owned(),
         uid: field(3)?.to_owned(),
@@ -1964,6 +1968,7 @@ mod contract_tests {
                 },
             ],
             variants: vec![Variant {
+                tuple: true,
                 cfg: vec!["feature=\"x\"".to_owned()],
                 item: 0,
                 name: "V".to_owned(),
