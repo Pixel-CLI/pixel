@@ -1278,13 +1278,15 @@ impl Index<'_> {
         }
     }
 
-    /// An item macro can add an impl, but cannot beat an inherent method
-    /// at the very first receiver step. Require the same impl block, so
+    /// Rust Reference, "Method-call expressions": even a blanket impl
+    /// cannot beat an inherent method at the very first receiver step.
+    /// Require the same impl block, so
     /// its type arguments and bounds necessarily apply at the call site.
     /// No dereference or reborrow is safe here: a generated trait method
     /// could then take an earlier step.
     fn first_in_impl(&self, pos: Pos, receiver: &Receiver, name: &str) -> Option<Def> {
         let first = match receiver {
+            Receiver::SelfValue => SelfKind::Value,
             Receiver::MutSelf => SelfKind::RefMut,
             Receiver::RefSelf => SelfKind::Ref,
             _ => return None,
@@ -1311,7 +1313,13 @@ impl Index<'_> {
         let &[target] = source.assocs_named(owner, name) else {
             return None;
         };
-        if self.self_kind(pos.file, target) != first || !self.assoc(pos.file, target).cfg.is_empty()
+        // The impl's guards necessarily apply to the caller too. An
+        // additional guard on the method could leave only a trait method.
+        if self.self_kind(pos.file, target) != first
+            || !cfg::carried_by(
+                &self.assoc(pos.file, target).cfg,
+                &scopes[owner as usize].cfg,
+            )
         {
             return None;
         }
@@ -1334,12 +1342,13 @@ impl Index<'_> {
 
     /// A method call: the receiver's type, then its method.
     pub fn method_call(&self, pos: Pos, receiver: &Receiver, name: &str) -> Res {
+        if let Some(target) = self.first_in_impl(pos, receiver, name) {
+            return Res::Found(target);
+        }
         // An impl a macro writes may take the call (D23): an inherent
         // method of the receiver's type, a trait's, or one on `dyn Tr`.
         if self.macro_probe(pos) {
-            return self
-                .first_in_impl(pos, receiver, name)
-                .map_or(Res::Unknown, Res::Found);
+            return Res::Unknown;
         }
         match self.receiver_type(pos, receiver) {
             Some(Recv::Type { ty, pointer, args }) => {

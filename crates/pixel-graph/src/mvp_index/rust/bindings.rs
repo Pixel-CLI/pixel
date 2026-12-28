@@ -354,7 +354,8 @@ fn self_receiver(w: &Walker, call: Node) -> Receiver {
         None => match function.map(|f| w.self_kind(f)) {
             Some(SelfKind::RefMut) => Receiver::MutSelf,
             Some(SelfKind::Ref) => Receiver::RefSelf,
-            _ => Receiver::SelfValue,
+            Some(SelfKind::Value) => Receiver::SelfValue,
+            _ => Receiver::Unknown,
         },
     }
 }

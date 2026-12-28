@@ -847,3 +847,55 @@ pub fn caller() {
         "{error}"
     );
 }
+
+#[test]
+fn an_owned_self_call_follows_the_impl_guard_across_saves_and_rename() {
+    const SOURCE: &str = "pub mod util;
+use util::Extra;
+pub struct Parser;
+#[cfg(test)]
+impl Parser {
+    fn view(self) {}
+    fn inspect(self) { self.view(); }
+}
+";
+    const COMPETITOR: &str = "macro_rules! add { () => {
+    pub trait Extra { fn view(self); }
+    impl<T> Extra for T { fn view(self) {} }
+} }
+add!();
+";
+    let (_dir, root, db) = built(RustSource::Mvp);
+    let optional = SOURCE
+        .replace("#[cfg(test)]\nimpl", "impl")
+        .replace("fn view", "#[cfg(test)]\n    fn view");
+    saves_store_what_a_full_build_stores(
+        &root,
+        &db,
+        &[
+            ("src/lib.rs", Some(SOURCE)),
+            ("src/util.rs", Some(COMPETITOR)),
+            ("src/lib.rs", Some(&optional)),
+        ],
+    );
+    // Outside tests only the generated trait remains.
+    assert_eq!(unresolved_named(&db, "view"), ["src/lib.rs view 7 .self"]);
+    saves_store_what_a_full_build_stores(&root, &db, &[("src/lib.rs", Some(SOURCE))]);
+    let store = GraphStore::open(&db).unwrap();
+    let caller = id(&store, "src/lib.rs", "Parser::inspect");
+    let target = id(&store, "src/lib.rs", "Parser::view");
+    let calls = store.edges_from(caller, Some(EdgeKind::Calls)).unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].dst_id, target);
+    assert_eq!(calls[0].tier, Tier::Exact);
+    assert_eq!(calls[0].site_line, 7);
+    assert!(unresolved_named(&db, "view").is_empty());
+    let sym = store.symbol_by_id(target).unwrap().unwrap();
+    let plan = pixel_graph::rename::plan(&store, &root, &sym, "render").unwrap();
+    assert_eq!(plan.files.len(), 1);
+    let mut edited = SOURCE.to_owned();
+    for edit in plan.files["src/lib.rs"].iter().rev() {
+        edited.replace_range(edit.start_byte..edit.end_byte, "render");
+    }
+    assert_eq!(edited, SOURCE.replace("view", "render"));
+}
