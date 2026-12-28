@@ -145,6 +145,24 @@ pub(crate) fn callback_name_visible(src: &[u8], node: Node, name: &str, paramete
     bindings::local_until(&Walker::new(src), node, name, parameter).is_none()
 }
 
+/// Keep the same first receiver step on both sides of a method query.
+pub(crate) fn same_receiver(src: &[u8], caller: Node, target: Node) -> bool {
+    let walker = Walker::new(src);
+    let kind = walker.self_kind(caller);
+    matches!(kind, SelfKind::Value | SelfKind::Ref | SelfKind::RefMut)
+        && kind == walker.self_kind(target)
+}
+
+/// Reuse extraction's interpretation of the attributes on this item or
+/// expression. A caller query must not guess a build target.
+pub(crate) fn item_guards(src: &[u8], node: Node) -> Vec<String> {
+    let walker = Walker::new(src);
+    attribute_items(node)
+        .into_iter()
+        .flat_map(|a| walker.conjuncts(a))
+        .collect()
+}
+
 /// The innermost binding, including patterns which shadow a guard.
 pub(crate) fn binding_origin<'a>(src: &[u8], node: Node<'a>) -> Option<Node<'a>> {
     bindings::local_until(&Walker::new(src), node, &text(src, node), false)
