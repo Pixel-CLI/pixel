@@ -24,12 +24,13 @@ use crate::rows;
 /// 9: no `words`, `postings` or `documents`: nothing read them, and every
 ///    publish rebuilt all three.
 /// 10: possible call targets separate from resolved edges.
-pub const SCHEMA_VERSION: i64 = 10;
+/// 11: keep the crate root that justifies each possible call.
+pub const SCHEMA_VERSION: i64 = 11;
 
 /// The version of the full check of [`shape`], named in every stamp
 /// (`checked`): bumped whenever the check gets stricter, so that no build
 /// trusts a stamp a laxer check recorded.
-pub const CHECK_VERSION: u32 = 3;
+pub const CHECK_VERSION: u32 = 4;
 
 /// `PRAGMA application_id`: "PXMV". A SQLite file without it is not ours.
 pub const APPLICATION_ID: i64 = 0x5058_4d56;
@@ -82,7 +83,8 @@ CREATE TABLE call_hints (
   dst INTEGER NOT NULL,
   src INTEGER NOT NULL,
   line INTEGER NOT NULL,
-  PRIMARY KEY (dst, src, line)
+  entry TEXT NOT NULL,
+  PRIMARY KEY (dst, src, line, entry)
 ) WITHOUT ROWID;
 CREATE TABLE meta (
   key TEXT PRIMARY KEY,

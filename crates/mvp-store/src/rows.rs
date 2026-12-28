@@ -271,12 +271,13 @@ pub(crate) fn unreadable(conn: &Connection) -> rusqlite::Result<Option<String>> 
             _ => return Ok(Some(format!("symbols row {}", shown(row.get_ref(0)?)))),
         };
     }
-    let mut stmt = conn.prepare("SELECT dst, src, line FROM call_hints")?;
+    let mut stmt = conn.prepare("SELECT dst, src, line, entry FROM call_hints")?;
     let mut rows = stmt.query([])?;
     while let Some(row) = rows.next()? {
         if !matches!(row.get_ref(0)?, ValueRef::Integer(id) if ids.contains(&id))
             || !matches!(row.get_ref(1)?, ValueRef::Integer(id) if ids.contains(&id))
             || !line(row, 2)?
+            || !text(row, 3)?.is_some_and(|p| p.is_empty() || paths.contains(p))
         {
             return Ok(Some("call_hints row".to_owned()));
         }

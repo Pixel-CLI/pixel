@@ -177,7 +177,12 @@ pub fn resolve(
             })
             .collect();
         if let Some(out) = hints {
-            // An optional probe must never change a proven answer, even on panic.
+            // Optional probes must never change a proven answer, even on panic.
+            if let Ok(found) =
+                std::panic::catch_unwind(AssertUnwindSafe(|| entry_hints(&index, &proven)))
+            {
+                out.extend(found);
+            }
             if let Ok(found) =
                 std::panic::catch_unwind(AssertUnwindSafe(|| macro_hints(index, blocked)))
             {
@@ -187,6 +192,59 @@ pub fn resolve(
         proven
     }))
     .unwrap_or_else(|_| vec![None; world.edges.len()])
+}
+
+/// Rust Reference, "Modules". A source file may be the root of one crate
+/// and a child of another. Keep a witness for each destination only if
+/// every instance resolves the call, with at least two distinct answers.
+fn entry_hints(index: &Index<'_>, proven: &[Option<usize>]) -> Vec<mvp_model::CallHint> {
+    let shared: HashSet<_> = index
+        .tree
+        .at
+        .iter()
+        .filter(|(_, instances)| instances.len() > 1)
+        .map(|(&(file, _), _)| index.files[file].path)
+        .collect();
+    let mut hints = Vec::new();
+    if shared.is_empty() {
+        return hints;
+    }
+    for (edge, answer) in index.world.edges.iter().zip(proven) {
+        if edge.kind != EdgeKind::Call || answer.is_some() {
+            continue;
+        }
+        let Some(&src) = index.symbols.get(edge.src.as_str()) else {
+            continue;
+        };
+        if !shared.contains(index.world.symbols[src].file.as_str()) {
+            continue;
+        }
+        let Some(choices) = index.decisions(edge) else {
+            continue;
+        };
+        let witnesses = choices
+            .map(|(module, dst)| {
+                let target = &index.world.symbols[dst?];
+                if !matches!(target.kind, SymbolKind::Function | SymbolKind::Method) {
+                    return None;
+                }
+                let krate = index.tree.modules[module].krate?;
+                let root = index.tree.crates[krate].root;
+                let path = index.files[index.tree.modules[root].file].path;
+                Some((&target.uid, path))
+            })
+            .collect::<Option<Vec<_>>>();
+        let Some(rows) = witnesses else { continue };
+        if rows.windows(2).any(|w| w[0].0 != w[1].0) {
+            hints.extend(rows.into_iter().map(|(dst, entry)| mvp_model::CallHint {
+                src: edge.src.clone(),
+                dst: dst.clone(),
+                line: edge.line,
+                entry: Some(entry.to_owned()),
+            }));
+        }
+    }
+    hints
 }
 
 /// Rust Reference, "Method-call expressions" and "Derive macros". Item
@@ -213,6 +271,7 @@ fn macro_hints(index: Index<'_>, blocked: Vec<&Edge>) -> Vec<mvp_model::CallHint
                 src: edge.src.clone(),
                 dst: index.world.symbols[dst].uid.clone(),
                 line: edge.line,
+                entry: None,
             });
         }
     }
@@ -846,37 +905,44 @@ impl<'w> Index<'w> {
 
     /// The target of one site, or `None` when the rules cannot prove one.
     pub fn decide(&self, edge: &Edge) -> Option<usize> {
+        let mut choices = self.decisions(edge)?;
+        let first = choices.next()?.1?;
+        choices.all(|(_, dst)| dst == Some(first)).then_some(first)
+    }
+
+    fn decisions(&self, edge: &Edge) -> Option<impl Iterator<Item = (ModId, Option<usize>)>> {
         let src = *self.symbols.get(edge.src.as_str())?;
         let file = *self.by_path.get(self.world.symbols[src].file.as_str())?;
         let context = Context::decode(&edge.context)?;
         if context.scope as usize >= self.files[file].facts.scopes.len() {
             return None;
         }
-        let mut answer = None;
-        for &module in self.instances(file, context.scope) {
-            let pos = Pos {
-                file,
-                scope: context.scope,
-                module,
-            };
-            // The site's own conjuncts and its module's: a site in code no
-            // configuration compiles is never resolved.
-            let chain = &self.tree.modules[module].cfg;
-            let caller = if chain.is_empty() {
-                context.cfg.clone()
-            } else {
-                cfg::union(&context.cfg, chain)
-            };
-            if cfg::is_false(&caller) {
-                return None;
-            }
-            let found = self.as_caller(caller, || self.decide_in(pos, &context.form, edge.kind))?;
-            if answer.is_some_and(|a| a != found) {
-                return None;
-            }
-            answer = Some(found);
-        }
-        answer
+        Some(
+            self.instances(file, context.scope)
+                .iter()
+                .copied()
+                .map(move |module| {
+                    let pos = Pos {
+                        file,
+                        scope: context.scope,
+                        module,
+                    };
+                    // The site's own conjuncts and its module's: a site in code no
+                    // configuration compiles is never resolved.
+                    let chain = &self.tree.modules[module].cfg;
+                    let caller = if chain.is_empty() {
+                        context.cfg.clone()
+                    } else {
+                        cfg::union(&context.cfg, chain)
+                    };
+                    let found = if cfg::is_false(&caller) {
+                        None
+                    } else {
+                        self.as_caller(caller, || self.decide_in(pos, &context.form, edge.kind))
+                    };
+                    (module, found)
+                }),
+        )
     }
 
     fn decide_in(&self, pos: Pos, form: &Form, kind: EdgeKind) -> Option<usize> {

@@ -39,14 +39,14 @@ pub fn indirect_callers(
         hits.extend(via_callback(root, store, target)?);
     } else {
         hits.extend(dispatch::callers(root, store, target)?);
-        add_macro_hints(root, store, target, &mut hits)?;
     }
+    add_index_hints(root, store, target, &mut hits)?;
     Ok(hits)
 }
 
 /// The companion index is optional. Only join a snapshot of the generation
 /// used by this graph. A concurrent refresh may already have published another.
-fn add_macro_hints(
+fn add_index_hints(
     root: &Path,
     store: &GraphStore,
     target: &SymbolRow,
@@ -93,7 +93,28 @@ fn add_macro_hints(
         .iter()
         .map(|(edge, _)| (edge.src_id, edge.site_line))
         .collect();
-    for (src, site_line) in callers {
+    let mut fresh = HashSet::default();
+    for mvp_model::CallHint {
+        src,
+        line: site_line,
+        entry,
+        ..
+    } in callers
+    {
+        let via = if let Some(entry) = entry {
+            if !fresh.contains(&entry) {
+                let Some(file) = store.file_by_path(&entry)? else {
+                    continue;
+                };
+                if super::indexed_source(root, &file).is_none() {
+                    continue;
+                }
+                fresh.insert(entry.clone());
+            }
+            format!("crate root {}", entry.escape_debug())
+        } else {
+            "unexpanded macro".to_owned()
+        };
         let path = super::uid_file(&src);
         if !mapped.contains_key(&path) {
             let Some(file) = store.file_by_path(&path)? else {
@@ -121,7 +142,7 @@ fn add_macro_hints(
                 receiver: None,
                 callee: Some(target.name.clone()),
             },
-            "unexpanded macro".to_owned(),
+            via,
         ));
     }
     Ok(())
