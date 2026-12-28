@@ -11,6 +11,7 @@ mod audit_prompt;
 mod brief_feedback_cli;
 mod brief_metrics_cli;
 mod bundled_brief_cli;
+mod classifier_http;
 mod classify_cli;
 mod classify_eval_cli;
 mod completions_cli;
