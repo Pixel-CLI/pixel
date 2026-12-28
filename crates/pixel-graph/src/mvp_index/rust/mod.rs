@@ -162,7 +162,7 @@ use crate::mvp_index::codec;
 use crate::mvp_index::lang::{Extraction, Rules, World};
 
 /// Bumped by any change to the grammar or these rules.
-pub const VERSION: u32 = 17;
+pub const VERSION: u32 = 18;
 
 pub struct Rust;
 
@@ -260,6 +260,15 @@ pub enum Form {
     Use { path: Vec<String>, leaf: Leaf },
 }
 
+/// How a constructor's return value reaches a receiver. A trait method
+/// named `map_err` on Option can return an entirely different success type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Projection {
+    Direct,
+    Unwrapped,
+    MapErr,
+}
+
 /// What the code states about the value a method is called on (v1's
 /// receiver typing, `extract.rs:1459-1636`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -273,14 +282,14 @@ pub enum Receiver {
     /// A local or parameter whose binding states its type.
     Type(TypeRef),
     /// `T::f(…)`, as the receiver or the value of the local's `let`: the
-    /// type when the function returns `Self` or `T`; when `unwrapped`
+    /// type when the function returns `Self` or `T`. When unwrapped
     /// (`T::f(…)?`, `T::f(…).unwrap()`, `T::f(…).expect(…)`), when it
     /// returns std's `Result` or `Option` of `Self` or `T`.
     Ctor {
         scope: u32,
         path: Vec<String>,
         method: String,
-        unwrapped: bool,
+        projection: Projection,
     },
     /// `T { … }`, as the receiver or the value of the local's `let`.
     Literal { scope: u32, path: Vec<String> },
@@ -822,13 +831,18 @@ impl Receiver {
                 scope,
                 path,
                 method,
-                unwrapped,
+                projection,
             } => vec![
                 "ctor".to_owned(),
                 scope.to_string(),
                 join(path),
                 method.clone(),
-                if *unwrapped { "?" } else { "" }.to_owned(),
+                match projection {
+                    Projection::Direct => "",
+                    Projection::Unwrapped => "?",
+                    Projection::MapErr => "map_err?",
+                }
+                .to_owned(),
             ],
             Receiver::Literal { scope, path } => {
                 vec!["literal".to_owned(), scope.to_string(), join(path)]
@@ -850,9 +864,10 @@ impl Receiver {
                 scope: number(field(1)?)?,
                 path: split(field(2)?),
                 method: field(3)?.to_owned(),
-                unwrapped: match field(4)? {
-                    "?" => true,
-                    "" => false,
+                projection: match field(4)? {
+                    "?" => Projection::Unwrapped,
+                    "" => Projection::Direct,
+                    "map_err?" => Projection::MapErr,
                     _ => return None,
                 },
             },
@@ -1800,7 +1815,7 @@ mod contract_tests {
                         scope: 1,
                         path: vec!["Self".to_owned()],
                         method: "new".to_owned(),
-                        unwrapped: true,
+                        projection: Projection::Unwrapped,
                     },
                 },
             },

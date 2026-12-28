@@ -254,7 +254,8 @@ pub const EXTRACTOR_VERSION_KEY: &str = "extractor_version";
 /// 67: resolve Rust self calls guarded by one of two opposite cfg options and keep guarded self call offsets (#1349).
 /// 68: keep Rust method hints separate from proven calls in the companion index (#1349).
 /// 69: include Rust methods that an external derive could shadow in probable caller hints (#1349).
-pub const EXTRACTOR_VERSION: &str = "69";
+/// 70: carry the Result-only map_err projection through Rust constructor lookup (#1349).
+pub const EXTRACTOR_VERSION: &str = "70";
 
 /// A full build alone chooses the Rust resolver. The unavailable marker
 /// cannot distinguish a missing Cargo.toml from a failed index refresh

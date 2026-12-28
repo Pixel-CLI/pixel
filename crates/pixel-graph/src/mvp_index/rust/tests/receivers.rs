@@ -8,7 +8,7 @@
 //! (decision 1), and a constructor as such, so resolution can check that it
 //! returns `Self`.
 
-use super::super::{Form, Layer, Receiver, TypeRef};
+use super::super::{Form, Layer, Projection, Receiver, TypeRef};
 use super::*;
 
 /// The receiver of every call to `callee`, by line.
@@ -45,20 +45,20 @@ fn typed(scope: u32, paths: &[&str]) -> Receiver {
 }
 
 fn ctor(scope: u32, path: &str, method: &str) -> Receiver {
-    call(scope, path, method, false)
+    call(scope, path, method, Projection::Direct)
 }
 
 /// What `?`, `.unwrap()` or `.expect(…)` takes out of `path::method(…)`.
 fn unwrapped(scope: u32, path: &str, method: &str) -> Receiver {
-    call(scope, path, method, true)
+    call(scope, path, method, Projection::Unwrapped)
 }
 
-fn call(scope: u32, path: &str, method: &str, unwrapped: bool) -> Receiver {
+fn call(scope: u32, path: &str, method: &str, projection: Projection) -> Receiver {
     Receiver::Ctor {
         scope,
         path: path.split("::").map(str::to_owned).collect(),
         method: method.to_owned(),
-        unwrapped,
+        projection,
     }
 }
 
