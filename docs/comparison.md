@@ -102,18 +102,6 @@ pixel's own directories, against `pixel list-areas` at 2 392 tokens for 24 %. It
 wins 3 of 4 repos. (Its "~250 tokens" headline holds on small repos only — 2.5–3.1k
 on the larger two.) ([measurement](bench/vs-landscape.md#repo-map--stacklit-vs-pixel-4-repos))
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="bench/charts/context-tax-dark.svg">
-  <img alt="Always-on context cost: GitNexus 19700 tokens, pixel 4160, semble 980, stacklit 420." src="bench/charts/context-tax-light.svg">
-</picture>
-
-**Context cost: pixel is the lightest only against GitNexus.** ~4 160 always-on
-tokens vs GitNexus' ~19 700 is a 4.7× win — but semble costs ~980 and stacklit
-~420. pixel is 4× and 10× *heavier* than those two. The shape differs (theirs is
-MCP schemas you can unregister; pixel's is doctrine that makes a schema-free CLI
-usable), but the number is the number.
-([measurement](bench/vs-landscape.md#context-tax--what-each-costs-before-answering-anything))
-
 **Ruby.** GitNexus finds callers pixel misses (recall 1.00 vs 0.90, 0.68 vs
 0.56). pixel's graph does not model call sites at the **top level of Ruby script
 files** (`appraisal/*.rb`, `db/seeds/*.rb`) — no enclosing symbol to attach the
@@ -150,10 +138,8 @@ not been re-measured since. History is built only when a history command runs.
 
 ## Running them together
 
-Nothing here requires an exclusive choice, and the combinations that make sense
-are obvious from the table: **semble for search, pixel for graph, history and
-git ops** costs ~5 100 always-on tokens and beats either alone on its own axis.
-Adding stacklit's map is another ~420.
+You can use semble for search and Pixel for graph queries, history and Git operations.
+The total context depends on the guidance and results the host loads.
 
 One installer caveat: **`pixel setup` deletes GitNexus' generated section**
 from `CLAUDE.md` and `AGENTS.md` (the `# GitNexus — Code Intelligence` block and

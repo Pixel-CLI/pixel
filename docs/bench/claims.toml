@@ -153,16 +153,3 @@ measured = "2026-09-27"
 command = "python3 scripts/bench/bench-vs/bench-retrieval.py (semble installed; WarpGrep needs a Morph API key)"
 live = true
 tracking = "#1770"
-
-[[claim]]
-id = "benchmarks-context-cost-0.4.0-prompt"
-doc = "website/content/benchmarks.md"
-anchor = "| Context cost on every turn (Pixel: the agent prompt 0.4.0 installed) | **~4,160 estimated tokens** | ~19,700 tokens |"
-version_text = "the agent prompt 0.4.0 installed"
-protocol = "docs/bench/vs-gitnexus.md"
-binary_version = "0.4.0"
-commit = "5c9b4ad"
-measured = "2026-09-21"
-command = "python3 scripts/bench/bench-vs/mcp-schema-size.py (the 0.4.0 prompt; later releases ship a skill instead)"
-live = true
-tracking = "#1770"

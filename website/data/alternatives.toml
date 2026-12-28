@@ -40,7 +40,7 @@
 #                  history (Git history), licence (an SPDX-style name, the one
 #                  trait a design entry may spell with digits)
 #   [[tool.row]]   label, pixel, other; win = "pixel" or "other" marks the cell;
-#                  matrix = "callers" or "context" also shows the row in the
+#                  matrix = "callers" also shows the row in the
 #                  matrix, where a matrix tool without it reads "Not measured";
 #                  page = true keeps a row off the home card; page_other
 #                  replaces `other` on the page when the card quotes a figure
@@ -73,7 +73,7 @@ pitch = "A code graph for agents, served as 17 MCP tools."
 about = "A code graph for coding agents, served as MCP tools, with Cypher queries over the graph."
 measure = "head-to-head"
 bench = "against-gitnexus"
-answer = '''Both answer "who calls this" from a code graph, and on 29 blast-radius cases they find as many callers: 0.86 against 0.84, a tie at this sample size. Pixel answers faster, costs less context on every turn and adds Git history and guarded Git writes. GitNexus queries its graph in Cypher, traces taint and maps API routes, and finds more callers in Ruby.'''
+answer = '''Both answer "who calls this" from a code graph, and on 29 blast-radius cases they find as many callers: 0.86 against 0.84, a tie at this sample size. Pixel answers faster and adds Git history and guarded Git writes. GitNexus queries its graph in Cypher, traces taint and maps API routes, and finds more callers in Ruby.'''
 wins = "Cypher queries, taint analysis, API route maps, and callers in Ruby."
 more = "The 29 cases"
 checked = 2026-09-25
@@ -103,13 +103,6 @@ checked = 2026-09-25
   other = "11.0&nbsp;KB"
   win = "pixel"
   page = true
-
-  [[tool.row]]
-  label = "Context on every turn (Pixel 0.4.0)"
-  pixel = "~4,160&nbsp;tok"
-  other = "~19,700&nbsp;tok"
-  win = "pixel"
-  matrix = "context"
 
   [[tool.row]]
   label = "Cold index of Pixel's repository"
@@ -481,11 +474,11 @@ checked = 2026-09-26
 [[tool]]
 slug = "semble"
 name = "semble"
-about = "A search tool that finds code from a question in plain English, with a small context footprint."
+about = "A search tool that finds code from a question in plain English."
 measure = "head-to-head"
 bench = "where-a-specialist-wins"
-answer = '''For a question in plain English, semble has the right file in its top 10 for 100% of 45 queries, Pixel 0.6.0 for 96%; Pixel puts it first more often, 87% against 64%, and answers in 0.7 s against 1.6 s on average. semble costs less context on every turn. Pixel adds the call graph, blast radius, Git history and guarded Git writes. They combine: semble for search and Pixel for the rest cost about 5,100 tokens of context per turn, counting the prompt Pixel 0.4.0 installed.'''
-wins = "a top 10 that held the right file on every query, and a lighter context on every turn."
+answer = '''For a question in plain English, semble has the right file in its top 10 for 100% of 45 queries, Pixel 0.6.0 for 96%; Pixel puts it first more often, 87% against 64%, and answers in 0.7 s against 1.6 s on average. Pixel adds the call graph, blast radius, Git history and guarded Git writes.'''
+wins = "a top 10 that held the right file on every query."
 checked = 2026-09-27
 
   [[tool.row]]
@@ -505,12 +498,6 @@ checked = 2026-09-27
   pixel = "0.7&nbsp;s"
   other = "1.6&nbsp;s"
   win = "pixel"
-
-  [[tool.row]]
-  label = "Context on every turn (Pixel 0.4.0)"
-  pixel = "~4,160&nbsp;tok"
-  other = "~980&nbsp;tok"
-  win = "other"
 
   [[tool.row]]
   label = "Call graph, blast radius"
