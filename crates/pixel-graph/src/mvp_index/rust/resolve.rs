@@ -159,11 +159,27 @@ pub fn resolve(
 ) -> Vec<Option<usize>> {
     std::panic::catch_unwind(AssertUnwindSafe(|| {
         let index = Index::build(world);
-        let proven: Vec<_> = world.edges.iter().map(|edge| index.decide(edge)).collect();
+        let mut blocked = Vec::new();
+        let proven: Vec<_> = world
+            .edges
+            .iter()
+            .map(|edge| {
+                let answer = index.decide(edge);
+                let probe = index.method_probe.replace(MethodProbe::Strict);
+                if matches!(probe, MethodProbe::Withheld)
+                    && answer.is_none()
+                    && edge.kind == EdgeKind::Call
+                    && hints.is_some()
+                {
+                    blocked.push(edge);
+                }
+                answer
+            })
+            .collect();
         if let Some(out) = hints {
             // An optional probe must never change a proven answer, even on panic.
             if let Ok(found) =
-                std::panic::catch_unwind(AssertUnwindSafe(|| macro_hints(index, &proven)))
+                std::panic::catch_unwind(AssertUnwindSafe(|| macro_hints(index, blocked)))
             {
                 out.extend(found);
             }
@@ -173,20 +189,14 @@ pub fn resolve(
     .unwrap_or_else(|_| vec![None; world.edges.len()])
 }
 
-/// Rust Reference, "Method-call expressions" and "Macro expansion". An
-/// unexpanded item macro can add an earlier method. Once all strict decisions
-/// are fixed, let the same lookup try visible impls without the crate-wide
-/// veto. Keep local macro marks, visibility, receiver and ambiguity checks.
-fn macro_hints(mut index: Index<'_>, proven: &[Option<usize>]) -> Vec<mvp_model::CallHint> {
-    if index.macro_crates.is_empty() {
-        return Vec::new();
-    }
-    index.macro_crates.clear();
+/// Rust Reference, "Method-call expressions" and "Derive macros". Item
+/// macros and derives can introduce an earlier method. Retry only withheld
+/// calls after all strict decisions are fixed. Keep local macro marks,
+/// visibility, receiver and ambiguity checks.
+fn macro_hints(index: Index<'_>, blocked: Vec<&Edge>) -> Vec<mvp_model::CallHint> {
+    index.method_probe.set(MethodProbe::VisibleOnly);
     let mut hints = Vec::new();
-    for (edge, answer) in index.world.edges.iter().zip(proven) {
-        if answer.is_some() || edge.kind != EdgeKind::Call {
-            continue;
-        }
+    for edge in blocked {
         // The self-specific projection handles borrow order, conditional
         // definitions and trait overrides. Never bypass its exclusions.
         if edge
@@ -207,6 +217,15 @@ fn macro_hints(mut index: Index<'_>, proven: &[Option<usize>]) -> Vec<mvp_model:
         }
     }
     hints
+}
+
+/// During strict lookup, remember whether a macro blocked the current site.
+/// Only the separate hints pass may probe visible methods in that case.
+#[derive(Clone, Copy)]
+pub(super) enum MethodProbe {
+    Strict,
+    Withheld,
+    VisibleOnly,
 }
 
 /// Past this many nested steps (a `use` resolved through another, a glob
@@ -496,6 +515,7 @@ pub struct Index<'w> {
     /// where items go, or a derive or attribute macro of the workspace,
     /// counts in a crate compiled into them (D23).
     pub macro_crates: HashSet<Option<usize>>,
+    pub(super) method_probe: Cell<MethodProbe>,
     /// Whether a workspace trait is in scope where it was asked about, for
     /// a caller.
     pub in_scope: RefCell<HashMap<(TraitAt, u32), InScope>>,
@@ -658,6 +678,7 @@ impl<'w> Index<'w> {
             effective: HashMap::default(),
             aliased: HashSet::default(),
             macro_crates: HashSet::default(),
+            method_probe: Cell::new(MethodProbe::Strict),
             in_scope: RefCell::new(HashMap::default()),
             memo: RefCell::new(HashMap::default()),
             resolving: RefCell::new(HashSet::default()),

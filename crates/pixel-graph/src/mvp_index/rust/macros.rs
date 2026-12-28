@@ -93,7 +93,7 @@ use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use super::cfg;
 use super::modules::{Target, applies};
-use super::resolve::{Index, Ns, Pos, Res};
+use super::resolve::{Index, MethodProbe, Ns, Pos, Res};
 use super::types::unraw;
 use super::{DepKind, ItemKind, Leaf, MacroCall, ProcKind, UNREAD_NAME, Use, Vis};
 
@@ -442,11 +442,20 @@ impl Index<'_> {
             .collect()
     }
 
-    /// Whether the method probes of the code at `pos` are unresolved: a
-    /// macro counts in a crate its crate compiles (D23).
-    pub fn macro_probe(&self, pos: Pos) -> bool {
-        self.macro_crates
+    /// Workspace macros count across crates (D23). A dependency's derive
+    /// counts only on its own type, once the probe knows the receiver.
+    pub fn macro_probe(&self, pos: Pos, ty: Option<(usize, u32)>) -> bool {
+        if matches!(self.method_probe.get(), MethodProbe::VisibleOnly) {
+            return false;
+        }
+        let blocked = self
+            .macro_crates
             .contains(&self.tree.modules[pos.module].krate)
+            || ty.is_some_and(|ty| self.foreign_derive(ty));
+        if blocked {
+            self.method_probe.set(MethodProbe::Withheld);
+        }
+        blocked
     }
 
     /// Whether a type carries a derive that is not std's: a dependency's,

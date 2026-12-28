@@ -1991,3 +1991,62 @@ impl Jar { pub fn size(&self) -> u8 { 11 } }
             .is_empty()
     );
 }
+
+#[test]
+fn a_dependency_derive_can_supply_an_earlier_method_but_only_on_its_own_type() {
+    const SOURCE: &str = "#[derive(extra::Earlier)]
+struct Jar;
+impl Jar { fn size(&self) -> u8 { 11 } }
+fn pour(j: Jar) -> u8 { j.size() }
+#[derive(Debug)]
+struct Glass;
+impl Glass { fn size(&self) -> u8 { 33 } }
+fn sip(g: Glass) -> u8 { g.size() }
+trait Measure { fn size(&self); }
+fn unknown<T: Measure>(item: T) { item.size(); }
+";
+    let (_dir, root, db) = built(RustSource::Mvp);
+    let path = "src/lib.rs";
+    let plain = SOURCE.replace("extra::Earlier", "Debug");
+    fs::write(root.join(path), SOURCE).unwrap();
+    build_graph_from(&root, &db, RustSource::Mvp).unwrap();
+    let check = |derived: bool| {
+        let store = GraphStore::open(&db).unwrap();
+        for (name, caller, line) in [("Jar::size", "pour", 4), ("Glass::size", "sip", 8)] {
+            let target = store.symbol_by_id(id(&store, path, name)).unwrap().unwrap();
+            let direct = store.edges_to(target.id, Some(EdgeKind::Calls)).unwrap();
+            let hints =
+                pixel_graph::mvp_adapter::rust_via::indirect_callers(&root, &store, &target)
+                    .unwrap();
+            let src = id(&store, path, caller);
+            if derived && name == "Jar::size" {
+                assert!(direct.is_empty());
+                assert_eq!(hints.len(), 1);
+                let (edge, label) = &hints[0];
+                assert_eq!(
+                    (edge.src_id, edge.site_line, edge.tier),
+                    (src, line, Tier::Probable)
+                );
+                assert_eq!(label, "unexpanded macro");
+                let plan = pixel_graph::rename::plan(&store, &root, &target, "capacity").unwrap();
+                assert_eq!(
+                    plan.files[path].iter().map(|e| e.line).collect::<Vec<_>>(),
+                    [3]
+                );
+            } else {
+                assert!(hints.is_empty());
+                assert_eq!(direct.len(), 1);
+                assert_eq!(
+                    (direct[0].src_id, direct[0].site_line, direct[0].tier),
+                    (src, line, Tier::Exact)
+                );
+            }
+        }
+    };
+    check(true);
+    for (text, derived) in [(plain.as_str(), false), (SOURCE, true)] {
+        fs::write(root.join(path), text).unwrap();
+        update_file(&root, &db, path).unwrap();
+        check(derived);
+    }
+}
