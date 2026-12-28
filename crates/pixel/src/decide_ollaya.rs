@@ -354,6 +354,7 @@ pub const OLLAYA_BASIS: &str = "ollaya local decision model, single-pass typed-c
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::io::{self, BufRead, BufReader, Read, Write};
 
     fn spec(text: &str, context: &str, labels: &[&str], criteria: &[(&str, &str)]) -> Spec {
         Spec::checked(
@@ -601,9 +602,59 @@ mod tests {
         drop(listener);
     }
 
-    fn http_once(status: &str, reply: String) -> (String, std::thread::JoinHandle<String>) {
-        use std::io::{Read, Write};
+    // The fixture only receives tiny JSON posts with a Content-Length. Bound
+    // the whole request and stop at its end: the client waits for our reply.
+    fn read_request(stream: impl Read) -> io::Result<String> {
+        let mut reader = BufReader::new(stream.take(1024));
+        let mut request = String::new();
+        let mut length = 0;
+        loop {
+            let start = request.len();
+            if reader.read_line(&mut request)? == 0 {
+                return Err(io::Error::other("incomplete Ollaya request headers"));
+            }
+            let line = &request[start..];
+            if line == "\r\n" {
+                break;
+            }
+            if let Some((name, value)) = line.split_once(':')
+                && name.eq_ignore_ascii_case("content-length")
+            {
+                length = value.trim().parse::<u64>().map_err(io::Error::other)?;
+            }
+        }
+        if reader.take(length).read_to_string(&mut request)? as u64 != length {
+            return Err(io::Error::other("incomplete Ollaya request body"));
+        }
+        Ok(request)
+    }
 
+    #[test]
+    fn server_should_capture_the_endpoint_when_tcp_splits_the_post() {
+        let request = "POST /v1/systemone HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}";
+        // Force short reads without depending on loopback packet timing.
+        for split in 1..request.len() {
+            let (first, rest) = request.as_bytes().split_at(split);
+            assert_eq!(
+                read_request(first.chain(rest)).unwrap(),
+                request,
+                "split at {split}"
+            );
+        }
+    }
+
+    #[test]
+    fn server_should_explain_which_part_of_the_request_was_cut_short() {
+        let headers = read_request(&b"POST "[..]).unwrap_err();
+        assert_eq!(headers.to_string(), "incomplete Ollaya request headers");
+        let body = read_request(&b"POST / HTTP/1.1\r\nContent-Length: 2\r\n\r\n{"[..]).unwrap_err();
+        assert_eq!(body.to_string(), "incomplete Ollaya request body");
+    }
+
+    fn http_once(
+        status: &str,
+        reply: String,
+    ) -> (String, std::thread::JoinHandle<io::Result<String>>) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -611,27 +662,35 @@ mod tests {
         let server = std::thread::spawn(move || {
             let deadline = std::time::Instant::now() + Duration::from_secs(5);
             while std::time::Instant::now() < deadline {
-                let Ok((mut stream, _)) = listener.accept() else {
-                    std::thread::sleep(Duration::from_millis(10));
-                    continue;
+                let (mut stream, _) = match listener.accept() {
+                    Ok(connection) => connection,
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                        ) =>
+                    {
+                        std::thread::sleep(Duration::from_millis(10));
+                        continue;
+                    }
+                    Err(e) => return Err(e),
                 };
+                drop(listener);
                 // macOS hands the accepted socket the listener's O_NONBLOCK (Linux
                 // does not): without this the read below can fail with WouldBlock.
-                stream.set_nonblocking(false).unwrap();
-                stream
-                    .set_read_timeout(Some(Duration::from_secs(5)))
-                    .unwrap();
-                let mut request = [0; 1024];
-                let received = stream.read(&mut request).unwrap();
+                stream.set_nonblocking(false)?;
+                stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+                let request = read_request(&stream)?;
                 write!(
                     stream,
                     "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
                     reply.len()
-                )
-                .unwrap();
-                return String::from_utf8_lossy(&request[..received]).into_owned();
+                )?;
+                return Ok(request);
             }
-            String::new()
+            Err(io::Error::other(
+                "no Ollaya request arrived within 5 seconds",
+            ))
         });
         (base, server)
     }
@@ -645,14 +704,15 @@ mod tests {
             model_name: "winnow:e4b".to_string(),
             ..Default::default()
         };
-        let response = http_post(&config, &json!({"model": "winnow:e4b"})).unwrap();
-        assert_eq!(response, serde_json::from_str::<Value>(&reply).unwrap());
+        let response = http_post(&config, &json!({"model": "winnow:e4b"}));
+        let request = server.join().unwrap().expect("Ollaya test server failed");
+        assert_eq!(
+            response.unwrap(),
+            serde_json::from_str::<Value>(&reply).unwrap()
+        );
         assert!(
-            server
-                .join()
-                .unwrap()
-                .starts_with("POST /v1/systemone HTTP/1.1"),
-            "the Ollaya transport must target the TypeSafe endpoint"
+            request.starts_with("POST /v1/systemone HTTP/1.1"),
+            "the Ollaya transport must target the TypeSafe endpoint: {request}"
         );
 
         let (base, server) = http_once("404 Not Found", "{}".to_string());
@@ -661,12 +721,13 @@ mod tests {
             model_name: "winnow:e4b".to_string(),
             ..Default::default()
         };
-        let error = http_post(&config, &json!({})).unwrap_err();
+        let response = http_post(&config, &json!({}));
+        server.join().unwrap().expect("Ollaya test server failed");
+        let error = response.unwrap_err();
         assert!(error.contains("HTTP 404"), "{error}");
         assert!(
             error.contains(&format!("is the ollaya daemon running at {base}?")),
             "{error}"
         );
-        server.join().unwrap();
     }
 }
