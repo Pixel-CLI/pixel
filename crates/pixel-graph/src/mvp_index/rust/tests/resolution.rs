@@ -1535,3 +1535,31 @@ impl Parser {{
         );
     }
 }
+
+#[test]
+fn an_attribute_on_a_sibling_cannot_rewrite_the_impl_containing_the_call() {
+    // The macro keeps ordinary probes unresolved. A procedural attribute
+    // can replace its input item but has no access to the next item.
+    let reader = "impl Reader { fn read(&self) {} fn run(&self) { self.read(); } }";
+    let target = Some("src/lib.rs#Reader::read#method");
+    for (items, expected) in [
+        (format!("#[replace] fn other() {{}} {reader}"), target),
+        (
+            format!("#[cfg_attr(test, tool::rewrite)] struct Other; #[cfg(test)] {reader}"),
+            target,
+        ),
+        (format!("#[replace] /* attached */ {reader}"), None),
+        (format!("#[cfg_attr(test, tool::rewrite)] {reader}"), None),
+        (
+            format!("#[replace] mod inner {{ use super::Reader; {reader} }}"),
+            None,
+        ),
+    ] {
+        let src = format!("generate!(); struct Reader; {items}");
+        assert_eq!(
+            calls(&[("Cargo.toml", APP), ("src/lib.rs", &src)]),
+            [edge("Reader::run", "self.read", expected)],
+            "{src}"
+        );
+    }
+}

@@ -1298,6 +1298,7 @@ impl Index<'_> {
             owner = scopes[owner as usize].parent?;
         }
         let ScopeKind::Impl {
+            plain_top_level,
             self_type: Some(layer),
             by_ref: false,
             blanket: false,
@@ -1334,6 +1335,11 @@ impl Index<'_> {
                 .any(|a| a.scope == id && (id == owner || a.name != "derive"))
             {
                 return None;
+            }
+            // We have checked the methods. For a known plain file-level
+            // impl, the remaining attributes belong to sibling items.
+            if *plain_top_level {
+                break;
             }
             scope = scopes[id as usize].parent;
         }

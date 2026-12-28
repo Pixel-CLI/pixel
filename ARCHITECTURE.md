@@ -944,7 +944,10 @@ envelope talks to the daemon socket directly.
   through the local intact. Rust rule version 8 also recognizes owned
   `self`. A unique inherent method in that impl wins before blanket trait
   methods when the receiver matches immediately and the impl carries all
-  the method's guards. Graph extractor 59 rebuilds older rows.
+  the method's guards. Rust rule version 9 records whether a file-level
+  impl is free of rewriting attributes. Only then can that proof ignore
+  attributes on sibling items. Attributes inside the impl still count.
+  Graph extractor 60 rebuilds older rows.
   Where pixel-mvp cannot index (no
   `Cargo.toml` at the root, the root is not the top level of a git work
   tree, a tracked `.pixel/`), the graph keeps this resolver's Rust edges
