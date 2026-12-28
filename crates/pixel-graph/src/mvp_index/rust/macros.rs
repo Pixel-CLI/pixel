@@ -13,9 +13,9 @@
 //! workspace) is unresolved in a crate that compiles a macro invoked where
 //! items go, its own or one of a workspace library it depends on,
 //! transitively, as an impl reaches a caller only from a crate compiled
-//! into it. The exception is a direct call on `&self` or `&mut self`
-//! whose first candidate is inherent in that very impl (see `first_in_impl`).
-//! An added trait method cannot precede that candidate.
+//! into it. A trait cannot preempt a proven function in the same inherent
+//! impl at the first receiver step or through a direct `Self::function`
+//! path on a struct or union (see `function_in_impl`).
 //! The same restriction applies when a crate uses a derive or attribute
 //! macro of the workspace (a procedural macro a workspace crate defines,
 //! matched by the last segment of its path, or by a name a `use` gives

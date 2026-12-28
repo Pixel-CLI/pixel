@@ -947,7 +947,9 @@ envelope talks to the daemon socket directly.
   the method's guards. Rust rule version 9 records whether a file-level
   impl is free of rewriting attributes. Only then can that proof ignore
   attributes on sibling items. Attributes inside the impl still count.
-  Graph extractor 60 rebuilds older rows.
+  Rust rule version 10 applies the same impl and guard checks to
+  `Self::function` calls and references on structs and unions. Enum
+  variants keep precedence. Graph extractor 61 rebuilds older rows.
   Where pixel-mvp cannot index (no
   `Cargo.toml` at the root, the root is not the top level of a git work
   tree, a tracked `.pixel/`), the graph keeps this resolver's Rust edges

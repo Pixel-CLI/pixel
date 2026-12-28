@@ -628,6 +628,21 @@ impl Index<'_> {
                 if rest.is_empty() && ns == Ns::Value {
                     return self.as_value(found);
                 }
+                // Only a literal Self::function uses the surrounding
+                // impl's bounds. Keep enum lookup below: a tuple variant
+                // can shadow an inherent function with the same name.
+                if !import
+                    && ns == Ns::Value
+                    && let [name] = rest
+                    && let Res::Found(Def::Item(file, item)) = found
+                    && matches!(
+                        self.files[file].item_kind(item),
+                        Some(ItemKind::Struct { .. } | ItemKind::Union { .. })
+                    )
+                    && let Some(target) = self.function_in_impl(pos, name, None)
+                {
+                    return Res::Found(target);
+                }
                 (found, rest)
             }
             name if rest.is_empty() => return self.lookup(pos, name, ns, depth + 1, import),
