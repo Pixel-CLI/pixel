@@ -198,30 +198,11 @@ pub fn resolve(
             })) {
                 out.extend(found);
             }
-            // Remaining passes consider only methods visible in the index.
-            index.method_probe.set(MethodProbe::VisibleOnly);
-            if let Ok(found) =
-                std::panic::catch_unwind(AssertUnwindSafe(|| macro_hints(&index, blocked)))
-            {
-                out.extend(found);
-            }
-            if let Ok(found) =
-                std::panic::catch_unwind(AssertUnwindSafe(|| index.local_hints(&proven)))
-            {
-                out.extend(found);
-            }
-            let (stated, mut chains) =
-                std::panic::catch_unwind(AssertUnwindSafe(|| index.stated_hints(&proven, out)))
-                    .unwrap_or_default();
-            out.extend(stated);
-            if let Ok(found) =
-                std::panic::catch_unwind(AssertUnwindSafe(|| index.pair_hints(&proven, out)))
-            {
-                out.extend(found);
-            }
+            let mut chains = method_hints(&index, &proven, blocked, out);
             if !index.tree.possible_entries.is_empty()
-                && let Ok(found) =
-                    std::panic::catch_unwind(AssertUnwindSafe(|| layout_hints(index, &proven, out)))
+                && let Ok(found) = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                    layout_hints(index, &proven, out, &chains)
+                }))
             {
                 out.extend(found);
             }
@@ -238,6 +219,33 @@ pub fn resolve(
     .unwrap_or_else(|_| vec![None; world.edges.len()])
 }
 
+/// Use the same receiver rules in a declared crate and in a possible
+/// layout. Defer fluent chains so older witnesses keep precedence.
+fn method_hints(
+    index: &Index<'_>,
+    proven: &[Option<usize>],
+    blocked: Vec<&Edge>,
+    out: &mut Vec<mvp_model::CallHint>,
+) -> Vec<mvp_model::CallHint> {
+    // Remaining passes consider only methods visible in the index.
+    index.method_probe.set(MethodProbe::VisibleOnly);
+    if let Ok(found) = std::panic::catch_unwind(AssertUnwindSafe(|| macro_hints(index, blocked))) {
+        out.extend(found);
+    }
+    if let Ok(found) = std::panic::catch_unwind(AssertUnwindSafe(|| index.local_hints(proven))) {
+        out.extend(found);
+    }
+    let (stated, chains) =
+        std::panic::catch_unwind(AssertUnwindSafe(|| index.stated_hints(proven, out)))
+            .unwrap_or_default();
+    out.extend(stated);
+    if let Ok(found) = std::panic::catch_unwind(AssertUnwindSafe(|| index.pair_hints(proven, out)))
+    {
+        out.extend(found);
+    }
+    chains
+}
+
 /// A virtual workspace can contain files outside every package. A path
 /// override or macro leaves those without a proven parent. Reuse the
 /// ordinary resolver with one proposed layout after all direct decisions
@@ -246,43 +254,74 @@ fn layout_hints(
     index: Index<'_>,
     proven: &[Option<usize>],
     prior: &[mvp_model::CallHint],
+    deferred: &[mvp_model::CallHint],
 ) -> Vec<mvp_model::CallHint> {
     let Index {
         world, files, tree, ..
     } = index;
     let roots = tree.possible_entries;
     let layout = Index::from_files(world, files, &roots);
-    let known: HashSet<_> = prior.iter().map(|h| (&h.src, h.line, &h.dst)).collect();
-    world
-        .edges
-        .iter()
-        .zip(proven)
-        .filter_map(|(edge, answer)| {
-            if answer.is_some() || edge.kind != EdgeKind::Call {
-                return None;
-            }
-            let src = *layout.symbols.get(edge.src.as_str())?;
-            let file = *layout.by_path.get(world.symbols[src].file.as_str())?;
-            let module = layout.sole_instance(file, 0)?;
-            let krate = layout.tree.modules[module].krate?;
-            let root = layout.tree.modules[layout.tree.crates[krate].root].file;
-            if roots.binary_search(&root).is_err() {
-                return None;
-            }
-            let target = &world.symbols[layout.decide(edge)?];
-            if !matches!(target.kind, SymbolKind::Function | SymbolKind::Method)
-                || known.contains(&(&edge.src, edge.line, &target.uid))
+    let entry = |uid: &str| {
+        let symbol = *layout.symbols.get(uid)?;
+        let file = *layout.by_path.get(world.symbols[symbol].file.as_str())?;
+        let module = layout.sole_instance(file, 0)?;
+        let krate = layout.tree.modules[module].krate?;
+        let root = layout.tree.modules[layout.tree.crates[krate].root].file;
+        roots.binary_search(&root).ok().map(|_| root)
+    };
+    let mut known: HashSet<_> = prior.iter().map(|h| (&h.src, h.line, &h.dst)).collect();
+    let mut answers = proven.to_vec();
+    let mut blocked = Vec::new();
+    let mut hints = Vec::new();
+    for (edge, answer) in world.edges.iter().zip(&mut answers) {
+        if answer.is_some() || edge.kind != EdgeKind::Call {
+            continue;
+        }
+        let Some(root) = entry(&edge.src) else {
+            continue;
+        };
+        *answer = layout.decide(edge);
+        let probe = layout.method_probe.replace(MethodProbe::Strict);
+        if let Some(dst) = *answer {
+            let target = &world.symbols[dst];
+            if matches!(target.kind, SymbolKind::Function | SymbolKind::Method)
+                && known.insert((&edge.src, edge.line, &target.uid))
             {
-                return None;
+                hints.push(mvp_model::CallHint {
+                    src: edge.src.clone(),
+                    dst: target.uid.clone(),
+                    line: edge.line,
+                    evidence: mvp_model::CallEvidence::CrateRoot(
+                        layout.files[root].path.to_owned(),
+                    ),
+                });
             }
-            Some(mvp_model::CallHint {
-                src: edge.src.clone(),
-                dst: target.uid.clone(),
-                line: edge.line,
+        } else if matches!(probe, MethodProbe::Withheld) {
+            blocked.push(edge);
+        }
+    }
+
+    // Only the proposed root can explain a new link. Require it to
+    // reach both endpoints before forwarding a method suggestion.
+    let mut methods = Vec::new();
+    let chains = method_hints(&layout, &answers, blocked, &mut methods);
+    // Keep an existing chain explanation even when the inferred root
+    // provides another way to reach the same method.
+    known.extend(deferred.iter().map(|h| (&h.src, h.line, &h.dst)));
+    for hint in methods.iter().chain(&chains) {
+        let Some(root) = entry(&hint.src) else {
+            continue;
+        };
+        if entry(&hint.dst) == Some(root) && known.insert((&hint.src, hint.line, &hint.dst)) {
+            hints.push(mvp_model::CallHint {
+                src: hint.src.clone(),
+                dst: hint.dst.clone(),
+                line: hint.line,
                 evidence: mvp_model::CallEvidence::CrateRoot(layout.files[root].path.to_owned()),
-            })
-        })
-        .collect()
+            });
+        }
+    }
+    hints
 }
 
 /// Rust Reference, "Modules". A source file may be the root of one crate

@@ -1080,6 +1080,10 @@ envelope talks to the daemon socket directly.
   They check the operation against the declared type and re-evaluate
   the witness on incremental updates. Fields with serde helper attributes
   can supply these hints without affecting direct method resolution.
+  Rust rule 37 and graph extractor 89 reuse the method probes from
+  declared crates when a conventional root supplies a possible layout.
+  Both caller and method must belong to that single root. The root
+  explains new probable callers. Existing explanations take priority.
   The graph still uses its fallback when there is no `Cargo.toml` at
   the root, the root is not the top level of a Git worktree, or Git
   tracks `.pixel/`. It keeps this resolver's Rust edges
