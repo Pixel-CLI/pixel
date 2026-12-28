@@ -1,1 +1,0 @@
-**graph:** Declare tests that read fixtures in a repository-root `.pixel-tests.json` array, for example `[{"test":"tests/prices.test.ts","globs":["fixtures/*.json"]}]`. `what-changed --tests` and `review-gate` suggest them even for deleted inputs.

@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.10] - 2026-12-28
+
+Pixel 0.12.10 helps you choose tests for a change, check whether a review finding still holds after edits, and decide which functions need attention first.
+
+### Highlights
+
+- **Find tests that read changed files.** Declare fixture dependencies in `.pixel-tests.json`. When the call graph search stops after three hops, Pixel now tells you that the search was incomplete. It also flags functions that lost their last indexed caller or are now used only by tests.
+- **Carry a review across commits.** Pass a finding's `signal_id:evidence_hash` to `pixel review-gate --verify` to check it again. With `--policy --base <commit>`, CI can enforce limits on newly introduced violations using the rules from a trusted commit.
+- **Choose a refactoring target.** Run `pixel plan --coverage-lcov hits.info` to find complex functions with untested lines in frequently edited files. Functions without coverage measurements appear last.
+
+### Added
+- **build:** When iterating on a local build, use `cargo build --profile dev-fast -p pixel-cli` for incremental compilation. Keep `dev-release` for performance measurements. ([#1752](https://github.com/Pixel-CLI/pixel/pull/1752))
+- **graph:** Declare tests that read fixtures in a repository-root `.pixel-tests.json` array, for example `[{"test":"tests/prices.test.ts","globs":["fixtures/*.json"]}]`. `what-changed --tests` and `review-gate` suggest them even for deleted inputs. ([#1762](https://github.com/Pixel-CLI/pixel/pull/1762))
+- **graph:** `pixel what-changed` and `pixel review-gate` flag surviving functions that lost their last indexed caller or now have only test users. Each lead includes a former call site. ([#1761](https://github.com/Pixel-CLI/pixel/pull/1761))
+- **plan:** `pixel plan --coverage-lcov hits.info` ranks refactoring candidates using measured line coverage, structural complexity and recent file history. Unmeasured functions remain distinct from zero coverage. ([#1765](https://github.com/Pixel-CLI/pixel/pull/1765))
+- **review:** Hand off a finding with its JSON `signal_id` and `evidence_hash`. `pixel review-gate --verify ID:HASH` replays the review and exits 1 for stale or unknown evidence. ([#1763](https://github.com/Pixel-CLI/pixel/pull/1763))
+- **review:** `pixel review-gate --policy --base <commit>` reads `.pixel-gates.json` from the base commit. Apply limits on forbidden calls or long functions to all tracked sources, changed files or newly introduced violations. ([#1764](https://github.com/Pixel-CLI/pixel/pull/1764))
+
+### Changed
+- **graph:** Pixel now uses tree-sitter-c-sharp 0.25 and parses each C# `#elif` and `#else` branch separately. Their symbols, calls and imports stay in the graph and `pixel rename` still rewrites them. A declaration with different headers across branches appears once per branch. Pixel rebuilds existing graphs on first use. ([#1750](https://github.com/Pixel-CLI/pixel/pull/1750))
+- **review-gate:** Each `uncovered-change` finding groups all affected line ranges by file and cause. For unsupported file types, Pixel suggests a manual review. Severities and `--fail-on` are unchanged. ([#1739](https://github.com/Pixel-CLI/pixel/pull/1739))
+
+### Fixed
+- **build:** The metrics command now passes Clippy on Rust 1.101 with the same results for empty samples. ([#1745](https://github.com/Pixel-CLI/pixel/pull/1745))
+- **graph:** `pixel what-changed --tests` reports when unvisited callers remain beyond three hops. `pixel review-gate` skips the missing-test suggestion for that symbol and still checks unrelated changes. ([#1760](https://github.com/Pixel-CLI/pixel/pull/1760))
+
 ## [0.12.9] - 2026-12-23
 
 **TL;DR** — The brief now speaks when it has something to say. It no longer goes missing after a commit in a worktree or a daemon restart, and it stays quiet on short replies and on text the Claude desktop app adds to a prompt.
