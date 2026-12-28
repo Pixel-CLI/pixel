@@ -42,6 +42,18 @@ def load_set(path):
         return list(csv.DictReader(f, delimiter="\t"))
 
 
+def missing_paths(repo, rows):
+    """Distinguish a broken corpus path from a symbol the graph cannot represent."""
+    tree = subprocess.check_output(
+        ["git", "-C", str(repo), "ls-tree", "-r", "--name-only", "-z", "HEAD"]
+    )
+    tracked = set(os.fsdecode(tree).split("\0"))
+    expected = {row[key] for row in rows for key in ("src_path", "dst_path")}
+    return sorted(
+        path for path in expected if path not in tracked or not (Path(repo) / path).is_file()
+    )
+
+
 def build(pixel, repo, source):
     """Build the graph of `repo` with the Rust source `source`, isolated
     from the user's home and daemon; return the graph's path."""
@@ -140,6 +152,9 @@ def main(argv):
     if not head_of(a.repo).startswith(COMMIT):
         ap.error(f"{a.repo} is not at {COMMIT}, the commit the set was judged on")
     rows = load_set(a.set)
+    missing = missing_paths(a.repo, rows)
+    if missing:
+        ap.error(f"judged paths missing from {COMMIT} or its checkout: {', '.join(missing)}")
     report = {}
     for source in SOURCES:
         report[source] = score(rows, held(build(a.pixel, a.repo, source), rows))
@@ -205,6 +220,28 @@ class SelfTest(unittest.TestCase):
                 "wrong": {"representable": 0, "held": 0},
             },
         )
+
+    def test_renamed_paths_must_exist_at_the_judged_commit_and_on_disk(self):
+        with tempfile.TemporaryDirectory() as repo:
+            def git(*args):
+                subprocess.run(
+                    ["git", "-C", repo, "-c", "user.name=Test", "-c", "user.email=t@t", *args],
+                    env=dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull),
+                    check=True,
+                )
+
+            git("init", "-q")
+            for path in ("a.rs", "b.rs"):
+                (Path(repo) / path).touch()
+            git("add", ".")
+            git("commit", "-qm", "judged tree")
+            row = self.row("join", 1)
+            self.assertEqual(missing_paths(repo, [row]), [])
+            # A local copy cannot rescue a path from another revision.
+            (Path(repo) / "moved.rs").touch()
+            (Path(repo) / "a.rs").unlink()
+            stale = dict(row, dst_path="moved.rs")
+            self.assertEqual(missing_paths(repo, [stale]), ["a.rs", "moved.rs"])
 
     def test_the_set_is_well_formed(self):
         rows = load_set(SET)

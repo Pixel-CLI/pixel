@@ -1291,3 +1291,40 @@ fn facts_another_version_wrote_resolve_nothing_and_never_panic() {
         assert_eq!(decided, vec![None; edges.len()], "facts {facts:?}");
     }
 }
+
+#[test]
+fn mutable_self_finds_its_inherent_method_before_a_blanket_forwarder() {
+    // ripgrep Core::detect_binary calls Core::binary_data. A forwarding
+    // impl of Sink for &mut S does not intercept that first probe.
+    let files = [
+        ("Cargo.toml", APP),
+        (
+            "src/lib.rs",
+            r"
+pub trait Sink { fn mark(&mut self) {} }
+impl<S: Sink> Sink for &mut S {}
+pub struct Reader;
+impl Reader {
+    fn mark(&mut self) {}
+    pub fn check(&mut self) { self.mark(); }
+    pub fn owned(mut self) { self.mark(); }
+}
+pub fn other(reader: &mut Reader) { reader.mark(); }
+",
+        ),
+    ];
+    // Keep the conservative multi-shape probe where the new evidence is
+    // absent. A mutable binding by value is different from &mut self.
+    assert_eq!(
+        calls(&files),
+        [
+            edge(
+                "Reader::check",
+                "self.mark",
+                Some("src/lib.rs#Reader::mark#method")
+            ),
+            edge("Reader::owned", "self.mark", None),
+            edge("other", "reader.mark", None),
+        ]
+    );
+}

@@ -646,7 +646,7 @@ main { counter-reset: chapter; }
 .langs { margin: clamp(32px, 4vw, 44px) 0 0; padding: 20px 0; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px 40px; border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); color: var(--ink-soft); font-size: 1.02rem; line-height: 1.5; text-align: center; text-wrap: balance; }
 .langs strong { display: block; margin-bottom: 4px; color: var(--ink); font-weight: 650; }
 @media (max-width: 900px) { .langs { grid-template-columns: minmax(0, 1fr); max-width: 560px; margin-inline: auto; gap: 14px; } }
-/* Cold start, one compact row: the value, then a caption line and the 60-cell track under it (one cell per 0.2 s of the median run). */
+/* Cold start, one compact row: the value, then a caption line and the 60-cell track under it (proportional to the median duration). */
 .coldstart { margin: clamp(32px, 4vw, 44px) 0 0; display: grid; grid-template-columns: auto minmax(0, 1fr); grid-template-areas: "value cap" "value track"; align-items: center; gap: 10px clamp(20px, 3vw, 36px); padding: 18px clamp(20px, 3vw, 32px); text-align: left; border: 1px solid var(--line); border-radius: 6px; background: linear-gradient(180deg, rgba(34, 197, 94, 0.06), rgba(34, 197, 94, 0) 70%), var(--ground-2); }
 .coldstart__value { grid-area: value; font: 700 clamp(2.8rem, 5vw, 4rem)/0.85 var(--display); font-variation-settings: "ELSH" 2, "ELGR" 1.5; color: var(--green-hi); font-variant-numeric: tabular-nums; text-shadow: 0 0 22px rgba(34, 197, 94, 0.35); }
 .coldstart figcaption { grid-area: cap; color: var(--ink-soft); font-size: 0.95rem; line-height: 1.5; text-wrap: pretty; }

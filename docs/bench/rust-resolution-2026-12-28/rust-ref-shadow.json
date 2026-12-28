@@ -1,0 +1,72 @@
+{
+  "mvp_commit": "e91e8da",
+  "calls": {
+    "v1": 15164,
+    "mvp": 8111,
+    "both": 7436,
+    "v1_only": 7728,
+    "mvp_only": 675,
+    "v1_exact": 5026,
+    "v1_probable": 10138,
+    "v1_only_by": {
+      "exact": 60,
+      "probable": 7668,
+      "into_other_language": 1117,
+      "method_receiver": 7203,
+      "path_receiver": 439,
+      "no_receiver": 86,
+      "mvp_abstains": 6610,
+      "mvp_resolves_elsewhere": 138,
+      "mvp_has_no_site": 980
+    }
+  },
+  "references": {
+    "v1": 2311,
+    "mvp": 1493,
+    "both": 230,
+    "v1_only": 2081,
+    "mvp_only": 1263
+  },
+  "imports": {
+    "rows": 3363,
+    "v1_resolved": 562,
+    "mvp_resolved": 1757,
+    "same": 553,
+    "v1_only": 0,
+    "mvp_only": 1195,
+    "different_file": 9
+  },
+  "unresolved": {
+    "v1": 16994,
+    "mvp": 20735
+  },
+  "dropped_no_caller": 14904,
+  "dropped_no_target": 120,
+  "into_rust_from_other_languages": 1765,
+  "examples": {
+    "v1_only": [
+      "crates_dir -> unwrap (crates/pixel-git/tests/boundary.rs:36)",
+      "crates_dir -> join (crates/pixel-git/tests/boundary.rs:36)",
+      "rust_sources -> unwrap (crates/pixel-git/tests/boundary.rs:43)",
+      "rust_sources -> unwrap (crates/pixel-git/tests/boundary.rs:44)",
+      "test_region_start -> HistoryStore::len (crates/pixel-git/tests/boundary.rs:72)",
+      "test_region_start -> find (crates/pixel-git/tests/boundary.rs:61)",
+      "production_spawns -> contains (crates/pixel-git/tests/boundary.rs:83)",
+      "skip_literal -> HistoryStore::len (crates/pixel-git/tests/boundary.rs:115)",
+      "skip_literal -> HistoryStore::len (crates/pixel-git/tests/boundary.rs:117)",
+      "skip_literal -> HistoryStore::len (crates/pixel-git/tests/boundary.rs:123)"
+    ],
+    "mvp_only": [
+      "plan_reads -> BatchObject::Oversized (crates/pixel-git/src/batch.rs:137)",
+      "Answer::as_object -> BatchObject::Blob (crates/pixel-git/src/batch.rs:154)",
+      "Answer::as_object -> BatchObject::Oversized (crates/pixel-git/src/batch.rs:155)",
+      "read_answers -> Answer::Blob (crates/pixel-git/src/batch.rs:186)",
+      "read_answers -> Answer::Oversized (crates/pixel-git/src/batch.rs:194)",
+      "GitError::from -> GitError::Io (crates/pixel-git/src/error.rs:45)",
+      "GitError::from -> GitError::Utf8 (crates/pixel-git/src/error.rs:52)",
+      "entry -> Refusal::Linked (crates/pixel-git/src/sidecar.rs:109)",
+      "entry -> Refusal::NotDirectory (crates/pixel-git/src/sidecar.rs:111)",
+      "entry -> Entry::Refused (crates/pixel-git/src/sidecar.rs:109)"
+    ]
+  }
+}
