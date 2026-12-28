@@ -331,7 +331,7 @@ pub fn receiver(w: &Walker, call: Node, value: Node) -> (Receiver, Option<u32>) 
     let mut local = None;
     let receiver = match value.kind() {
         "self" => self_receiver(w, call),
-        "field_expression" => self_fields(w, call, value).unwrap_or(Receiver::Unknown),
+        "field_expression" => named_fields(w, call, value).unwrap_or(Receiver::Unknown),
         "identifier" => match local_until(w, call, &text(w.src, value), false) {
             Some((Bound::Typed(receiver, _), _)) => receiver,
             Some((Bound::Untyped, binding)) => {
@@ -362,7 +362,7 @@ pub fn receiver(w: &Walker, call: Node, value: Node) -> (Receiver, Option<u32>) 
 
 /// Rust Reference, "Field access expressions". Walk only named projections.
 /// A call, index, tuple field or typed self needs its own receiver rules.
-fn self_fields(w: &Walker, call: Node, mut value: Node) -> Option<Receiver> {
+fn named_fields(w: &Walker, call: Node, mut value: Node) -> Option<Receiver> {
     let mut path = Vec::new();
     while value.kind() == "field_expression" {
         let field = value.child_by_field_name("field")?;
@@ -372,16 +372,70 @@ fn self_fields(w: &Walker, call: Node, mut value: Node) -> Option<Receiver> {
         path.push(text(w.src, field));
         value = value.child_by_field_name("value")?;
     }
-    if value.kind() != "self"
-        || !matches!(
-            self_receiver(w, call),
-            Receiver::SelfValue | Receiver::RefSelf | Receiver::MutSelf
-        )
+    path.reverse();
+    match value.kind() {
+        "self"
+            if matches!(
+                self_receiver(w, call),
+                Receiver::SelfValue | Receiver::RefSelf | Receiver::MutSelf
+            ) =>
+        {
+            Some(Receiver::SelfField(path))
+        }
+        "identifier" => Some(Receiver::ParameterField(
+            parameter_type(w, call, value)?,
+            path,
+        )),
+        _ => None,
+    }
+}
+
+/// Rust Reference, "Scopes" and "Raw identifiers". Read the type where
+/// the parameter is written. Both spellings of its name can be shadowed.
+fn parameter_type(w: &Walker, call: Node, value: Node) -> Option<TypeRef> {
+    let name = text(w.src, value);
+    let (Bound::Typed(Receiver::Type(ty), _), owner) = local_until(w, call, &name, false)? else {
+        return None;
+    };
+    if owner.kind() != "function_item" {
+        return None;
+    }
+    let alternate = name
+        .strip_prefix("r#")
+        .map_or_else(|| format!("r#{name}"), str::to_owned);
+    if local_until(w, call, &alternate, true).is_some() {
+        return None;
+    }
+    // Conditional parameters may bind one name to different types.
+    let params = owner.child_by_field_name("parameters")?;
+    if params.has_error()
+        || named_children(params)
+            .iter()
+            .any(|n| n.kind() == "attribute_item")
     {
         return None;
     }
-    path.reverse();
-    Some(Receiver::SelfField(path))
+    // A statement macro can expand to a let binding using a name supplied
+    // by the caller. Check enclosing blocks up to the parameter only.
+    for block in std::iter::successors(call.parent(), Node::parent)
+        .take_while(|node| *node != owner)
+        .filter(|node| node.kind() == "block")
+    {
+        for stmt in named_children(block) {
+            if stmt.end_byte() > call.start_byte() {
+                break;
+            }
+            if stmt.kind() == "macro_invocation"
+                || (stmt.kind() == "expression_statement"
+                    && named_children(stmt)
+                        .iter()
+                        .any(|n| n.kind() == "macro_invocation"))
+            {
+                return None;
+            }
+        }
+    }
+    Some(ty)
 }
 
 /// `self` in the function around `call`: the impl's type, or the type a

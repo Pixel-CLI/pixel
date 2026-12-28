@@ -2700,3 +2700,89 @@ fn virtual_workspace_keeps_the_loose_call_and_the_member_call_separate() {
     update_file(&root, &db, competitor).unwrap();
     check(false);
 }
+
+#[test]
+fn parameter_fields_follow_the_binding_and_the_field_declaration_through_updates() {
+    const LIB: &str = "pub mod settings; pub mod storage;
+pub struct Jar;
+impl Jar { pub fn size(&self) -> u8 { 11 } }
+use settings::Config;
+pub fn read(arg: &mut Config) -> u8 {
+    struct Config;
+    arg.inner.jar.size()
+}";
+    const SETTINGS: &str = "use crate::storage::Jar;
+pub struct Config { pub inner: Inner }
+pub struct Inner { pub jar: Jar }";
+    const STORAGE: &str = "pub struct Jar;
+impl Jar { pub fn size(&self) -> u8 { 22 } }";
+    let (_dir, root, db) = built(RustSource::Mvp);
+    let lib = "src/lib.rs";
+    let settings = "src/settings.rs";
+    let storage = "src/storage.rs";
+    fs::write(root.join(lib), LIB).unwrap();
+    fs::write(root.join(settings), SETTINGS).unwrap();
+    fs::write(root.join(storage), STORAGE).unwrap();
+    build_graph_from(&root, &db, RustSource::Mvp).unwrap();
+    let check = |expected| {
+        let store = GraphStore::open(&db).unwrap();
+        let caller = id(&store, lib, "read");
+        for file in [storage, lib] {
+            let uid = id(&store, file, "Jar::size");
+            let jar = store.symbol_by_id(uid).unwrap().unwrap();
+            let hits = store.edges_to(uid, Some(EdgeKind::Calls)).unwrap();
+            let plan = pixel_graph::rename::plan(&store, &root, &jar, "capacity").unwrap();
+            let edits = plan
+                .files
+                .get(lib)
+                .into_iter()
+                .flatten()
+                .filter(|e| e.line == 7)
+                .count();
+            let want = usize::from(expected == Some(file));
+            assert_eq!(hits.len(), want, "{file}");
+            assert_eq!(edits, want, "{file}");
+            if want == 1 {
+                assert_eq!(
+                    (hits[0].src_id, hits[0].site_line, hits[0].tier),
+                    (caller, 7, Tier::Exact)
+                );
+            }
+        }
+    };
+    check(Some(storage));
+    let change = |file, content: &str, expected| {
+        fs::write(root.join(file), content).unwrap();
+        update_file(&root, &db, file).unwrap();
+        check(expected);
+    };
+    change(
+        settings,
+        &SETTINGS.replace("storage::Jar", "Jar"),
+        Some(lib),
+    );
+    change(
+        settings,
+        &SETTINGS.replace("pub jar:", "#[cfg(one)] pub jar:"),
+        None,
+    );
+    change(settings, SETTINGS, Some(storage));
+    change(storage, &STORAGE.replace("pub fn size", "fn size"), None);
+    change(storage, STORAGE, Some(storage));
+    for case in [
+        LIB.replace("struct Config;", "let r#arg = another();"),
+        LIB.replace("struct Config;", "hide!(arg);"),
+        LIB.replace("struct Config;", "hide!{arg}"),
+        LIB.replace("struct Config;", "let arg = another();"),
+        LIB.replace("struct Config;", "let arg: Other = another();"),
+        LIB.replace("&mut Config", "Box<Config>"),
+        LIB.replace("read(arg: &mut Config)", "read<Config>(arg: &mut Config)"),
+        LIB.replace(
+            "arg: &mut Config",
+            "#[cfg(one)] arg: &mut Config, #[cfg(not(one))] arg: Other",
+        ),
+    ] {
+        change(lib, &case, None);
+    }
+    change(lib, LIB, Some(storage));
+}

@@ -146,7 +146,7 @@ fn a_local_without_a_stated_type_is_unknown() {
 }
 
 #[test]
-fn only_named_self_projections_keep_a_path_for_lookup_in_declaration_order() {
+fn named_fields_keep_their_declaration_order_and_parameter_type() {
     let source = [
         "fn field(&self) { self.runner.current_branch(); }",
         "fn nested(&self) { self.other.runner.current_branch(); }",
@@ -157,6 +157,9 @@ fn only_named_self_projections_keep_a_path_for_lookup_in_declaration_order() {
         "fn deep(&self) { self.one.two.three.current_branch(); }",
     ]
     .join("\n");
+    let Receiver::Type(param) = typed(0, &["X"]) else {
+        unreachable!()
+    };
     assert_eq!(
         receivers(&source, "current_branch"),
         [
@@ -165,7 +168,10 @@ fn only_named_self_projections_keep_a_path_for_lookup_in_declaration_order() {
                 2,
                 Receiver::SelfField(vec!["other".to_owned(), "runner".to_owned()])
             ),
-            (3, Receiver::Unknown),
+            (
+                3,
+                Receiver::ParameterField(param, vec!["runner".to_owned()])
+            ),
             (4, Receiver::Unknown),
             (5, Receiver::Unknown),
             (6, Receiver::Unknown),
