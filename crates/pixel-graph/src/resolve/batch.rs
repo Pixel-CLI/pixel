@@ -26,8 +26,7 @@ use rusqlite::params;
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use super::{
-    Candidate, GO_TEST_SUFFIX, ImportTarget, ResolveIndex, callable, go_directory, ruby,
-    rust_crate_depth, rust_module_path,
+    Candidate, GO_TEST_SUFFIX, ImportTarget, ResolveIndex, RustModule, callable, go_directory, ruby,
 };
 use crate::extract::is_script;
 use crate::store::{GraphStore, StoreError, SymbolKind, decode_bindings, decode_scope};
@@ -39,7 +38,7 @@ use crate::store::{GraphStore, StoreError, SymbolKind, decode_bindings, decode_s
 struct FileFacts {
     ruby: bool,
     script: bool,
-    rust: Option<(Vec<String>, Option<usize>)>,
+    rust: Option<RustModule>,
     go: Option<(String, bool)>,
 }
 
@@ -48,7 +47,7 @@ impl FileFacts {
         Self {
             ruby: lang == "ruby",
             script: is_script(lang),
-            rust: (lang == "rust").then(|| (rust_module_path(path), rust_crate_depth(path))),
+            rust: (lang == "rust").then(|| RustModule::new(path)),
             go: (lang == "go").then(|| {
                 (
                     go_directory(path).to_string(),
@@ -63,7 +62,7 @@ impl FileFacts {
             + self
                 .rust
                 .as_ref()
-                .map_or(0, |(module, _)| module.iter().map(|s| s.len() + 24).sum())
+                .map_or(0, |module| module.path().iter().map(|s| s.len() + 24).sum())
             + self.go.as_ref().map_or(0, |(directory, _)| directory.len())
     }
 }

@@ -194,11 +194,9 @@ pub fn resolve(
                 out.extend(found);
             }
             let mut chains = method_hints(&index, &proven, blocked, out);
-            if (!index.tree.possible_entries.is_empty() || !index.tree.sibling_entries.is_empty())
-                && let Ok(found) = std::panic::catch_unwind(AssertUnwindSafe(|| {
-                    layout_hints(index, &proven, out, &chains)
-                }))
-            {
+            if let Ok(found) = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                layout_hints(index, &proven, out, &chains)
+            })) {
                 out.extend(found);
             }
             // Keep the existing explanation when another probe already
@@ -365,30 +363,55 @@ fn layout_hints(
     prior: &[mvp_model::CallHint],
     deferred: &[mvp_model::CallHint],
 ) -> Vec<mvp_model::CallHint> {
+    let mut hints = Vec::new();
+    let add_functions = |layout: &Index<'_>, out: &mut Vec<mvp_model::CallHint>| {
+        // Preserve explanations from all earlier probes, including deferred chains.
+        let mut extra = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            modules::siblings::function_hints(layout, proven)
+        }))
+        .unwrap_or_default();
+        if !extra.is_empty() {
+            let known: HashSet<_> = prior
+                .iter()
+                .chain(deferred)
+                .chain(out.iter())
+                .map(|h| (&h.src, h.line))
+                .collect();
+            extra.retain(|h| !known.contains(&(&h.src, h.line)));
+            out.extend(extra);
+        }
+    };
+    if index.tree.sibling_entries.is_empty() && index.tree.possible_entries.is_empty() {
+        add_functions(&index, &mut hints);
+        return hints;
+    }
     let Index {
         world, files, tree, ..
     } = index;
     let roots = tree.possible_entries;
     let others = tree.sibling_entries;
-    let mut hints = Vec::new();
     if !roots.is_empty() {
         let layout = Index::from_files(world, files, &roots, false);
-        hints = project_layout(layout, &roots, proven, prior, deferred);
+        hints = project_layout(&layout, &roots, proven, prior, deferred);
+        if others.is_empty() {
+            add_functions(&layout, &mut hints);
+        }
     }
     if !others.is_empty() {
         let layout = Index::from_files(world, Index::sources(world), &others, true);
         if !layout.siblings.is_empty() {
             let known: HashSet<_> = hints.iter().map(|h| (&h.src, h.line, &h.dst)).collect();
-            let mut extra = project_layout(layout, &others, proven, prior, deferred);
+            let mut extra = project_layout(&layout, &others, proven, prior, deferred);
             extra.retain(|h| !known.contains(&(&h.src, h.line, &h.dst)));
             hints.extend(extra);
         }
+        add_functions(&layout, &mut hints);
     }
     hints
 }
 
 fn project_layout(
-    layout: Index<'_>,
+    layout: &Index<'_>,
     roots: &[usize],
     proven: &[Option<usize>],
     prior: &[mvp_model::CallHint],
@@ -473,12 +496,12 @@ fn project_layout(
     // Only the proposed root can explain a new link. Require it to
     // reach both endpoints before forwarding a method suggestion.
     let mut methods = if sibling {
-        glob_hints(&layout, &answers)
+        glob_hints(layout, &answers)
     } else {
         Vec::new()
     };
-    methods.extend(bound_hints(&layout, &answers));
-    let chains = method_hints(&layout, &answers, blocked, &mut methods);
+    methods.extend(bound_hints(layout, &answers));
+    let chains = method_hints(layout, &answers, blocked, &mut methods);
     // Keep an existing chain explanation even when the inferred root
     // provides another way to reach the same method.
     known.extend(deferred.iter().map(|h| (&h.src, h.line, &h.dst)));

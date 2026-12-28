@@ -4084,3 +4084,106 @@ pub fn unrelated<T: Output>(v: T, other: api::Local) { other.send(); }
     build_graph_from(&root, &db, RustSource::Mvp).unwrap();
     check(false, false);
 }
+
+#[test]
+fn rust_module_paths_need_an_unambiguous_library_and_live_imports() {
+    let (_dir, root, db) = built(RustSource::Mvp);
+    let lib = "crates/work-jobs/src/lib.rs";
+    let jobs = "crates/work-jobs/src/jobs.rs";
+    let bench = "crates/app/benches/check.rs";
+    let main = "crates/app/src/main.rs";
+    let child = "crates/app/src/checks/run.rs";
+    let import = "use work_jobs::jobs;\n#[path = \"checks/run.rs\"] mod checks;";
+    let put = |path: &str, body: &str| {
+        let p = root.join(path);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, body).unwrap();
+    };
+    put("Cargo.toml", "[workspace]\n");
+    put(lib, "pub mod jobs;");
+    put(jobs, "pub fn launch() {}");
+    put(
+        bench,
+        "fn run() { work_jobs::jobs::launch(); } make_bench!();",
+    );
+    put(main, import);
+    put(child, "use super::*;\nfn check() { jobs::launch(); }");
+    put(
+        "crates/app/benches/alias.rs",
+        "use unrelated as work_jobs; fn wrong() { work_jobs::jobs::launch(); }",
+    );
+    put(
+        "crates/app/benches/shadow.rs",
+        "mod work_jobs {} fn wrong() { work_jobs::jobs::launch(); }",
+    );
+    // A published crate with the same name wins over a nearby directory.
+    put(
+        "crates/client/Cargo.toml",
+        "[package]\nname='client'\nversion='1.0.0'\n[dependencies]\nwork-jobs='1'\n",
+    );
+    put(
+        "crates/client/src/lib.rs",
+        "fn wrong() { work_jobs::jobs::launch(); } make_items!();",
+    );
+    crate::mvp_adapter::git(&root, &["add", "crates", "Cargo.toml"]);
+    build_graph_from(&root, &db, RustSource::Mvp).unwrap();
+    let check = |direct: bool, inherited: bool| {
+        let store = GraphStore::open(&db).unwrap();
+        let symbol = store
+            .symbol_by_id(id(&store, jobs, "launch"))
+            .unwrap()
+            .unwrap();
+        let hits =
+            pixel_graph::mvp_adapter::rust_via::indirect_callers(&root, &store, &symbol).unwrap();
+        assert_eq!(
+            hits.len(),
+            usize::from(direct) + usize::from(inherited),
+            "{hits:?}"
+        );
+        for (path, name, line, expected) in
+            [(bench, "run", 1, direct), (child, "check", 2, inherited)]
+        {
+            let src = id(&store, path, name);
+            assert_eq!(
+                hits.iter().any(|(e, reason)| e.src_id == src
+                    && e.site_line == line
+                    && e.site_byte.is_none()
+                    && e.tier == Tier::Probable
+                    && reason.contains(lib)),
+                expected,
+                "{hits:?}"
+            );
+        }
+        assert!(
+            store
+                .edges_to(symbol.id, Some(EdgeKind::Calls))
+                .unwrap()
+                .is_empty()
+        );
+        let plan = pixel_graph::rename::plan(&store, &root, &symbol, "start").unwrap();
+        assert!(!plan.files.contains_key(bench) && !plan.files.contains_key(child));
+    };
+    check(true, true);
+    put(main, &import.replace("work_jobs", "other"));
+    check(true, false);
+    update_file(&root, &db, main).unwrap();
+    check(true, false);
+    put(main, import);
+    update_file(&root, &db, main).unwrap();
+    check(true, true);
+    put(lib, "mod jobs;");
+    check(false, false);
+    update_file(&root, &db, lib).unwrap();
+    check(false, false);
+    put(lib, "pub mod jobs;");
+    update_file(&root, &db, lib).unwrap();
+    check(true, true);
+    // Cargo normalizes both directory names to the same crate name.
+    let rival = "crates/work_jobs/src/lib.rs";
+    put(rival, "pub mod jobs;");
+    crate::mvp_adapter::git(&root, &["add", rival]);
+    update_file(&root, &db, rival).unwrap();
+    check(false, false);
+    build_graph_from(&root, &db, RustSource::Mvp).unwrap();
+    check(false, false);
+}
