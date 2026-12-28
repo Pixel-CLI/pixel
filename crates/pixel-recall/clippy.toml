@@ -1,0 +1,5 @@
+# Reject oversized source files before allocating memory for the whole file.
+disallowed-methods = [
+    { path = "std::fs::read", reason = "use code_search::read_source for repository files so the byte limit applies during the read" },
+    { path = "std::fs::read_to_string", reason = "read repository bytes through code_search::read_source before decoding" },
+]

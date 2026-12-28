@@ -278,6 +278,10 @@ impl Store {
     /// The manifest, `None` when the store has none yet.
     fn read_manifest(&self) -> Result<Option<Manifest>, String> {
         let path = self.dir.join(MANIFEST);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the vector store reads its own manifest"
+        )]
         let bytes = match fs::read(&path) {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),

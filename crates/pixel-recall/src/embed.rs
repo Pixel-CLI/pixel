@@ -117,6 +117,10 @@ pub fn reset_if_stale(
 
 /// The model id the existing vector store was built with, if any.
 fn stored_model_id() -> Option<String> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "read the stored model id from vector metadata"
+    )]
     let bytes = std::fs::read(crate::vectors_dir().join("meta.json")).ok()?;
     let meta: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
     let id = meta.get("model_id")?.as_str()?.to_string();
@@ -435,6 +439,10 @@ pub mod potion {
             }
             require_set_up(cache_dir, repo, false)?;
             let cached = hub.model(repo.to_string());
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "the offline model loader requires complete cached assets"
+            )]
             let read = |name: &str| {
                 let path = cached.get(name).ok_or_else(|| {
                     format!("code model {repo} is missing cached {name}; run `pixel search-meaning` to repair it")

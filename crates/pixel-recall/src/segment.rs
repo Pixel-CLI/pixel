@@ -69,6 +69,10 @@ impl SegmentSet {
     pub fn open(dir: &Path) -> Result<Self, String> {
         fs::create_dir_all(dir).map_err(|e| format!("segments dir: {e}"))?;
         let manifest_path = dir.join(MANIFEST);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the segment store reads its own manifest"
+        )]
         let manifest = match fs::read(&manifest_path) {
             Ok(bytes) => serde_json::from_slice(&bytes)
                 .map_err(|e| format!("corrupt segments manifest: {e}"))?,
@@ -96,6 +100,10 @@ impl SegmentSet {
         let _lock = SegmentLock::acquire(&self.dir)?;
         // Another process may have advanced the manifest while we waited.
         let manifest_path = self.dir.join(MANIFEST);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "refresh the segment manifest under the lock"
+        )]
         if let Ok(bytes) = fs::read(&manifest_path)
             && let Ok(fresh) = serde_json::from_slice::<Manifest>(&bytes)
         {

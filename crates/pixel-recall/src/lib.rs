@@ -1,6 +1,14 @@
 // SPDX-FileCopyrightText: The Pixel contributors
 // SPDX-License-Identifier: MIT
 
+#![cfg_attr(
+    test,
+    expect(
+        clippy::disallowed_methods,
+        reason = "fixtures inspect complete test outputs"
+    )
+)]
+
 //! pixel-recall — machine-wide LLM transcript retrieval corpus.
 //!
 //! Ingests every parseable CLI transcript store (Claude Code, Codex,
