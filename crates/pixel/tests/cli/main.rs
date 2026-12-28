@@ -18,6 +18,8 @@ mod completions_cli;
 mod config_cli;
 mod core_commands_cli;
 mod cycles_cli;
+#[cfg(unix)]
+mod daemon_framing_cli;
 mod docs_drift;
 mod doctor_cli;
 mod edit_hooks_cli;

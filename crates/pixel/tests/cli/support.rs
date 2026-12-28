@@ -27,8 +27,12 @@
 //!    test that reads stderr exactly, while CI, with no install, passed.
 
 use std::ops::Deref;
+#[cfg(unix)]
+use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+#[cfg(unix)]
+use std::time::{Duration, Instant};
 
 /// The built `pixel` binary with daemon auto-start disabled, started from
 /// [`neutral_cwd`] so its action log never reaches this checkout, with
@@ -258,6 +262,33 @@ pub(crate) fn git(dir: &Path, args: &[&str]) {
         .status()
         .unwrap();
     assert!(status.success(), "git {args:?}");
+}
+
+/// Bound the wait so a CLI that skips the fake daemon fails the test
+/// instead of leaving its server thread blocked in `accept()`.
+#[cfg(unix)]
+pub(crate) fn accept_within(
+    listener: &UnixListener,
+    deadline: Duration,
+) -> std::os::unix::net::UnixStream {
+    listener.set_nonblocking(true).unwrap();
+    let start = Instant::now();
+    loop {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                stream.set_nonblocking(false).unwrap();
+                return stream;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                assert!(
+                    start.elapsed() < deadline,
+                    "no client connected to the fake daemon within {deadline:?}"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(e) => panic!("accept: {e}"),
+        }
+    }
 }
 
 fn wait_until(what: &str, secs: u64, mut done: impl FnMut() -> bool) {
