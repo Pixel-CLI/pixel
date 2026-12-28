@@ -109,6 +109,17 @@ Each review JSONL row identifies `run`, `id`, full `source_sha`, and `brief` /
 UTF-8 final answer after stripping surrounding whitespace. Include `reason`
 and pinned `sources` so a maintainer can assess the source review.
 
+For a new run, compare the emitted UTF-8 byte count (`brief_bytes`) with
+`expected_brief_bytes` from the one prompt record in the fresh workspace.
+`part_layout` lists the observed hook indices and totals in log order. Require
+each expected part once and on time, including empty trailing parts. A shorter
+nonempty output is partial even when every hook ran. Excess bytes or missing
+evidence also prevent acceptance. The counts measure hook output only. They
+cannot prove content equality, arrival order or use by the agent.
+
+Historical reports without these fields have unknown delivery under this check.
+Use the verifier at `2bd5e8aa` for the two published October campaigns below.
+
 The verifier rejects stale hashes, wrong pins, changed experiments, duplicate
 or incomplete pairs and an incomplete first run. Missing reviews, errors,
 empty answers, missing/late parts, nonzero brief calls or fewer than three
