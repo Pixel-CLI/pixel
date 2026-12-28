@@ -48,7 +48,7 @@ index unavailable: continue normally.
 | Question | Command |
 | --- | --- |
 | where is X defined | `pixel find-symbol 'X'` (prints uid `path#name#kind`) |
-| who calls X | `pixel who-calls '<uid>'` (`--role callees` for callees) |
+| who calls X | `pixel who-calls '<uid>'` (`--role callees` for callees). A `via` hit may reach X through a wrapper. Check `super` before editing. |
 | what breaks if I change X | `pixel impact '<uid>' --direction upstream --depth 1` |
 | which files mention identifier X | `pixel search-content -F 'X' -l` |
 | where does behaviour Y happen | `pixel find-code 'Y'` or `pixel search-meaning 'Y?' . --limit 5` |
