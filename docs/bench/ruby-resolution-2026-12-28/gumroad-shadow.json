@@ -1,0 +1,85 @@
+{
+  "mvp_commit": "e91e8da",
+  "sites": {
+    "resolved": 53542,
+    "abstained": 881969,
+    "mixed": 2,
+    "no_site": 51108
+  },
+  "calls": {
+    "v1": 244021,
+    "hybrid": 245919,
+    "both": 49714,
+    "raised_to_exact": 10084,
+    "v1_replaced": 54,
+    "v1_kept": 194253,
+    "mvp_at_unresolved": 1952,
+    "mvp_at_mixed": 0,
+    "mvp_only_site": 0
+  },
+  "routes": {
+    "v1": 702,
+    "hybrid": 788,
+    "both": 550,
+    "raised_to_exact": 0,
+    "v1_replaced": 0,
+    "v1_kept": 152,
+    "mvp_at_unresolved": 0,
+    "mvp_at_mixed": 0,
+    "mvp_only_site": 86
+  },
+  "associations": {
+    "v1": 523,
+    "hybrid": 523,
+    "both": 523,
+    "raised_to_exact": 0,
+    "v1_replaced": 0,
+    "v1_kept": 0,
+    "mvp_at_unresolved": 0,
+    "mvp_at_mixed": 0,
+    "mvp_only_site": 0
+  },
+  "references": {
+    "v1": 7263,
+    "hybrid": 8925,
+    "both": 769,
+    "raised_to_exact": 0,
+    "v1_replaced": 0,
+    "v1_kept": 6494,
+    "mvp_at_unresolved": 0,
+    "mvp_at_mixed": 0,
+    "mvp_only_site": 1662
+  },
+  "unresolved": {
+    "v1": 749480,
+    "hybrid": 747582
+  },
+  "dropped_no_target": 69,
+  "dropped_no_caller": 0,
+  "examples": {
+    "v1_replaced": [
+      "ContactingCreatorMailer#chargeback_notice -> DisputeEvidence.seller_response_due_at (app/mailers/contacting_creator_mailer.rb:116)",
+      "Checkout::BuyerCurrencyEligibility#eligible? -> Checkout::BuyerCurrencyEligibility#eligible (app/services/checkout/buyer_currency_eligibility.rb:65)",
+      "Checkout::BuyerCurrencyQuote#id -> StripeDeferredPaymentIntent#stripe_fx_quote_id (app/services/checkout/buyer_currency_quote.rb:36)",
+      "RSpec[spec/sidekiq/create_global_sales_tax_summary_report_job_spec%2Erb:5:1]#it \"raises an argument error if the year is out of bounds\" -> CreateGlobalSalesTaxSummaryReportJob#perform (spec/sidekiq/create_global_sales_tax_summary_report_job_spec.rb:25)",
+      "RSpec[spec/sidekiq/create_global_sales_tax_summary_report_job_spec%2Erb:5:1]#it \"raises an argument error if the month is out of bounds\" -> CreateGlobalSalesTaxSummaryReportJob#perform (spec/sidekiq/create_global_sales_tax_summary_report_job_spec.rb:29)",
+      "RSpec[spec/sidekiq/create_global_sales_tax_summary_report_job_spec%2Erb:5:1]::RSpec[32:3]::RSpec[57:5]#it \"creates a summary CSV with correct headers, country/state breakdown, and sends email\" -> CreateGlobalSalesTaxSummaryReportJob#perform (spec/sidekiq/create_global_sales_tax_summary_report_job_spec.rb:74)",
+      "RSpec[spec/sidekiq/create_global_sales_tax_summary_report_job_spec%2Erb:5:1]::RSpec[32:3]::RSpec[118:5]#it \"normalizes country names using common_name\" -> CreateGlobalSalesTaxSummaryReportJob#perform (spec/sidekiq/create_global_sales_tax_summary_report_job_spec.rb:127)",
+      "RSpec[spec/sidekiq/create_global_sales_tax_summary_report_job_spec%2Erb:5:1]::RSpec[32:3]::RSpec[137:5]#it \"falls back to ip_country when country is nil\" -> CreateGlobalSalesTaxSummaryReportJob#perform (spec/sidekiq/create_global_sales_tax_summary_report_job_spec.rb:146)",
+      "RSpec[spec/sidekiq/create_global_sales_tax_summary_report_job_spec%2Erb:5:1]::RSpec[32:3]::RSpec[156:5]#it \"groups purchases with no country as Unknown\" -> CreateGlobalSalesTaxSummaryReportJob#perform (spec/sidekiq/create_global_sales_tax_summary_report_job_spec.rb:165)",
+      "RSpec[spec/sidekiq/create_global_sales_tax_summary_report_job_spec%2Erb:5:1]::RSpec[32:3]::RSpec[202:5]#it \"nets the pre-cutover refund from the sale month and reports only the post-cutover refund in its own month\" -> CreateGlobalSalesTaxSummaryReportJob#perform (spec/sidekiq/create_global_sales_tax_summary_report_job_spec.rb:224)"
+    ],
+    "mvp_added": [
+      "SendPreorderSellerSummaryWorker#perform -> Preorder.authorization_successful (app/sidekiq/send_preorder_seller_summary_worker.rb:16)",
+      "SendWorkflowInstallmentWorker#recipient_matches_current_audience? -> Subscription#cancelled? (app/sidekiq/send_workflow_installment_worker.rb:212)",
+      "SendWorkflowPostEmailsJob#follower_confirmation_times_by_id -> Follower.active (app/sidekiq/send_workflow_post_emails_job.rb:485)",
+      "NotifyFailedRefundExceptionJob#handling_summary -> Credit.failed_refund_fee_reversals (app/sidekiq/notify_failed_refund_exception_job.rb:61)",
+      "ChargeDeclinedReminderWorker#perform -> Subscription#india_card_mandate_reliability_enabled? (app/sidekiq/charge_declined_reminder_worker.rb:9)",
+      "ChargeDeclinedReminderWorker#perform -> Subscription#alive? (app/sidekiq/charge_declined_reminder_worker.rb:10)",
+      "SendMembershipsPriceUpdateEmailsJob#perform -> SubscriptionPlanChange.applicable_for_product_price_change_as_of (app/sidekiq/send_memberships_price_update_emails_job.rb:8)",
+      "ResizeOversizedAssetPreviewWorker#perform -> Deletable#deleted? (app/sidekiq/resize_oversized_asset_preview_worker.rb:19)",
+      "ChargePreorderWorker#perform -> Preorder#charge! (app/sidekiq/charge_preorder_worker.rb:15)",
+      "AlertOnBlockedEstablishedSubscribersJob#live_subscription_ids_among -> Subscription.active (app/sidekiq/alert_on_blocked_established_subscribers_job.rb:205)"
+    ]
+  }
+}

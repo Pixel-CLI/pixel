@@ -576,7 +576,7 @@ impl<'a> Walker<'a> {
     /// How a function takes `self`, from its first parameter as the tree
     /// gives it (D42): `self_parameter`'s `&` and `mut` tokens, or the type
     /// of `self: T`.
-    fn self_kind(&self, function: Node) -> SelfKind {
+    pub(super) fn self_kind(&self, function: Node) -> SelfKind {
         let first = function
             .child_by_field_name("parameters")
             .and_then(|params| {

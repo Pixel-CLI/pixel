@@ -1,0 +1,29 @@
+{
+  "tree_sha256": "1f591e40c32109ddb4f1fc2450870d988a5b180d10c70cbb0b2161b4cbb9f949",
+  "tracked": 18782,
+  "version": [
+    "pixel 0.12.9",
+    "commit: fc9992768c20407a26822aaf9cf305910b1e6422",
+    "target: aarch64-apple-darwin"
+  ],
+  "runs": [
+    {
+      "index_ms": 1341,
+      "graph_ms": 4903,
+      "total_ms": 7121,
+      "symbols": 93697
+    },
+    {
+      "index_ms": 1340,
+      "graph_ms": 4515,
+      "total_ms": 6752,
+      "symbols": 93697
+    },
+    {
+      "index_ms": 1396,
+      "graph_ms": 4135,
+      "total_ms": 6747,
+      "symbols": 93697
+    }
+  ]
+}
