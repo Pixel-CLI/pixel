@@ -1,0 +1,1 @@
+**graph:** In a Cargo workspace, Rust `who-calls` can now show probable callers in files outside a package. The result names the `lib.rs` or `main.rs` that connects the modules. Rename ignores these suggestions.
