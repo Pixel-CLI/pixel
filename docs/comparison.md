@@ -5,7 +5,8 @@ pixel wins, and — with the same amount of space — where it loses. Every numb
 links to the measurement that produced it, and the harnesses are committed so
 you can re-run them on your own repository.
 
-Measured 2026-09-21 on an Apple M2 / 16 GiB: pixel 0.4.0, **GitNexus 1.6.12**
+Graph comparison refreshed 2026-12-28 on an M5 Pro with Pixel 0.12.9 and
+GitNexus 1.6.12. Earlier work measured 2026-09-21 on an Apple M2 / 16 GiB: pixel 0.4.0, **GitNexus 1.6.12**
 (`737634705`), **semble 0.6.0**, **stacklit** (`6aa0176`); natural-language
 search re-measured on 2026-09-27 on pixel 0.6.0, beside WarpGrep's run of the
 same day. Newer versions may differ. Method and raw data:
@@ -41,14 +42,14 @@ before any benchmark on this page.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="bench/charts/impact-recall-dark.svg">
-  <img alt="Blast radius recall at depth 1 by corpus: pixel 1.00 on Rust and TypeScript, 0.90 and 0.56 on the two Ruby repos; GitNexus 0.87, 0.88, 1.00, 0.68." src="bench/charts/impact-recall-light.svg">
+  <img alt="Blast radius recall at depth 1 by corpus: pixel 1.00 on Rust and TypeScript, 1.00 and 0.68 on the two Ruby repos; GitNexus 0.87, 0.88, 1.00, 0.68." src="bench/charts/impact-recall-light.svg">
 </picture>
 
 **Blast radius on Rust and TypeScript.** Across 29 hand-verifiable cases, pixel
 returned every true caller on both languages (recall 1.00 / 1.00) against
 GitNexus' 0.87 / 0.88 — including on GitNexus' own TypeScript codebase.
-Answers arrive ~2.8× faster (153 ms vs 432 ms p50) and 2.4× smaller (4.5 KB vs
-11.0 KB). ([measurement](bench/vs-gitnexus.md#blast-radius-impact--impact--29-cases-4-repos-3-languages))
+Average case medians were 23 ms and 299 ms. Mean response sizes were
+4.8 KB and 10.8 KB. [Method and cases](bench/vs-gitnexus.md)
 
 **Git history as a first-class surface.** `search-history`, `dig-history`,
 `file-history`, `plan-rollback` — "when did this break", "what was the last
@@ -102,20 +103,10 @@ pixel's own directories, against `pixel list-areas` at 2 392 tokens for 24 %. It
 wins 3 of 4 repos. (Its "~250 tokens" headline holds on small repos only — 2.5–3.1k
 on the larger two.) ([measurement](bench/vs-landscape.md#repo-map--stacklit-vs-pixel-4-repos))
 
-**Ruby.** GitNexus finds callers pixel misses (recall 1.00 vs 0.90, 0.68 vs
-0.56). pixel's graph does not model call sites at the **top level of Ruby script
-files** (`appraisal/*.rb`, `db/seeds/*.rb`) — no enclosing symbol to attach the
-edge to. Its text index has those lines and `find-symbol` prints
-`lower bound — N same-name call site(s) unresolved`, but `impact` returns nothing.
-Ruby-heavy codebase with significant top-level script code: this will bite you.
-
-**Noisy answers on dynamic Ruby.** Asked about `application` in dd-trace-rb,
-pixel returns 8 files at depth 1 and not one is a caller; GitNexus returns none.
-Eight confident wrong answers cost an agent more than silence. (An earlier
-revision reported a corpus-level precision loss, 0.85 against 0.89. That figure
-averaged in the two Ruby corpora, whose truth sets are incomplete by
-construction, and is withdrawn — over the 16 cases where precision is scorable,
-pixel leads 0.98 to 0.94.)
+**Ruby output size.** Both tools matched on caller recall (1.00 on alonetone,
+0.68 on dd-trace-rb). GitNexus sent fewer bytes on each sample. Both missed
+`application` and `development`. The matcher excludes calls without
+parentheses, so these rows cannot establish precision on Ruby.
 
 **Ignored files can leak into search results.** A file created after the last
 full `build-index` is picked up by the live overlay refresh with no git ignore
@@ -127,7 +118,7 @@ queryable until the next rebuild. Found while building this benchmark; run
 persisted PDG with taint findings, API route/shape/impact maps, multi-repo
 contract groups, a web UI, generated wikis — all GitNexus, no pixel equivalent.
 
-**Disk, with history.** pixel's comparable index is 8.6 MB against GitNexus'
+**Disk, with history (September only).** Pixel's comparable index was 8.6 MB against GitNexus'
 184 MB on the same repo, but the history database added ~849 MB in that run
 (225 MB db + 624 MB WAL). That was before the history index moved to FTS5
 trigram indexes and gained a default ceiling of 256 MiB and 365 days of diffs.

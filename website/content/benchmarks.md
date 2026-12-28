@@ -81,20 +81,19 @@ Later commands reuse the index and read only what changed. One repository on one
 
 ## Against GitNexus
 
-The jobs both tools do: 29 blast-radius cases on four repositories in Rust, TypeScript and Ruby, with callers found by grep as the ground truth. GitNexus 1.6.12 and Pixel 0.4.0, same machine, September 2026.
+GitNexus 1.6.12 and Pixel 0.12.9 ran on the same M5 Pro on December 28, 2026. We checked direct callers against source matches on four repositories in Rust, TypeScript and Ruby.
 
 | | Pixel | GitNexus |
 | --- | --- | --- |
-| Callers found (recall, 29 cases) | 0.86 | 0.84 |
-| Median time per answer | **153 ms** | 432 ms |
-| Mean answer size | **4.5 KB** | 11.0 KB |
-| Cold index of Pixel's repository | **9.3 s, 8.6 MB** | 28.7 s, 184 MB |
+| Caller file recall, 29 cases | 0.91 | 0.84 |
+| Mean of case medians | **23 ms** | 299 ms |
+| Mean answer size | **4.8 KB** | 10.8 KB |
 | Git history and Git operations | **Yes** | No |
 | Cypher queries, taint analysis, API route maps | No | **Yes** |
-| Callers in Ruby (two repositories) | 0.90 and 0.56 | **1.00 and 0.68** |
+| Caller file recall in Ruby (two repositories) | 1.00 and 0.68 | 1.00 and 0.68 |
 | Licence | **MIT** | PolyForm Noncommercial |
 
-Recall is a tie at this sample size: Pixel finds every caller in Rust and TypeScript, GitNexus does better on Ruby. The index comparison covers one repository only. [Full method and raw rows](https://github.com/Pixel-CLI/pixel/blob/main/docs/bench/vs-gitnexus.md)
+Pixel found more caller files in four cases and tied on the other 25. GitNexus returned smaller answers on both Ruby samples. The matcher misses Ruby calls without parentheses. Each case had a warm-up and five timed CLI runs. [Method, limitations and rows](https://github.com/Pixel-CLI/pixel/blob/main/docs/bench/vs-gitnexus.md)
 
 ## On whole agent tasks
 

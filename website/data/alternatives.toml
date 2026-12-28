@@ -73,10 +73,10 @@ pitch = "A code graph for agents, served as 17 MCP tools."
 about = "A code graph for coding agents, served as MCP tools, with Cypher queries over the graph."
 measure = "head-to-head"
 bench = "against-gitnexus"
-answer = '''Both answer "who calls this" from a code graph, and on 29 blast-radius cases they find as many callers: 0.86 against 0.84, a tie at this sample size. Pixel answers faster and adds Git history and guarded Git writes. GitNexus queries its graph in Cypher, traces taint and maps API routes, and finds more callers in Ruby.'''
-wins = "Cypher queries, taint analysis, API route maps, and callers in Ruby."
+answer = '''On 29 cases, Pixel 0.12.9 found more direct caller files in four and tied GitNexus 1.6.12 on the rest. Pixel answered faster in this run and offers Git history and guarded writes. GitNexus returned smaller answers on both Ruby samples and supports Cypher queries, taint analysis and API route maps.'''
+wins = "Cypher queries, taint analysis, API route maps and smaller answers on the Ruby samples."
 more = "The 29 cases"
-checked = 2026-09-25
+checked = 2026-12-28
 
   [tool.traits]
   how = "A tree-sitter graph in LadybugDB, queried in Cypher; embeddings optional"
@@ -88,26 +88,19 @@ checked = 2026-09-25
   [[tool.row]]
   label = "Callers found (29&nbsp;cases)"
   matrix = "callers"
-  pixel = "0.86"
+  pixel = "0.91"
   other = "0.84"
 
   [[tool.row]]
-  label = "Median answer"
-  pixel = "153&nbsp;ms"
-  other = "432&nbsp;ms"
+  label = "Mean of case medians"
+  pixel = "23&nbsp;ms"
+  other = "299&nbsp;ms"
   win = "pixel"
 
   [[tool.row]]
   label = "Mean answer size"
-  pixel = "4.5&nbsp;KB"
-  other = "11.0&nbsp;KB"
-  win = "pixel"
-  page = true
-
-  [[tool.row]]
-  label = "Cold index of Pixel's repository"
-  pixel = "9.3&nbsp;s, 8.6&nbsp;MB"
-  other = "28.7&nbsp;s, 184&nbsp;MB"
+  pixel = "4.8&nbsp;KB"
+  other = "10.8&nbsp;KB"
   win = "pixel"
   page = true
 
@@ -126,9 +119,8 @@ checked = 2026-09-25
 
   [[tool.row]]
   label = "Callers in Ruby (two repositories)"
-  pixel = "0.90 and 0.56"
+  pixel = "1.00 and 0.68"
   other = "1.00 and 0.68"
-  win = "other"
   page = true
 
   [[tool.row]]

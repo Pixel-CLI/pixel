@@ -10,4 +10,4 @@ Both parse a repository into a graph of symbols and calls. GitNexus serves it as
 
 ## Choosing
 
-Pick GitNexus to query the graph in Cypher, trace tainted data or map API routes, or when most of your code is Ruby. Pick Pixel for faster answers, Git history and guarded Git writes, and an MIT licence for commercial use.
+Pick GitNexus to query the graph in Cypher, trace tainted data or map API routes, or for smaller answers on the Ruby samples. Pick Pixel for faster answers, Git history and guarded Git writes, and an MIT licence for commercial use.

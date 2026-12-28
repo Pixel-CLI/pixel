@@ -18,7 +18,7 @@ the one light-mode slot that sits under 3:1 on the light surface.
 import json
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[2]
+ROOT = Path(__file__).resolve().parents[3]
 OUT = ROOT / "docs/bench/charts"
 
 THEME = {
@@ -58,32 +58,6 @@ def legend(t, items, x, y):
                    f'fill="{t["ink2"]}">{esc(label)}</text>')
         dx += 26 + int(len(label) * 6.9)   # 6.9px/char at 11.5px + swatch + gutter
     return out
-
-
-def bar_h(t, rows, title, subtitle, unit, note):
-    """Horizontal emphasis bars: one highlighted series, the rest as context."""
-    w, top, lh = 760, 86, 40
-    h = top + lh * len(rows) + 54
-    s = head(w, h, t, title, subtitle)
-    x0, xw = 150, 520
-    mx = max(r[1] for r in rows)
-    for i, (label, val, emph) in enumerate(rows):
-        y = top + i * lh
-        bw = max(3, round(xw * val / mx))
-        color = t["s1"] if emph else t["muted"]
-        s.append(f'<text x="{x0-12}" y="{y+16}" text-anchor="end" font-family="{FONT}" '
-                 f'font-size="12.5" font-weight="{600 if emph else 400}" '
-                 f'fill="{t["ink"] if emph else t["ink2"]}">{esc(label)}</text>')
-        s.append(f'<rect x="{x0}" y="{y+5}" width="{bw}" height="13" rx="4" fill="{color}"/>')
-        s.append(f'<text x="{x0+bw+8}" y="{y+16}" font-family="{FONT}" font-size="12" '
-                 f'font-weight="{600 if emph else 400}" fill="{t["ink"] if emph else t["ink2"]}" '
-                 f'>{val:,}'.replace(",", " ") + f' {esc(unit)}</text>')
-    s.append(f'<line x1="{x0}" y1="{top-6}" x2="{x0}" y2="{top+lh*len(rows)-6}" '
-             f'stroke="{t["axis"]}" stroke-width="1"/>')
-    s.append(f'<text x="24" y="{h-18}" font-family="{FONT}" font-size="11" '
-             f'fill="{t["muted"]}">{esc(note)}</text>')
-    s.append("</svg>")
-    return "\n".join(s)
 
 
 def bar_grouped(t, groups, series, title, subtitle, note, ymax=1.0):
@@ -195,7 +169,7 @@ def load(p):
 def main():
     OUT.mkdir(parents=True, exist_ok=True)
 
-    imp = {Path(p).stem.replace("impact-", ""): load(f"docs/bench/vs-gitnexus/raw/{Path(p).name}")
+    imp = {Path(p).stem.replace("impact-", ""): load(f"docs/bench/vs-gitnexus/raw/2026-12-28/{Path(p).name}")
            for p in ("impact-rust.json", "impact-typescript.json",
                      "impact-ruby-alonetone.json", "impact-ruby-ddtrace.json")}
 
@@ -226,20 +200,12 @@ def main():
             for r in ("pixel", "alonetone", "dd-trace-rb", "GitNexus")}
 
     charts = {
-        "context-tax": lambda t: bar_h(
-            t,
-            [("GitNexus", 19700, False), ("pixel", 4160, True),
-             ("semble", 980, False), ("stacklit", 420, False)],
-            "Always-on context cost",
-            "tokens every turn carries before any question is answered — lower is better",
-            "tok",
-            "MCP tool schemas measured by live handshake + injected files. pixel is lightest only against GitNexus."),
         "impact-recall": lambda t: bar_grouped(
             t, labels,
             [("pixel", "s1", px), ("GitNexus", "s2", gn)],
             "Blast radius: share of true callers found",
             "recall at depth 1 against grep-derived call sites — 29 cases, higher is better",
-            "pixel wins Rust and TypeScript; GitNexus wins both Ruby corpora."),
+            "Pixel 0.12.9 found more callers on Rust and TypeScript. Both tools tied on the Ruby samples."),
         "retrieval-recall": lambda t: bar_grouped(
             t, [r[0] for r in rorder],
             [("semble", "s1", sem), ("pixel search-meaning", "s2", sme),

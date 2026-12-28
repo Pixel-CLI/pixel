@@ -1,0 +1,28 @@
+{
+  "truth": [
+    "acquire_with_state_root",
+    "apply_managed_markers",
+    "read_regular_bounded"
+  ],
+  "dirty_files": 3,
+  "pixel_ms_p50": 62.0,
+  "pixel_bytes": 8106,
+  "pixel_rc": 0,
+  "pixel_found": [
+    "acquire_with_state_root",
+    "apply_managed_markers",
+    "read_regular_bounded"
+  ],
+  "pixel_recall": 1.0,
+  "pixel_raw_head": "{\n  \"affected_processes\": [],\n  \"affected_processes_total\": 0,\n  \"base\": \"index\",\n  \"caps\": [],\n  \"changed_files\": 3,\n  \"consumer_limit\": 20,\n  \"consumers\": [\n    {\n      \"basis\": \"calls\",\n      \"caller\": \"crates/pixel-index/src/delta.rs#DeltaState::load#method\",\n      \"line\": 41,\n      \"of\": \"crates/pixel-index/src/index.rs#read_regular_bounded#function\",\n      \"path\": \"crates/pixel-index/src/del",
+  "gitnexus_ms_p50": 220.9,
+  "gitnexus_bytes": 774,
+  "gitnexus_rc": 0,
+  "gitnexus_found": [
+    "acquire_with_state_root",
+    "apply_managed_markers",
+    "read_regular_bounded"
+  ],
+  "gitnexus_recall": 1.0,
+  "gitnexus_raw_head": "Changes: 3 files, 4 symbols\nAffected processes: 4\nRisk level: medium\n\nChanged symbols:\n  Function read_regular_bounded \u2192 crates/pixel-index/src/index.rs\n  Function apply_managed_markers \u2192 crates/pixel-install/src/config.rs\n  Impl RepositoryLock \u2192 crates/pixel-ops/src/lock.rs\n  Function acquire_with_state_root \u2192 crates/pixel-ops/src/lock.rs\n\nAffected execution flows:\n  \u2022 Failed_graph_upda"
+}
