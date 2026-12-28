@@ -151,8 +151,8 @@ mod tests;
 pub(crate) use bindings::generics_at;
 pub(crate) use cfg::opposite_options;
 pub(crate) use extract::{
-    PARSE_BUDGET, binding_origin, callback_name_visible, calls_local_item, item_guards,
-    parse_within, same_receiver,
+    PARSE_BUDGET, binding_origin, borrow_path, callback_name_visible, calls_local_item,
+    item_guards, parse_within, same_receiver,
 };
 pub(crate) use manifest::is_manifest;
 use mvp_model::Lang;

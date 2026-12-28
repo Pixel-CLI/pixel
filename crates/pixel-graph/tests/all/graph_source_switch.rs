@@ -1690,3 +1690,114 @@ fn glob() { use other::*; pick(); }
     update_file(&root, &db, path).unwrap();
     assert_eq!(hits(), expected);
 }
+
+#[test]
+fn a_possible_borrow_explains_the_receiver_without_claiming_an_earlier_trait_step() {
+    const SOURCE: &str = "struct Worker;
+impl Worker {
+    fn recv(&self) -> u8 { 11 }
+    fn send(&mut self) -> u8 { 33 }
+    fn run(&mut self) -> u8 { self.recv() }
+    fn owned(mut self) -> u8 { self.recv() + self.send() }
+}
+trait Run { fn alternative(&mut self) -> u8; }
+impl Run for Worker {
+    fn alternative(&mut self) -> u8 { self.recv() }
+}
+#[cfg(extra)]
+macro_rules! add {
+    () => {
+        trait Extra { fn recv(&mut self) -> u8; }
+        impl Extra for Worker { fn recv(&mut self) -> u8 { 22 } }
+    }
+}
+#[cfg(extra)]
+add!();
+struct Other;
+impl Other { fn run(&mut self) -> u8 { self.recv() } }
+mod hidden {
+    struct Worker;
+    impl Worker { fn run(&mut self) -> u8 { self.recv() } }
+}
+impl Worker {
+    #[cfg(extra)] fn conditional(&self) {}
+    fn invoke(&mut self) { self.conditional(); }
+}
+";
+    let (_dir, root, db) = built(RustSource::Mvp);
+    let path = "src/lib.rs";
+    let changed = SOURCE.replace("fn run(&mut self)", "fn run(&self)");
+    saves_store_what_a_full_build_stores(
+        &root,
+        &db,
+        &[
+            (path, Some(SOURCE)),
+            (path, Some(&changed)),
+            (path, Some(SOURCE)),
+        ],
+    );
+    let hits = |name: &str| {
+        let store = GraphStore::open(&db).unwrap();
+        let target = id(&store, path, &format!("Worker::{name}"));
+        let sym = store.symbol_by_id(target).unwrap().unwrap();
+        let mut found: Vec<_> =
+            pixel_graph::mvp_adapter::rust_via::indirect_callers(&root, &store, &sym)
+                .unwrap()
+                .into_iter()
+                .map(|(edge, label)| {
+                    assert_eq!(edge.tier, Tier::Probable);
+                    assert_eq!(edge.dst_id, target);
+                    assert_eq!(edge.receiver.as_deref(), Some(".self"));
+                    assert_eq!(edge.site_byte, None);
+                    let src = store.symbol_by_id(edge.src_id).unwrap().unwrap();
+                    (edge.site_line, src.name, label)
+                })
+                .collect();
+        found.sort();
+        found
+    };
+    let mut expected = vec![
+        (5, "run".into(), "&mut self -> &self".into()),
+        (6, "owned".into(), "self -> &self".into()),
+        (10, "alternative".into(), "&mut self -> &self".into()),
+    ];
+    assert_eq!(hits("recv"), expected);
+    assert_eq!(
+        hits("send"),
+        [(6, "owned".into(), "self -> &mut self".into())]
+    );
+    assert!(hits("conditional").is_empty());
+    let store = GraphStore::open(&db).unwrap();
+    let target = id(&store, path, "Worker::recv");
+    let sym = store.symbol_by_id(target).unwrap().unwrap();
+    assert!(
+        store
+            .edges_to(target, Some(EdgeKind::Calls))
+            .unwrap()
+            .is_empty()
+    );
+    let plan = pixel_graph::rename::plan(&store, &root, &sym, "renamed").unwrap();
+    assert_eq!(
+        plan.files[path].iter().map(|e| e.line).collect::<Vec<_>>(),
+        [3]
+    );
+    fs::write(root.join(path), changed).unwrap();
+    assert!(hits("recv").is_empty());
+    update_file(&root, &db, path).unwrap();
+    expected.remove(0);
+    assert_eq!(hits("recv"), expected);
+    let store = GraphStore::open(&db).unwrap();
+    let target = id(&store, path, "Worker::recv");
+    let calls = store.edges_to(target, Some(EdgeKind::Calls)).unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!((calls[0].tier, calls[0].site_line), (Tier::Exact, 5));
+    let conflict = format!(
+        "{SOURCE}\ntrait Earlier {{ fn recv(&mut self) -> u8; }}\nimpl Earlier for Worker {{ fn recv(&mut self) -> u8 {{ 22 }} }}"
+    );
+    fs::write(root.join(path), conflict).unwrap();
+    update_file(&root, &db, path).unwrap();
+    assert!(
+        hits("recv").is_empty(),
+        "a second visible method can win at the first receiver step"
+    );
+}
