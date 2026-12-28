@@ -728,3 +728,49 @@ impl<S: Sink> Sink for &mut S {}
     assert_eq!(calls[0].site_line, 3);
     assert!(unresolved_named(&db, "mark").is_empty());
 }
+
+#[test]
+fn a_macro_in_another_module_preserves_only_the_first_inherent_self_match() {
+    const CALLER: &str = "pub mod util;
+pub struct Parser;
+impl Parser {
+    fn view(&self) {}
+    pub fn inspect(&self) { self.view(); }
+}
+";
+    const MACRO: &str = "macro_rules! add { () => { pub struct Other; } }
+add!();
+";
+    let (_dir, root, db) = built(RustSource::Mvp);
+    let different = CALLER.replace("inspect(&self)", "inspect(&mut self)");
+    saves_store_what_a_full_build_stores(
+        &root,
+        &db,
+        &[
+            ("src/lib.rs", Some(CALLER)),
+            ("src/util.rs", Some(MACRO)),
+            ("src/lib.rs", Some(&different)),
+        ],
+    );
+    // A generated trait for &mut Parser could intercept the call.
+    assert_eq!(unresolved_named(&db, "view"), ["src/lib.rs view 5 .self"]);
+    let store = GraphStore::open(&db).unwrap();
+    let caller = id(&store, "src/lib.rs", "Parser::inspect");
+    assert!(
+        store
+            .edges_from(caller, Some(EdgeKind::Calls))
+            .unwrap()
+            .is_empty()
+    );
+    drop(store);
+    saves_store_what_a_full_build_stores(&root, &db, &[("src/lib.rs", Some(CALLER))]);
+    let store = GraphStore::open(&db).unwrap();
+    let caller = id(&store, "src/lib.rs", "Parser::inspect");
+    let target = id(&store, "src/lib.rs", "Parser::view");
+    let calls = store.edges_from(caller, Some(EdgeKind::Calls)).unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].dst_id, target);
+    assert_eq!(calls[0].tier, Tier::Exact);
+    assert_eq!(calls[0].site_line, 5);
+    assert!(unresolved_named(&db, "view").is_empty());
+}

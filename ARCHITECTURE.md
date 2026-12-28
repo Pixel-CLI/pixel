@@ -931,9 +931,11 @@ envelope talks to the daemon socket directly.
   <extractor>`; absent with `v1`, so that graph is the one built before
   the switch existed), and a graph whose source differs from the
   switch's, or from the imported commit and extractor, is not current: the
-  next read rebuilds it whole. Rust rule version 5 records direct calls
-  on `&mut self` separately so resolution starts with the mutable reference.
-  Graph extractor 56 invalidates previously resolved rows on upgrade.
+  next read rebuilds it whole. Rust rule version 6 distinguishes direct calls
+  on `&self` and `&mut self`. Even with unexpanded item macros, an
+  unconditional inherent method in the same impl with the matching borrow
+  wins at the first receiver step.
+  Graph extractor 57 invalidates previously resolved rows on upgrade.
   Where pixel-mvp cannot index (no
   `Cargo.toml` at the root, the root is not the top level of a git work
   tree, a tracked `.pixel/`), the graph keeps this resolver's Rust edges

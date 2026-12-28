@@ -252,10 +252,7 @@ fn self_is_the_impl_type_and_a_type_is_read_where_it_is_written() {
     // A typed `self` is what its type says: `Box<Self>` is a `Box`.
     assert_eq!(
         receivers(source, "b"),
-        [
-            (2, Receiver::SelfValue),
-            (3, typed(1, &["Box|Self", "Self"]))
-        ]
+        [(2, Receiver::RefSelf), (3, typed(1, &["Box|Self", "Self"]))]
     );
     // The block declares an item, so it is a scope (2) and `Local` is read in it.
     assert_eq!(receivers(source, "go"), [(8, typed(2, &["Local"]))]);
