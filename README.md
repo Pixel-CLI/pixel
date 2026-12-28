@@ -72,7 +72,7 @@ Need more than the brief? `pixel setup` drops a `pixel` skill into each agent's 
 | where is X defined? | `pixel find-symbol 'X'` |
 | who calls X? | `pixel who-calls '<uid>'` |
 | what breaks if I change X? | `pixel impact '<uid>' --depth 1` |
-| outline of this 2,000-line file? | `pixel list-signatures <file>` — **median −94.5%** read volume |
+| outline of this 2,000-line file? | `pixel list-signatures <file>` — **median −94.3%** read volume |
 | just this one function | `pixel pack-context '<uid>' --budget 1500` |
 
 <p align="center">
@@ -86,10 +86,10 @@ Need more than the brief? `pixel setup` drops a `pixel` skill into each agent's 
 | | without Pixel | with Pixel |
 |---|---|---|
 | Same Codex question on Requests (one recorded run) | 1 min 58 s | **36 s** |
-| Requests `models.py`: full read vs. outline | 10,365 tokens* | **641 tokens*** (−94%) |
-| 8 large open-source files: full read vs. outline | 100% | **median 5.5%** (−94.5%) |
+| Requests `models.py`: full read vs. outline | 10,365 tokens* | **734 tokens*** (−93%) |
+| 8 large open-source files: full read vs. outline | 100% | **median 5.7%** (−94.3%) |
 
-<sub>*Estimated tokens (bytes ÷ 4), Pixel 0.8.0 (the Codex run, Pixel 0.5.x), no billed cost. Every number has a protocol, and we publish the losses too: [benchmarks](https://pixel-cli.dev/benchmarks/).</sub>
+<sub>*Estimated tokens (bytes ÷ 4), Pixel 0.12.9 (the Codex run, Pixel 0.5.x), no billed cost. Every number has a protocol, and we publish the losses too: [benchmarks](https://pixel-cli.dev/benchmarks/).</sub>
 
 ## 🆚 Alternatives
 
