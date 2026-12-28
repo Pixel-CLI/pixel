@@ -109,6 +109,16 @@ pub fn plan(
     if sym.name == new_name {
         return Err("rename: new name is the old name".to_string());
     }
+    if sym.kind == crate::SymbolKind::Method
+        && store
+            .is_trait_signature(sym.id)
+            .map_err(|e| e.to_string())?
+    {
+        return Err(
+            "rename: a required trait method must be renamed together with its implementations"
+                .to_string(),
+        );
+    }
     let files = file_paths(store)?;
     let def_path = files
         .get(&sym.file_id)

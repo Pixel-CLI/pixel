@@ -248,7 +248,8 @@ pub const EXTRACTOR_VERSION_KEY: &str = "extractor_version";
 /// 61: Rust resolves Self::function paths within the same inherent impl (#1349).
 /// 62: resolve matching first-step self calls in Rust trait defaults (#1349).
 /// 63: track Cargo manifests and the Rust source selected at the root (#1349).
-pub const EXTRACTOR_VERSION: &str = "63";
+/// 64: store required Rust trait methods as typed call targets (#1349).
+pub const EXTRACTOR_VERSION: &str = "64";
 
 /// A full build alone chooses the Rust resolver. The unavailable marker
 /// cannot distinguish a missing Cargo.toml from a failed index refresh
@@ -1168,6 +1169,9 @@ fn store_file_rows(
             )?;
             if s.trait_impl {
                 store.mark_trait_impl(id)?;
+            }
+            if s.trait_signature {
+                store.mark_trait_signature(id)?;
             }
             if s.module_decl {
                 store.mark_module_decl(id)?;
