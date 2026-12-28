@@ -22,10 +22,10 @@
 </p>
 
 <p align="center">
-  <img src="docs/examples/pixel-prompt-submit-comparison.webp" width="1000" alt="Recorded Codex run on Requests, Pixel on the left and without Pixel on the right (each pane cropped to its left half): the same repository question reports 36 seconds with Pixel and 1 minute 58 seconds without, after additional searches and file reads." />
+  <img src="docs/examples/pixel-prompt-submit-comparison.webp" width="1000" alt="One Codex session pair on Requests. The left pane receives a Pixel brief and the right pane searches and reads files. Both panes are cropped." />
 </p>
 
-<p align="center"><sub>Same question, same repo, same Codex. <b>36 s</b> with Pixel. <b>1 min 58 s</b> without. One recorded run, sped up uniformly — <a href="docs/motion/prompt-submit/README.md">source and limits</a>.</sub></p>
+<p align="center"><sub>One recorded pair on Requests, sped up for playback. Pixel is on the left. The recording illustrates the workflow. <a href="docs/motion/prompt-submit/README.md">Question and limits</a>.</sub></p>
 
 ---
 
@@ -85,11 +85,10 @@ Need more than the brief? `pixel setup` drops a `pixel` skill into each agent's 
 
 | | without Pixel | with Pixel |
 |---|---|---|
-| Same Codex question on Requests (one recorded run) | 1 min 58 s | **36 s** |
 | Requests `models.py`: full read vs. outline | 10,365 tokens* | **734 tokens*** (−93%) |
 | 8 large open-source files: full read vs. outline | 100% | **median 5.7%** (−94.3%) |
 
-<sub>*Estimated tokens (bytes ÷ 4), Pixel 0.12.9 (the Codex run, Pixel 0.5.x), no billed cost. Every number has a protocol, and we publish the losses too: [benchmarks](https://pixel-cli.dev/benchmarks/).</sub>
+<sub>*Estimated tokens (bytes ÷ 4), Pixel 0.12.9, no billed cost. Every number has a protocol, and we publish the losses too: [benchmarks](https://pixel-cli.dev/benchmarks/).</sub>
 
 ## 🆚 Alternatives
 
