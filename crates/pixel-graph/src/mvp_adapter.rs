@@ -872,7 +872,7 @@ pub fn rust_rows_in(
                 Tier::Probable
             },
             site_line: edge.line,
-            site_byte: mvp_index::rust::Context::binding_byte(&edge.context),
+            site_byte: mvp_index::rust::Context::site_byte(&edge.context),
             receiver: if kind == EdgeKind::Calls {
                 receiver
             } else {

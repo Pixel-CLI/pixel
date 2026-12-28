@@ -18,7 +18,7 @@ fn receivers(src: &str, callee: &str) -> Vec<(u32, Receiver)> {
         .iter()
         .zip(contexts(&x))
         .filter_map(|(site, context)| match context.form {
-            Form::Method { name, receiver } if name == callee => Some((site.line, receiver)),
+            Form::Method { name, receiver, .. } if name == callee => Some((site.line, receiver)),
             _ => None,
         })
         .collect()

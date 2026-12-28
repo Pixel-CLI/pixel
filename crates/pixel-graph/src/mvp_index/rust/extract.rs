@@ -1329,7 +1329,12 @@ impl<'a> Walker<'a> {
                     EdgeKind::Call,
                     line(field),
                     format!("{shown}.{name}"),
-                    Form::Method { name, receiver },
+                    Form::Method {
+                        name,
+                        receiver,
+                        byte: (!self.cfg.is_empty() && shown == "self")
+                            .then_some(field.start_byte() as u32),
+                    },
                 );
             }
             "generic_function" => {

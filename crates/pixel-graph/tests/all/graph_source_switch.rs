@@ -1531,7 +1531,7 @@ impl Dir {
     #[cfg(alternate)]
     fn link_dir(&self) {}
     #[cfg(not(alternate))]
-    fn primary(&self) { self.link_dir(); }
+    fn primary(&self) { self.link_dir(); } fn shared(&self) { self.link_dir(); }
     #[cfg(alternate)]
     fn secondary(&self) { self.link_dir(); }
 }
@@ -1545,7 +1545,10 @@ impl Dir {
     );
     assert_eq!(
         unresolved_named(&db, "link_dir"),
-        ["src/lib.rs link_dir 10 .self"]
+        [
+            "src/lib.rs link_dir 10 .self",
+            "src/lib.rs link_dir 8 .self"
+        ]
     );
     saves_store_what_a_full_build_stores(&root, &db, &[("src/lib.rs", Some(SOURCE))]);
     let store = GraphStore::open(&db).unwrap();
@@ -1564,8 +1567,23 @@ impl Dir {
         let mut expected = SOURCE.lines().map(str::to_owned).collect::<Vec<_>>();
         for row in [decl, site] {
             let value = &mut expected[row as usize - 1];
-            *value = value.replace("link_dir", "create_dir");
+            *value = value.replacen("link_dir", "create_dir", 1);
         }
         assert_eq!(edited, format!("{}\n", expected.join("\n")));
     }
+    // The token still matches at the same byte, but the guard has changed.
+    fs::write(
+        root.join("src/lib.rs"),
+        SOURCE.replace("not(alternate)", "not(something)"),
+    )
+    .unwrap();
+    let target = store
+        .symbol_by_uid("src/lib.rs#Dir::link_dir#method")
+        .unwrap()
+        .unwrap();
+    let error = pixel_graph::rename::plan(&store, &root, &target, "create_dir").unwrap_err();
+    assert!(
+        error.contains("src/lib.rs changed since indexing"),
+        "{error}"
+    );
 }

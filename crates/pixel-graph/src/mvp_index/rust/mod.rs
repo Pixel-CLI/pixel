@@ -235,8 +235,13 @@ pub enum Form {
     /// of its first argument, which gives `Self` when the path names a
     /// trait's method (`Tr::m(&mut x)`).
     PathCall { path: Vec<String>, first: Argument },
-    /// A method call `receiver.name(…)`.
-    Method { name: String, receiver: Receiver },
+    /// A method call `receiver.name(…)`. Guarded self calls carry the
+    /// field offset so rename cannot claim a shared call on the same line.
+    Method {
+        name: String,
+        receiver: Receiver,
+        byte: Option<u32>,
+    },
     /// Nothing an item could be: a local or parameter called by name, a path
     /// rooted at a generic parameter, a callee shape the rules do not read.
     Opaque,
@@ -903,13 +908,17 @@ impl Leaf {
 
 impl Context {
     /// Avoid decoding every unrelated edge in the adapter.
-    pub(crate) fn binding_byte(encoded: &str) -> Option<u32> {
-        if encoded.starts_with("binding")
-            && let Form::Binding { byte, .. } = Self::decode(encoded)?.form
-        {
-            return Some(byte);
+    pub(crate) fn site_byte(encoded: &str) -> Option<u32> {
+        if !encoded.starts_with("binding") && !encoded.starts_with("guarded") {
+            return None;
         }
-        None
+        match Self::decode(encoded)?.form {
+            Form::Binding { byte, .. }
+            | Form::Method {
+                byte: Some(byte), ..
+            } => Some(byte),
+            _ => None,
+        }
     }
 
     pub fn encode(&self) -> String {
@@ -938,7 +947,19 @@ impl Context {
                 ],
             ),
             Form::PathCall { path, first } => ("pathcall", vec![join(path), first.encode()]),
-            Form::Method { name, receiver } => ("method", vec![name.clone(), receiver.encode()]),
+            Form::Method {
+                name,
+                receiver,
+                byte: None,
+            } => ("method", vec![name.clone(), receiver.encode()]),
+            Form::Method {
+                name,
+                receiver,
+                byte: Some(byte),
+            } => (
+                "guarded",
+                vec![name.clone(), receiver.encode(), byte.to_string()],
+            ),
             Form::Opaque => ("opaque", Vec::new()),
             Form::Use { path, leaf } => ("use", vec![join(path), leaf.encode().to_owned()]),
         };
@@ -977,7 +998,12 @@ impl Context {
                 path: split(field(3)?),
                 first: Argument::decode(field(4)?)?,
             },
-            "method" => Form::Method {
+            tag @ ("method" | "guarded") => Form::Method {
+                byte: if tag == "guarded" {
+                    Some(number(field(5)?)?)
+                } else {
+                    None
+                },
                 name: field(3)?.to_owned(),
                 receiver: Receiver::decode(field(4)?)?,
             },
@@ -1735,6 +1761,7 @@ mod contract_tests {
                 scope: 2,
                 cfg: Vec::new(),
                 form: Form::Method {
+                    byte: None,
                     name: "go".to_owned(),
                     receiver: Receiver::Type(TypeRef {
                         scope: 1,
@@ -1757,6 +1784,7 @@ mod contract_tests {
                 scope: 1,
                 cfg: Vec::new(),
                 form: Form::Method {
+                    byte: Some(71),
                     name: "run".to_owned(),
                     receiver: Receiver::Ctor {
                         scope: 1,
