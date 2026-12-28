@@ -246,7 +246,8 @@ pub const EXTRACTOR_VERSION_KEY: &str = "extractor_version";
 /// 59: Rust prefers the first inherent self match under shared impl guards (#1349).
 /// 60: Rust distinguishes attributes on sibling items from those on an impl (#1349).
 /// 61: Rust resolves Self::function paths within the same inherent impl (#1349).
-pub const EXTRACTOR_VERSION: &str = "61";
+/// 62: resolve matching first-step self calls in Rust trait defaults (#1349).
+pub const EXTRACTOR_VERSION: &str = "62";
 
 /// True iff the graph's rows were written by the current extractor, from
 /// the Rust and Ruby sources the switches ask for now
