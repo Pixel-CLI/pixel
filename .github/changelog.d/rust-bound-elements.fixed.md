@@ -1,0 +1,1 @@
+**graph:** Rust `who-calls` shows probable callers through a boxed enum field or a vector element when the declaration and method share a file. The result names the container. Rename skips these suggestions.

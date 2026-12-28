@@ -3160,3 +3160,82 @@ fn launch(task: Task, away: external::Task) {
     change(lib, &format!("{LIB}impl Task {{ fn run(&self) {{}} }}"));
     check("Task::run", &[]);
 }
+
+#[test]
+fn element_calls_follow_the_declared_container_and_the_innermost_binding() {
+    const SOURCE: &str =
+        "pub enum Node { Nested { child: Box<Node> }, Many(Vec<Node>), Text(Box<Other>) }
+impl Node {
+    fn active(&self) -> bool {
+        match *self {
+            Node::Nested { ref child } => child.active(),
+            Node::Many(ref nodes) => nodes.iter().map(|n| n.active()).all(|v| v),
+            Node::Text(ref other) => other.active(),
+        }
+    }
+}
+fn prune(mut nodes: Vec<Node>, mut others: Vec<Other>) {
+    nodes.retain(|n| n.active());
+    for n in nodes { n.active(); }
+    for n in &others { n.active(); }
+    others.retain(|n| n.active());
+}
+fn shadow(nodes: Vec<Node>, other: Other) {
+    for n in nodes { let n = &other; n.active(); }
+}
+fn generic<Node: Probe>(nodes: Vec<Node>) {
+    for n in nodes { n.active(); }
+}
+pub struct Other;
+trait Probe { fn active(&self) -> bool; }
+impl Probe for Other { fn active(&self) -> bool { false } }
+";
+    let (_dir, root, db) = built(RustSource::Mvp);
+    let path = "src/lib.rs";
+    let callers = || {
+        let store = GraphStore::open(&db).unwrap();
+        let file = store.file_by_path(path).unwrap().unwrap();
+        let target = store
+            .symbols_in_file(file.id)
+            .unwrap()
+            .into_iter()
+            .find(|sym| sym.qualified == "Node::active")
+            .unwrap();
+        let mut rows = vec![];
+        for (edge, via) in
+            pixel_graph::mvp_adapter::rust_via::indirect_callers(&root, &store, &target).unwrap()
+        {
+            assert_eq!(edge.dst_id, target.id);
+            assert_eq!(edge.tier, Tier::Probable);
+            assert_eq!(edge.site_byte, None);
+            let caller = store.symbol_by_id(edge.src_id).unwrap().unwrap();
+            rows.push((edge.site_line, caller.name, via));
+        }
+        rows.sort();
+        rows
+    };
+    saves_store_what_a_full_build_stores(&root, &db, &[(path, Some(SOURCE))]);
+    assert_eq!(
+        callers(),
+        vec![
+            (5, "active".into(), "Box<Node>".into()),
+            (6, "active".into(), "Vec<Node>".into()),
+            (12, "prune".into(), "Vec<Node>".into()),
+            (13, "prune".into(), "Vec<Node>".into()),
+        ]
+    );
+    let changed = SOURCE
+        .replace("Box<Node>", "Box<Other>")
+        .replace("Vec<Node>", "Vec<Other>");
+    fs::write(root.join(path), &changed).unwrap();
+    assert!(
+        callers().is_empty(),
+        "a stale graph cannot identify the new element"
+    );
+    fs::write(root.join(path), SOURCE).unwrap();
+    saves_store_what_a_full_build_stores(&root, &db, &[(path, Some(&changed))]);
+    assert!(
+        callers().is_empty(),
+        "changing only the field or parameter type retires the caller"
+    );
+}
