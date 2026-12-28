@@ -7,8 +7,8 @@
 
 use super::{line, token};
 use crate::mvp_index::rust::{
-    Leaf, PARSE_BUDGET, binding_origin, item_guards, opposite_options, parse_within, same_receiver,
-    use_leaves,
+    Leaf, PARSE_BUDGET, binding_origin, borrow_path, item_guards, opposite_options, parse_within,
+    same_receiver, use_leaves,
 };
 use crate::store::{EdgeKind, EdgeRow, GraphStore, StoreError, SymbolRow, Tier};
 use std::path::Path;
@@ -23,8 +23,12 @@ pub(super) fn callers(
         "SELECT DISTINCT enclosing_symbol_id,site_line,receiver FROM unresolved_calls
           WHERE name=?1 AND file_id=?2 AND kind='calls' AND enclosing_symbol_id IS NOT NULL
             AND (receiver IS NULL OR receiver='.self')
-            AND EXISTS (SELECT 1 FROM symbols WHERE name=?1 AND file_id=?2
-                        AND qualified=?3 AND id<>?4)",
+            AND (EXISTS (SELECT 1 FROM symbols WHERE name=?1 AND file_id=?2
+                         AND qualified=?3 AND id<>?4)
+                 OR (receiver='.self' AND EXISTS (
+                     SELECT 1 FROM symbols AS caller WHERE caller.id=enclosing_symbol_id
+                     AND substr(caller.qualified,1,length(caller.qualified)-length(caller.name))
+                         =substr(?3,1,length(?3)-length(?1)))))",
     )?;
     let sites = stmt
         .query_map(
@@ -60,7 +64,8 @@ pub(super) fn callers(
     let Some(scope) = def.parent() else {
         return Ok(vec![]);
     };
-    let Some(label) = branch(&src, scope, def, &target.name) else {
+    let guard = branch(&src, scope, def, &target.name);
+    if guard.is_none() && (scope.kind() != "declaration_list" || !unique_method(store, target)?) {
         return Ok(vec![]);
     };
     let mut hits = vec![];
@@ -71,9 +76,22 @@ pub(super) fn callers(
         let Some(caller) = function(&src, root, &sym) else {
             continue;
         };
-        if receiver.is_some() && !same_receiver(&src, caller, def) {
-            continue;
-        }
+        let via = if let Some(label) = &guard {
+            if (receiver.is_some() && !same_receiver(&src, caller, def))
+                || !in_scope(scope, caller, receiver.is_some())
+            {
+                continue;
+            }
+            label.clone()
+        } else {
+            if receiver.is_none() {
+                continue;
+            }
+            let Some(path) = borrow_path(&src, caller, def) else {
+                continue;
+            };
+            path.to_owned()
+        };
         if shared(&src, scope, caller, &target.name, site, receiver.is_some()) {
             hits.push((
                 EdgeRow {
@@ -86,7 +104,7 @@ pub(super) fn callers(
                     receiver,
                     callee: Some(target.name.clone()),
                 },
-                label.clone(),
+                via,
             ));
         }
     }
@@ -117,6 +135,16 @@ fn function<'a>(src: &[u8], root: Node<'a>, sym: &SymbolRow) -> Option<Node<'a>>
     found
 }
 
+// A second method for the same owner may be an earlier trait candidate.
+// Even when both definitions are visible, their order is not evidence.
+fn unique_method(store: &GraphStore, target: &SymbolRow) -> Result<bool, StoreError> {
+    Ok(store.conn().query_row(
+        "SELECT count(*)=1 FROM symbols WHERE file_id=?1 AND name=?2 AND qualified=?3",
+        rusqlite::params![target.file_id, target.name, target.qualified],
+        |r| r.get(0),
+    )?)
+}
+
 fn branch(src: &[u8], scope: Node, def: Node, name: &str) -> Option<String> {
     let alternatives: Vec<_> = scope
         .named_children(&mut scope.walk())
@@ -144,18 +172,18 @@ fn branch(src: &[u8], scope: Node, def: Node, name: &str) -> Option<String> {
     Some(format!("cfg({})", item_guards(src, def).first()?))
 }
 
-fn shared(src: &[u8], scope: Node, caller: Node, name: &str, site: u32, method: bool) -> bool {
-    let Some(body) = caller.child_by_field_name("body") else {
-        return false;
-    };
+fn in_scope(scope: Node, caller: Node, method: bool) -> bool {
     match scope.kind() {
         "declaration_list"
             if method
                 && caller.parent() == Some(scope)
                 && scope.parent().is_some_and(|p| {
                     p.kind() == "impl_item" && p.child_by_field_name("trait").is_none()
-                }) => {}
-        "block" if !method && body == scope => {}
+                }) =>
+        {
+            true
+        }
+        "block" if !method && caller.child_by_field_name("body") == Some(scope) => true,
         "source_file"
             if !method
                 && caller.parent().is_some_and(|p| {
@@ -164,9 +192,18 @@ fn shared(src: &[u8], scope: Node, caller: Node, name: &str, site: u32, method: 
                             && p.parent().is_some_and(|i| {
                                 i.kind() == "impl_item" && i.parent() == Some(scope)
                             }))
-                }) => {}
-        _ => return false,
+                }) =>
+        {
+            true
+        }
+        _ => false,
     }
+}
+
+fn shared(src: &[u8], scope: Node, caller: Node, name: &str, site: u32, method: bool) -> bool {
+    let Some(body) = caller.child_by_field_name("body") else {
+        return false;
+    };
     if !item_guards(src, caller).is_empty() {
         return false;
     }

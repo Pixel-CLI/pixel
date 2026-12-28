@@ -145,6 +145,71 @@ pub(crate) fn callback_name_visible(src: &[u8], node: Node, name: &str, paramete
     bindings::local_until(&Walker::new(src), node, name, parameter).is_none()
 }
 
+/// Rust Reference, "Method-call expressions". An inherent method
+/// requiring a borrow may be preceded by a trait candidate. Expose the
+/// adjustment as a possibility only. Never feed it into exact resolution.
+pub(crate) fn borrow_path(src: &[u8], caller: Node, target: Node) -> Option<&'static str> {
+    let owner = caller.parent()?.parent()?;
+    let provider = target.parent()?.parent()?;
+    for item in [owner, provider] {
+        if item.kind() != "impl_item"
+            || item.parent()?.kind() != "source_file"
+            || !item
+                .child_by_field_name("type")
+                .is_some_and(|ty| matches!(ty.kind(), "type_identifier" | "generic_type"))
+        {
+            return None;
+        }
+    }
+    if provider.child_by_field_name("trait").is_some()
+        || (owner != provider
+            && (owner.child_by_field_name("trait").is_none()
+                || impl_key(src, owner)? != impl_key(src, provider)?))
+    {
+        return None;
+    }
+    let walker = Walker::new(src);
+    for node in [owner, provider, caller, target] {
+        for attr in attribute_items(node) {
+            if !walker.conjuncts(attr).is_empty()
+                || !applied(src, attr)?.iter().all(|a| inert(&a.path))
+            {
+                return None;
+            }
+        }
+    }
+    match (walker.self_kind(caller), walker.self_kind(target)) {
+        (SelfKind::Value, SelfKind::Ref) => Some("self -> &self"),
+        (SelfKind::Value, SelfKind::RefMut) => Some("self -> &mut self"),
+        (SelfKind::RefMut, SelfKind::Ref) => Some("&mut self -> &self"),
+        _ => None,
+    }
+}
+
+/// Keep explicit lifetime parameters and bounds when comparing two
+/// implementation headers. A where clause or macro needs a richer model.
+fn impl_key<'a>(src: &'a [u8], node: Node) -> Option<(&'a [u8], &'a [u8])> {
+    if node.has_error()
+        || named_children(node)
+            .iter()
+            .any(|n| n.kind() == "where_clause")
+    {
+        return None;
+    }
+    let ty = node.child_by_field_name("type")?;
+    let params = node
+        .child_by_field_name("type_parameters")
+        .map_or(&[][..], |p| &src[p.byte_range()]);
+    let key = (params, &src[ty.byte_range()]);
+    if [key.0, key.1]
+        .iter()
+        .any(|s| s.contains(&b'!') || s.contains(&b'#'))
+    {
+        return None;
+    }
+    Some(key)
+}
+
 /// Keep the same first receiver step on both sides of a method query.
 pub(crate) fn same_receiver(src: &[u8], caller: Node, target: Node) -> bool {
     let walker = Walker::new(src);
@@ -730,26 +795,12 @@ impl<'a> Walker<'a> {
                     plain_top_level: true,
                     ..
                 }
-            ) || node.has_error()
-                || named_children(node)
-                    .iter()
-                    .any(|n| n.kind() == "where_clause")
-            {
+            ) {
                 continue;
             }
-            let Some(ty) = node.child_by_field_name("type") else {
+            let Some(key) = impl_key(self.src, node) else {
                 continue;
             };
-            let params = node
-                .child_by_field_name("type_parameters")
-                .map_or(&[][..], |p| &self.src[p.byte_range()]);
-            let key = (params, &self.src[ty.byte_range()]);
-            if [key.0, key.1]
-                .iter()
-                .any(|s| s.contains(&b'!') || s.contains(&b'#'))
-            {
-                continue;
-            }
             if node.child_by_field_name("trait").is_some() {
                 traits.push((id, key));
             } else {
