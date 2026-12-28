@@ -1502,3 +1502,36 @@ fn client() {
     );
     assert_eq!(references(&files), [edge("client", "ops::run", dest)]);
 }
+
+#[test]
+fn the_first_inherent_self_match_beats_a_blanket_trait_with_or_without_a_macro() {
+    // At the same receiver step the inherent method wins. An outer guard
+    // removes caller and callee together, unlike one on just the callee.
+    let extra = "trait Extra { fn view(self); } impl<T> Extra for T { fn view(self) {} }";
+    let generated = format!("macro_rules! add {{ () => {{ {extra} }} }} add!();");
+    for (competitor, guard, receiver) in [
+        (extra, "", "&self"),
+        (&generated, "#[cfg(test)]", "&self"),
+        (&generated, "", "self"),
+        (&generated, "#[cfg(test)]", "mut self"),
+    ] {
+        let src = format!(
+            "{competitor}
+struct Parser;
+{guard}
+impl Parser {{
+    fn view({receiver}) {{}}
+    fn inspect({receiver}) {{ self.view(); }}
+}}"
+        );
+        assert_eq!(
+            calls(&[("Cargo.toml", APP), ("src/lib.rs", &src)]),
+            [edge(
+                "Parser::inspect",
+                "self.view",
+                Some("src/lib.rs#Parser::view#method")
+            )],
+            "{src}"
+        );
+    }
+}
