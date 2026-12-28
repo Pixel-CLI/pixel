@@ -1587,3 +1587,106 @@ impl Dir {
         "{error}"
     );
 }
+
+#[test]
+fn shared_cfg_callers_explain_the_branch_in_scope_without_editing_shared_calls() {
+    const SOURCE: &str = "pub struct Dir;
+impl Dir {
+    #[cfg(x)] fn run(&self) {}
+    #[cfg(not(x))] fn run(&self) {}
+    fn shared(&self) { self.run(); }
+    #[cfg(x)] fn first(&self) { self.run(); } fn other_borrow(&mut self) { self.run(); }
+}
+fn a() {
+    #[cfg(x)] fn imp() {}
+    #[cfg(not(x))] fn imp() {}
+    imp();
+}
+fn b() {
+    #[cfg(x)] fn imp() {}
+    #[cfg(not(x))] fn imp() {}
+    imp();
+    let imp = || {};
+    imp();
+}
+#[cfg(unix)] fn pick() {}
+#[cfg(windows)] fn pick() {}
+#[cfg(not(any(unix, windows)))] fn pick() {}
+fn select() { use std::io::IsTerminal; pick(); }
+fn shadow(pick: fn()) { pick(); }
+fn local() { use other::pick; pick(); }
+mod other { pub fn pick() {} fn call() { pick(); } }
+fn guarded() { #[cfg(unix)] pick(); }
+impl Dir { fn ambiguous(&mut self) { self.run(); } }
+fn unconnected() { fn imp() {} imp(); }
+fn alias() { use other::pick as pick; pick(); }
+fn glob() { use other::*; pick(); }
+";
+    let (_dir, root, db) = built(RustSource::Mvp);
+    let path = "src/lib.rs";
+    let changed = SOURCE
+        .replace("cfg(not(x))", "cfg(y)")
+        .replace("cfg(windows)", "cfg(other)");
+    saves_store_what_a_full_build_stores(&root, &db, &[(path, Some(SOURCE))]);
+    let hits = || {
+        let store = GraphStore::open(&db).unwrap();
+        let file = store.file_by_path(path).unwrap().unwrap();
+        let mut found = vec![];
+        for sym in store.symbols_in_file(file.id).unwrap() {
+            for (edge, label) in
+                pixel_graph::mvp_adapter::rust_via::indirect_callers(&root, &store, &sym).unwrap()
+            {
+                assert_eq!(edge.tier, Tier::Probable);
+                assert_eq!(edge.dst_id, sym.id);
+                assert_eq!(edge.site_byte, None);
+                let caller = store.symbol_by_id(edge.src_id).unwrap().unwrap();
+                found.push((sym.start_line, caller.name, edge.site_line, label));
+            }
+        }
+        found.sort();
+        found
+    };
+    let expected = vec![
+        (3, "shared".into(), 5, "cfg(x)".into()),
+        (4, "shared".into(), 5, "cfg(not(x))".into()),
+        (9, "a".into(), 11, "cfg(x)".into()),
+        (10, "a".into(), 11, "cfg(not(x))".into()),
+        (14, "b".into(), 16, "cfg(x)".into()),
+        (15, "b".into(), 16, "cfg(not(x))".into()),
+        (20, "select".into(), 23, "cfg(unix)".into()),
+        (21, "select".into(), 23, "cfg(windows)".into()),
+        (
+            22,
+            "select".into(),
+            23,
+            "cfg(not(any(unix,windows)))".into(),
+        ),
+    ];
+    assert_eq!(hits(), expected);
+    let store = GraphStore::open(&db).unwrap();
+    let target = store
+        .symbol_by_uid("src/lib.rs#Dir::run#method")
+        .unwrap()
+        .unwrap();
+    let plan = pixel_graph::rename::plan(&store, &root, &target, "launch").unwrap();
+    let mut edited = SOURCE.to_owned();
+    for edit in plan.files[path].iter().rev() {
+        edited.replace_range(edit.start_byte..edit.end_byte, "launch");
+    }
+    assert_eq!(
+        edited,
+        SOURCE
+            .replacen("fn run", "fn launch", 1)
+            .replace("first(&self) { self.run", "first(&self) { self.launch")
+    );
+    fs::write(root.join(path), &changed).unwrap();
+    assert!(hits().is_empty(), "the indexed source has changed");
+    update_file(&root, &db, path).unwrap();
+    assert!(
+        hits().is_empty(),
+        "these alternatives need not be exhaustive"
+    );
+    fs::write(root.join(path), SOURCE).unwrap();
+    update_file(&root, &db, path).unwrap();
+    assert_eq!(hits(), expected);
+}

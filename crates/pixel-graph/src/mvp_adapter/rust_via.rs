@@ -13,21 +13,31 @@ use std::collections::{BTreeMap, VecDeque};
 use std::path::Path;
 use tree_sitter::Node;
 
+mod conditional;
 mod destructor;
 
 const MAX_CALLBACK_HOPS: usize = 2;
 
-/// Only callers_with_via asks for inferred paths. The two forms use
-/// distinct evidence and neither contributes an editable occurrence.
+/// Only callers_with_via asks for inferred paths. No inferred path
+/// contributes an editable occurrence.
 pub fn indirect_callers(
     root: &Path,
     store: &GraphStore,
     target: &SymbolRow,
 ) -> Result<Vec<(EdgeRow, String)>, StoreError> {
-    if target.kind == SymbolKind::Method && target.name == "drop" && super::rust_is_walled(store)? {
+    if !matches!(target.kind, SymbolKind::Function | SymbolKind::Method)
+        || !super::rust_is_walled(store)?
+    {
+        return Ok(vec![]);
+    }
+    if target.kind == SymbolKind::Method && target.name == "drop" {
         return destructor::callers(root, store, target);
     }
-    via_callback(root, store, target)
+    let mut hits = conditional::callers(root, store, target)?;
+    if target.kind == SymbolKind::Function {
+        hits.extend(via_callback(root, store, target)?);
+    }
+    Ok(hits)
 }
 
 /// Follow a supplied callback through a direct call and at most one
