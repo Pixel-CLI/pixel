@@ -1091,6 +1091,11 @@ envelope talks to the daemon socket directly.
   records both roots and any literal module parent or re-export root.
   Incoming queries check their freshness before showing the probable
   caller. This layout supplies no direct calls or rename locations.
+  Rust rule 39 and graph extractor 91 let incoming queries follow
+  a single trait bound on a generic parameter to its declaration.
+  For an associated type, its own bound must identify a trait in
+  the same source file. These suggestions stop at the trait contract
+  because an implementation can override a default method.
   The graph still uses its fallback when there is no `Cargo.toml` at
   the root, the root is not the top level of a Git worktree, or Git
   tracks `.pixel/`. It keeps this resolver's Rust edges

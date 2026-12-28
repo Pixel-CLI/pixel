@@ -273,7 +273,8 @@ pub const EXTRACTOR_VERSION_KEY: &str = "extractor_version";
 /// 86: update Rust caller hints for typed patterns and callbacks (#1349).
 /// 89: reuse Rust method probes for inferred crate roots (#1349).
 /// 90: refresh hints for Rust imports between loose packages (#1349).
-pub const EXTRACTOR_VERSION: &str = "90";
+/// 91: refresh Rust generic trait call hints (#1349).
+pub const EXTRACTOR_VERSION: &str = "91";
 
 /// A full build alone chooses the Rust resolver. The unavailable marker
 /// cannot distinguish a missing Cargo.toml from a failed index refresh
