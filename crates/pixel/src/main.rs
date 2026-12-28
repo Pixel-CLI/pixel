@@ -8175,3 +8175,6 @@ mod search_fallback_gate_tests;
 #[cfg(test)]
 #[path = "main_tests/hook_fail_open_tests.rs"]
 mod hook_fail_open_tests;
+
+#[cfg(test)]
+mod test_http;

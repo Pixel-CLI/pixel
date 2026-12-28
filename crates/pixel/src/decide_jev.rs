@@ -166,6 +166,7 @@ fn http_post(config: &JevConfig, body: &Value) -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_http::http_once;
     use serde_json::json;
 
     fn spec(text: &str, context: &str, labels: &[&str], criteria: &[(&str, &str)]) -> Spec {
@@ -258,43 +259,6 @@ mod tests {
         assert!(error.starts_with("jev response missing answers"), "{error}");
     }
 
-    /// A single loopback response server that records the first request
-    /// line, with a deadline so a missing connection fails fast.
-    fn http_once(status: &str, reply: String) -> (String, std::thread::JoinHandle<String>) {
-        use std::io::{Read, Write};
-
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
-        let status = status.to_string();
-        let server = std::thread::spawn(move || {
-            let deadline = std::time::Instant::now() + Duration::from_secs(5);
-            while std::time::Instant::now() < deadline {
-                let Ok((mut stream, _)) = listener.accept() else {
-                    std::thread::sleep(Duration::from_millis(10));
-                    continue;
-                };
-                // macOS hands the accepted socket the listener's O_NONBLOCK (Linux
-                // does not): without this the read below can fail with WouldBlock.
-                stream.set_nonblocking(false).unwrap();
-                stream
-                    .set_read_timeout(Some(Duration::from_secs(5)))
-                    .unwrap();
-                let mut request = [0; 1024];
-                let received = stream.read(&mut request).unwrap();
-                write!(
-                    stream,
-                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
-                    reply.len()
-                )
-                .unwrap();
-                return String::from_utf8_lossy(&request[..received]).into_owned();
-            }
-            String::new()
-        });
-        (base, server)
-    }
-
     #[test]
     fn http_post_targets_the_systemone_path_with_the_bearer_key_and_explains_status_errors() {
         let reply = answer(r#"{"yes": 0.75, "no": 0.25}"#, 0.7).to_string();
@@ -306,7 +270,7 @@ mod tests {
         };
         let response = http_post(&config, &json!({"model": "jev-latest"})).unwrap();
         assert_eq!(response, serde_json::from_str::<Value>(&reply).unwrap());
-        let request = server.join().unwrap();
+        let request = server.join().unwrap().expect("HTTP test server failed");
         assert!(
             request.starts_with("POST /v1/systemone HTTP/1.1"),
             "the hosted transport must target TypeSafe's endpoint: {request}"
@@ -336,7 +300,7 @@ mod tests {
             !error.contains("tsk-wrong"),
             "the key value must never enter an error string: {error}"
         );
-        server.join().unwrap();
+        server.join().unwrap().expect("HTTP test server failed");
 
         // A non-auth status carries the provider's body, not a key hint.
         let (base, server) = http_once("404 Not Found", r#"{"error":"unknown model"}"#.to_string());
@@ -349,7 +313,7 @@ mod tests {
             error,
             format!(r#"jev {base}/v1/systemone: HTTP 404: {{"error":"unknown model"}}"#)
         );
-        server.join().unwrap();
+        server.join().unwrap().expect("HTTP test server failed");
     }
 
     #[test]
