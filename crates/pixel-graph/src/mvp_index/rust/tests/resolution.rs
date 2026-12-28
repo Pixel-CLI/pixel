@@ -1672,14 +1672,13 @@ fn a_default_method_uses_its_own_trait_bound_at_the_first_receiver_step() {
 }
 
 #[test]
-fn a_default_method_requires_a_stable_first_step_and_an_indexed_body() {
-    // A blanket by-value method can win before the borrow. A trait
-    // signature alone has no corresponding symbol in the graph adapter.
+fn a_default_method_requires_a_stable_first_step_and_matching_guards() {
+    // A blanket by-value method can win before the borrow.
     for items in [
         "fn read(&self) {} fn run(self) where Self: Sized { self.read(); }",
         "fn read(&self) {} fn run(&mut self) { self.read(); }",
         "#[cfg(test)] fn read(&self) {} fn run(&self) { self.read(); }",
-        "fn read(&self); fn run(&self) { self.read(); }",
+        "#[cfg(test)] fn read(&self); fn run(&self) { self.read(); }",
         "#[rewrite] fn read(&self) {} fn run(&self) { self.read(); }",
         "extra!(); fn read(&self) {} fn run(&self) { self.read(); }",
     ] {
@@ -1687,6 +1686,66 @@ fn a_default_method_requires_a_stable_first_step_and_an_indexed_body() {
         assert_eq!(
             calls(&[("Cargo.toml", APP), ("src/lib.rs", &src)]),
             [edge("Read::run", "self.read", None)],
+            "{items}"
+        );
+    }
+}
+
+#[test]
+fn a_trait_impl_can_use_an_inherent_method_with_the_same_bounds_and_receiver() {
+    // A generated blanket method loses at the first receiver step only
+    // when the inherent method really applies to this instantiation.
+    let target = "impl<W: Bound> S<W> { fn target(&self) {} }";
+    let caller = "impl<W: Bound> Run for S<W> { fn run(&self) { self.target(); } }";
+    let hit = Some("src/lib.rs#S::target#method");
+    for (items, expected) in [
+        (format!("{target} {caller}"), hit),
+        (format!("{caller} {target}"), hit),
+        (format!("#[cfg(test)] {target} {caller}"), None),
+        (format!("#[rewrite] {target} {caller}"), None),
+        (format!("{target} #[rewrite] {caller}"), None),
+        (format!("{target} {target} {caller}"), None),
+        (
+            format!("{target} {caller}").replace("run(&self)", "run(&mut self)"),
+            None,
+        ),
+        (
+            format!("{target} {caller}").replace("fn target", "#[cfg(test)] fn target"),
+            None,
+        ),
+        (
+            format!("{target} {caller}").replace("fn target", "#[rewrite] fn target"),
+            None,
+        ),
+        (
+            format!("{target} {caller}").replace("fn run", "#[rewrite] fn run"),
+            None,
+        ),
+        (format!("{} {caller}", target.replace("S<W>", "S<B>")), None),
+        (
+            format!("{} {caller}", target.replace("Bound", "Bound + Clone")),
+            None,
+        ),
+        (
+            format!("{} {caller}", target.replace("S<W>", "S<W> where W: Clone")),
+            None,
+        ),
+        (format!("mod other {{ {target} }} {caller}"), None),
+        (
+            format!("{target} {caller}").replace("S<W>", "S<choose!(W)>"),
+            None,
+        ),
+        (
+            format!("{target} {caller}").replace("W: Bound", "#[cfg(unix)] W: Bound"),
+            None,
+        ),
+    ] {
+        let src = format!(
+            "generate!(); trait Bound {{}} struct S<W: Bound>(W); trait Run {{ fn run(&self); }} {items}"
+        );
+        assert_eq!(
+            calls(&[("Cargo.toml", APP), ("src/lib.rs", &src)]),
+            [edge("<S as Run>::run", "self.target", expected)],
             "{items}"
         );
     }

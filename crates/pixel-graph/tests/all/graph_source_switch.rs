@@ -1203,3 +1203,147 @@ fn a_member_manifest_save_updates_callers_in_an_unchanged_workspace() {
         assert!(tree_delta(&root, &db).unwrap().unwrap().fresh);
     }
 }
+
+#[test]
+fn required_methods_are_typed_targets_without_choosing_an_implementation() {
+    const SOURCE: &str = "pub mod util;
+pub trait Read {
+    fn read(&self);
+    fn run(&self) { self.read(); }
+}
+unsafe extern \"C\" { fn foreign(); }
+#[cfg(test)] mod tests { trait Hidden { fn hidden(&self); } }
+";
+    const USER: &str = "use crate::Read;
+pub fn use_reader(reader: &dyn Read) { reader.read(); }
+";
+    let (_dir, root, db) = built(RustSource::Mvp);
+    let blanket = format!("{USER}impl<T: Read> Read for &T {{ fn read(&self) {{}} }}\n");
+    let concrete = format!("{USER}struct File; impl Read for File {{ fn read(&self) {{}} }}\n");
+    let with_body = SOURCE.replace("read(&self);", "read(&self) {}");
+    saves_store_what_a_full_build_stores(
+        &root,
+        &db,
+        &[
+            ("src/lib.rs", Some(SOURCE)),
+            ("src/util.rs", Some(USER)),
+            ("src/lib.rs", Some(&with_body)),
+            ("src/util.rs", Some(&blanket)),
+            ("src/lib.rs", Some(SOURCE)),
+        ],
+    );
+    // A competing blanket impl blocks general receiver lookup. The
+    // enclosing trait bound still wins at the first self receiver step.
+    assert_eq!(
+        unresolved_named(&db, "read"),
+        ["src/util.rs read 2 .reader"]
+    );
+    saves_store_what_a_full_build_stores(&root, &db, &[("src/util.rs", Some(&concrete))]);
+    let store = GraphStore::open(&db).unwrap();
+    let target = id(&store, "src/lib.rs", "Read::read");
+    let mut calls: Vec<_> = store
+        .edges_to(target, Some(EdgeKind::Calls))
+        .unwrap()
+        .into_iter()
+        .map(|e| (e.site_line, e.src_id, e.tier))
+        .collect();
+    calls.sort_by_key(|e| e.0);
+    assert_eq!(
+        calls,
+        [
+            (2, id(&store, "src/util.rs", "use_reader"), Tier::Exact),
+            (4, id(&store, "src/lib.rs", "Read::run"), Tier::Exact),
+        ]
+    );
+    for name in ["hidden", "foreign"] {
+        assert!(
+            store.symbols_by_name(name, None, 1).unwrap().is_empty(),
+            "{name}"
+        );
+    }
+    let sym = store.symbol_by_id(target).unwrap().unwrap();
+    let error = pixel_graph::rename::plan(&store, &root, &sym, "fetch").unwrap_err();
+    assert!(error.contains("implementations"), "{error}");
+}
+
+#[test]
+fn required_methods_do_not_compete_with_v1_callers() {
+    let (_dir, root, db) = built(RustSource::V1);
+    let source = "struct Tty;
+impl Tty {
+    fn write(&self) {}
+    fn flush(&self) { self.write(); }
+}
+";
+    fs::write(root.join("src/lib.rs"), source).unwrap();
+    build_graph_from(&root, &db, RustSource::V1).unwrap();
+    let before = edges(&db);
+    assert!(
+        before
+            .iter()
+            .any(|e| e.contains("Tty::flush#method -> src/lib.rs#Tty::write#method calls exact"))
+    );
+    let added = format!("{source}trait Screen {{ fn write(&self); }}\n");
+    fs::write(root.join("src/lib.rs"), added).unwrap();
+    update_file(&root, &db, "src/lib.rs").unwrap();
+    assert_eq!(edges(&db), before);
+    build_graph_from(&root, &db, RustSource::V1).unwrap();
+    assert_eq!(edges(&db), before);
+}
+
+#[test]
+fn changing_an_inherent_bound_invalidates_a_trait_impl_call_and_its_rename() {
+    const SOURCE: &str = "pub mod util;
+pub trait Bound {}
+pub struct Reader<W: Bound>(W);
+pub trait Run { fn run(&self); }
+impl<W: Bound> Run for Reader<W> {
+    fn run(&self) { self.read(); }
+}
+impl<W: Bound> Reader<W> {
+    fn read(&self) {}
+}
+use util::Extra;
+";
+    const EXTRA: &str = "macro_rules! add { () => {
+    pub trait Extra { fn read(&self); }
+    impl<T> Extra for T { fn read(&self) {} }
+} }
+add!();
+";
+    let (_dir, root, db) = built(RustSource::Mvp);
+    let narrow = SOURCE.replace("impl<W: Bound> Reader", "impl<W: Bound + Clone> Reader");
+    saves_store_what_a_full_build_stores(
+        &root,
+        &db,
+        &[
+            ("src/lib.rs", Some(SOURCE)),
+            ("src/util.rs", Some(EXTRA)),
+            ("src/lib.rs", Some(&narrow)),
+        ],
+    );
+    let check = |body: &str, linked: bool| {
+        let store = GraphStore::open(&db).unwrap();
+        let target = id(&store, "src/lib.rs", "Reader::read");
+        let callers = store.edges_to(target, Some(EdgeKind::Calls)).unwrap();
+        let sym = store.symbol_by_id(target).unwrap().unwrap();
+        let plan = pixel_graph::rename::plan(&store, &root, &sym, "fetch").unwrap();
+        let mut edited = body.to_owned();
+        for edit in plan.files["src/lib.rs"].iter().rev() {
+            edited.replace_range(edit.start_byte..edit.end_byte, "fetch");
+        }
+        if linked {
+            assert_eq!(callers.len(), 1);
+            assert_eq!(callers[0].src_id, id(&store, "src/lib.rs", "Reader::run"));
+            assert_eq!(callers[0].tier, Tier::Exact);
+            assert_eq!(callers[0].site_line, 6);
+            assert_eq!(edited, body.replace("read", "fetch"));
+        } else {
+            assert!(callers.is_empty());
+            assert_eq!(edited, body.replace("fn read", "fn fetch"));
+        }
+    };
+    check(&narrow, false);
+    saves_store_what_a_full_build_stores(&root, &db, &[("src/lib.rs", Some(SOURCE))]);
+    check(SOURCE, true);
+}
