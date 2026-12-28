@@ -674,6 +674,7 @@ fn c19_a_row_the_store_cannot_read_back_is_refused_then_rebuilt() {
         "INSERT INTO call_hints VALUES (1,2,1,'peer',x'FF')",
         "INSERT INTO call_hints VALUES (1,2,1,'unknown','read')",
         "INSERT INTO call_hints VALUES (1,2,1,'macro','read')",
+        "INSERT INTO call_hints VALUES (1,2,1,'unique','')",
         "INSERT INTO call_hints VALUES (1,2,1,'wildcard','')",
         "INSERT INTO call_hints VALUES (1,2,1,'peer','')",
         "UPDATE files SET lang = 'python' WHERE path = 'b.rs'",
@@ -1721,6 +1722,10 @@ fn hints_follow_relinks_even_when_no_proven_edge_moves() {
         evidence: mvp_model::CallEvidence::SameLocal("read".to_owned()),
         ..hint.clone()
     };
+    let unique = mvp_model::CallHint {
+        evidence: mvp_model::CallEvidence::UniqueMethod("local store".to_owned()),
+        ..hint.clone()
+    };
     let wildcard = mvp_model::CallHint {
         evidence: mvp_model::CallEvidence::ExternPrelude("read".to_owned()),
         ..hint.clone()
@@ -1730,6 +1735,7 @@ fn hints_follow_relinks_even_when_no_proven_edge_moves() {
         local.clone(),
         rooted("a.rs"),
         rooted("b.rs"),
+        unique.clone(),
         wildcard.clone(),
     ];
     let files = &["a.rs", "b.rs"];
@@ -1749,6 +1755,7 @@ fn hints_follow_relinks_even_when_no_proven_edge_moves() {
         hint,
         local,
         wildcard,
+        unique,
     ]);
     let mut writer = Writer::open(dir.path(), None).unwrap();
     writer.publish(&first).unwrap();

@@ -1024,6 +1024,14 @@ envelope talks to the daemon socket directly.
   could shadow its crate name. Import lookup must reach the same crate
   as the extern prelude. Companion schema 13 tags each hint with its
   evidence kind and witness. Only `who-calls` reads these possibilities.
+  Rust rule version 28 and graph extractor 80 extend the local hints.
+  A method unique among indexed Rust methods can suggest a caller if
+  the untyped local spells the full visible owner name (ignoring ASCII
+  case and underscores in the local, minimum three bytes). A type path
+  at the head of the initializer takes precedence and must resolve in
+  the binding's scope. Dependencies and transformations can change the
+  actual type. Companion schema 14 keeps this evidence separate from
+  direct calls and prefers the two-method explanation when available.
   The graph still uses its fallback when there is no `Cargo.toml` at
   the root, the root is not the top level of a Git worktree, or Git
   tracks `.pixel/`. It keeps this resolver's Rust edges

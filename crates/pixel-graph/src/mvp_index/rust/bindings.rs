@@ -324,10 +324,40 @@ pub fn pattern_binds(src: &[u8], pattern: Node, ident: &str) -> bool {
     false
 }
 
+/// Only follow the spine of a call. A name in an argument, a string,
+/// another arm or a closure says nothing about the binding.
+fn initializer_path(w: &Walker, binding: Node) -> Option<Vec<String>> {
+    let source = match binding.kind() {
+        "match_arm" => binding.parent()?.parent()?,
+        "if_expression" | "while_expression" => binding.child_by_field_name("condition")?,
+        _ => binding,
+    };
+    let mut value = source.child_by_field_name("value")?;
+    for _ in 0..super::resolve::DEPTH {
+        value = match value.kind() {
+            "match_expression" => value.child_by_field_name("value")?,
+            "call_expression" => {
+                let function = value.child_by_field_name("function")?;
+                if function.kind() == "field_expression" {
+                    function.child_by_field_name("value")?
+                } else {
+                    let mut path = segments(w.src, function)?;
+                    if path.last()?.starts_with(char::is_lowercase) {
+                        path.pop();
+                    }
+                    return path.last()?.starts_with(char::is_uppercase).then_some(path);
+                }
+            }
+            _ => return None,
+        };
+    }
+    None
+}
+
 /// The type a method call's receiver is when the code states it (v1's
 /// `rust_receiver_type`): `self`, a local whose binding states a type, or a
 /// constructor written as the receiver itself (`Runner::new(root).run()`).
-pub fn receiver(w: &Walker, call: Node, value: Node) -> (Receiver, Option<u32>) {
+pub fn receiver(w: &Walker, call: Node, value: Node) -> (Receiver, Option<super::LocalBinding>) {
     let mut local = None;
     let receiver = match value.kind() {
         "self" => self_receiver(w, call),
@@ -346,7 +376,14 @@ pub fn receiver(w: &Walker, call: Node, value: Node) -> (Receiver, Option<u32>) 
                     _ => false,
                 };
                 if eligible && !binding.has_error() {
-                    local = u32::try_from(binding.start_byte()).ok();
+                    local =
+                        u32::try_from(binding.start_byte())
+                            .ok()
+                            .map(|at| super::LocalBinding {
+                                at,
+                                scope: w.scope_at(binding),
+                                path: initializer_path(w, binding).unwrap_or_default(),
+                            });
                 }
                 Receiver::Unknown
             }

@@ -43,6 +43,8 @@ pub enum CallEvidence {
     Macro,
     CrateRoot(String),
     SameLocal(String),
+    /// The local name or its initializer agrees with the method owner.
+    UniqueMethod(String),
     /// A named crate which an external wildcard import might shadow.
     ExternPrelude(String),
 }

@@ -162,7 +162,15 @@ use crate::mvp_index::codec;
 use crate::mvp_index::lang::{Extraction, Rules, World};
 
 /// Bumped by any change to the grammar or these rules.
-pub const VERSION: u32 = 27;
+pub const VERSION: u32 = 28;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LocalBinding {
+    at: u32,
+    scope: u32,
+    /// Type-like path at the head of the initializer, if present.
+    path: Vec<String>,
+}
 
 pub struct Rust;
 
@@ -252,7 +260,7 @@ pub enum Form {
         receiver: Receiver,
         byte: Option<u32>,
         /// Declaration byte for grouping local calls, never an edit location.
-        local: Option<u32>,
+        local: Option<LocalBinding>,
     },
     /// Nothing an item could be: a local or parameter called by name, a path
     /// rooted at a generic parameter, a callee shape the rules do not read.
@@ -992,9 +1000,17 @@ impl Context {
             Form::PathCall { path, first } => ("pathcall", vec![join(path), first.encode()]),
             Form::Method {
                 name,
-                local: Some(at),
+                local: Some(binding),
                 ..
-            } => ("local", vec![name.clone(), at.to_string()]),
+            } => (
+                "local",
+                vec![
+                    name.clone(),
+                    binding.at.to_string(),
+                    binding.scope.to_string(),
+                    join(&binding.path),
+                ],
+            ),
             Form::Method {
                 name,
                 receiver,
@@ -1052,7 +1068,11 @@ impl Context {
                 name: field(3)?.to_owned(),
                 receiver: Receiver::Unknown,
                 byte: None,
-                local: Some(number(field(4)?)?),
+                local: Some(LocalBinding {
+                    at: number(field(4)?)?,
+                    scope: number(field(5)?)?,
+                    path: split(field(6)?),
+                }),
             },
             tag @ ("method" | "guarded") => Form::Method {
                 local: None,

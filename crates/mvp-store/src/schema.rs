@@ -27,7 +27,8 @@ use crate::rows;
 /// 11: keep the crate root that justifies each possible call.
 /// 12: store the corroborating method name for a local receiver.
 /// 13: tag the evidence for each possible caller, including a crate name.
-pub const SCHEMA_VERSION: i64 = 13;
+/// 14: accept unique method evidence for untyped Rust locals.
+pub const SCHEMA_VERSION: i64 = 14;
 
 /// The version of the full check of [`shape`], named in every stamp
 /// (`checked`): bumped whenever the check gets stricter, so that no build
@@ -38,6 +39,7 @@ pub const CHECK_VERSION: u32 = 6;
 // duplicate caller lines. Keep macro, peer and root in their original order.
 pub(crate) const HINT_MACRO: &str = "macro";
 pub(crate) const HINT_PEER: &str = "peer";
+pub(crate) const HINT_UNIQUE: &str = "unique";
 pub(crate) const HINT_ROOT: &str = "root";
 pub(crate) const HINT_WILDCARD: &str = "wildcard";
 

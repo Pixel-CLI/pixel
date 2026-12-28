@@ -42,6 +42,7 @@ impl Store {
                     crate::schema::HINT_MACRO => mvp_model::CallEvidence::Macro,
                     crate::schema::HINT_PEER => mvp_model::CallEvidence::SameLocal(r.get(3)?),
                     crate::schema::HINT_ROOT => mvp_model::CallEvidence::CrateRoot(r.get(3)?),
+                    crate::schema::HINT_UNIQUE => mvp_model::CallEvidence::UniqueMethod(r.get(3)?),
                     crate::schema::HINT_WILDCARD => {
                         mvp_model::CallEvidence::ExternPrelude(r.get(3)?)
                     }

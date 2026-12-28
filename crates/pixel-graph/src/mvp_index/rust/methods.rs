@@ -1408,7 +1408,9 @@ impl Index<'_> {
 
     /// Rust Reference, "Scopes" and "Method-call expressions". Two
     /// methods on one untyped binding may suggest a visible type. A
-    /// dependency can implement the same pair, so this never proves a call.
+    /// single unique method may also agree with the full name of the
+    /// local or the path in its initializer. Neither establishes type
+    /// identity, as dependencies can supply the same method.
     pub(super) fn local_hints(&self) -> Vec<mvp_model::CallHint> {
         use super::{Context, Form};
         use mvp_model::{CallEvidence, CallHint, EdgeKind, SymbolKind};
@@ -1422,6 +1424,7 @@ impl Index<'_> {
                     .or_insert(Some(i));
             }
         }
+        let mut candidates = Vec::new();
         let mut groups = HashMap::default();
         for edge in self.world.edges {
             if edge.kind != EdgeKind::Call || !edge.context.starts_with("local") {
@@ -1433,7 +1436,7 @@ impl Index<'_> {
                 form:
                     Form::Method {
                         name,
-                        local: Some(at),
+                        local: Some(binding),
                         ..
                     },
             }) = Context::decode(&edge.context)
@@ -1471,10 +1474,36 @@ impl Index<'_> {
             if cfg::is_false(&caller) {
                 continue;
             }
-            let ty = self.as_caller(caller, || self.visible_owner(pos, owner, &name, i));
+            let ty = self.as_caller(caller.clone(), || {
+                self.visible_owner(pos, &[owner.to_owned()], &name, i)
+            });
+            let path = &binding.path;
+            let evidence = if path.is_empty() {
+                (ty.is_some()
+                    && local.len() >= 3
+                    && owner.eq_ignore_ascii_case(&local.replace('_', "")))
+                .then(|| format!("local {local}"))
+            } else if path.last().is_some_and(|last| last == owner) {
+                let at = Pos {
+                    scope: binding.scope,
+                    ..pos
+                };
+                self.as_caller(caller, || self.visible_owner(at, path, &name, i))
+                    .map(|_| format!("initializer {}", path.join("::")))
+            } else {
+                None
+            };
+            if let Some(witness) = evidence {
+                candidates.push(CallHint {
+                    src: edge.src.clone(),
+                    dst: target.uid.clone(),
+                    line: edge.line,
+                    evidence: CallEvidence::UniqueMethod(witness),
+                });
+            }
             if let Some(ty) = ty {
                 groups
-                    .entry((&edge.src, at, local, cfg))
+                    .entry((&edge.src, binding.at, local, cfg))
                     .or_insert_with(Vec::new)
                     .push((ty, edge, target, name));
             }
@@ -1507,17 +1536,22 @@ impl Index<'_> {
                 });
             }
         }
+        // Preserve the stronger explanation when both apply.
+        let peers: std::collections::HashSet<_> =
+            hints.iter().map(|h| (&h.src, &h.dst, h.line)).collect();
+        candidates.retain(|h| !peers.contains(&(&h.src, &h.dst, h.line)));
+        hints.extend(candidates);
         hints
     }
 
     fn visible_owner(
         &self,
         pos: Pos,
-        owner: &str,
+        owner: &[String],
         name: &str,
         target: usize,
     ) -> Option<(usize, u32)> {
-        let Res::Found(Def::Item(f, t)) = self.path(pos, &[owner.to_owned()], Ns::Type, 0) else {
+        let Res::Found(Def::Item(f, t)) = self.path(pos, owner, Ns::Type, 0) else {
             return None;
         };
         let ty = (f, t);
