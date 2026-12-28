@@ -1392,14 +1392,26 @@ mod tests {
 
         fn exists(&self, path: &std::path::Path) -> bool {
             let bin_path = self.root.join("bin").join("ollaya");
-            // Recognise the model store and its known subdirectories so the
-            // post-pull verification passes (issue #407).
-            if path == bin_path && self.binary_exists {
-                return true;
+            if path == bin_path {
+                return self.binary_exists;
             }
-            self.created_dirs
-                .iter()
-                .any(|d| d == path || path.starts_with(d))
+            // A successful pull writes a manifest. Treating every descendant of
+            // models/ as present hid the broken check for models/<name>:<tag>.
+            self.runs.iter().any(|(_, args, env)| {
+                let [command, model] = args.as_slice() else {
+                    return false;
+                };
+                let (name, tag) = model.split_once(':').unwrap_or((model, "latest"));
+                command == "pull"
+                    && env.iter().any(|(key, store)| {
+                        key == "OLLAYA_MODELS"
+                            && path
+                                == PathBuf::from(store)
+                                    .join("manifests/ollaya.dev/library")
+                                    .join(name)
+                                    .join(tag)
+                    })
+            })
         }
 
         fn create_dir(&mut self, path: &std::path::Path) -> Result<(), String> {
