@@ -1582,10 +1582,7 @@ impl Dir {
         .unwrap()
         .unwrap();
     let error = pixel_graph::rename::plan(&store, &root, &target, "create_dir").unwrap_err();
-    assert!(
-        error.contains("src/lib.rs changed since indexing"),
-        "{error}"
-    );
+    assert!(error.contains("src/lib.rs changed since indexing"));
 }
 
 #[test]
