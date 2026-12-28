@@ -45,17 +45,19 @@ pub enum Bound {
 /// last one winning), pattern and closure up to the function's parameters;
 /// `None` when no local binds it, and it is an item's name.
 pub fn local(w: &Walker, site: Node, ident: &str) -> Option<Bound> {
-    local_until(w, site, ident, false)
+    local_until(w, site, ident, false).map(|(bound, _)| bound)
 }
 
 /// A query following a parameter already knows its declaration. Only a
 /// binding between the use and that parameter can intercept the value.
-pub(super) fn local_until(
+/// Return the scope-introducing node too so the caller view can trace
+/// the exact declaration of an argument passed to drop.
+pub(super) fn local_until<'a>(
     w: &Walker,
-    site: Node,
+    site: Node<'a>,
     ident: &str,
     before_params: bool,
-) -> Option<Bound> {
+) -> Option<(Bound, Node<'a>)> {
     let at = site.start_byte();
     let mut node = site;
     while let Some(parent) = node.parent() {
@@ -67,7 +69,7 @@ pub(super) fn local_until(
                         && child.end_byte() <= at
                         && let Some(binding) = let_binding(w, child, ident)
                     {
-                        bound = Some(binding);
+                        bound = Some((binding, child));
                     }
                 }
                 if bound.is_some() {
@@ -78,7 +80,7 @@ pub(super) fn local_until(
             "function_item" | "closure_expression" => {
                 let params = parent.child_by_field_name("parameters");
                 if let Some(binding) = params.and_then(|p| params_binding(w, p, ident)) {
-                    return Some(binding);
+                    return Some((binding, parent));
                 }
                 if parent.kind() == "function_item" {
                     return None;
@@ -86,17 +88,17 @@ pub(super) fn local_until(
             }
             "for_expression" => {
                 if is_field(parent, "body", node) && field_binds(w, parent, "pattern", ident) {
-                    return Some(Bound::Untyped);
+                    return Some((Bound::Untyped, parent));
                 }
             }
             "match_arm" => {
                 if field_binds(w, parent, "pattern", ident) {
-                    return Some(Bound::Untyped);
+                    return Some((Bound::Untyped, parent));
                 }
             }
             "if_expression" | "while_expression" => {
                 if condition_binds(w, parent, node, site, ident) {
-                    return Some(Bound::Untyped);
+                    return Some((Bound::Untyped, parent));
                 }
             }
             kind if is_item(kind) => return None,

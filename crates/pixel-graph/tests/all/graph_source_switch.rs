@@ -1412,3 +1412,112 @@ pub fn run() {
         "{error}"
     );
 }
+
+#[test]
+fn explicit_drop_follows_the_owned_value_without_becoming_a_rename_site() {
+    const SOURCE: &str = "struct Guard;
+impl Drop for Guard {
+    fn drop(&mut self) {}
+}
+impl Guard {
+    fn open() -> Result<Self, ()> { Ok(Self) }
+    fn maybe() -> Option<Self> { Some(Self) }
+}
+fn release(slot: Guard) { drop(slot); }
+fn run() -> Result<(), ()> {
+    let lock = Guard::open()?;
+    drop(lock);
+    let guard = Guard::maybe();
+    drop(guard);
+    let Some(mut tty) = Guard::maybe() else { return Ok(()) };
+    drop(tty);
+    Ok(())
+}
+fn borrowed(slot: &Guard) { drop(slot); }
+fn shadow(slot: Guard) { let slot = 1; drop(slot); }
+fn blocker(slot: Guard) { let drop = |_| {}; drop(slot); }
+fn alias(slot: Guard) { use std::mem::forget as drop; drop(slot); }
+fn pattern(slot: Guard) { if let Some(slot) = Some(0) { drop(slot); } }
+fn wrong() { let guard = Guard::open(); drop(&guard); }
+fn generic<Guard>(slot: Guard) { drop(slot); }
+mod nested {
+    struct Guard;
+    fn unrelated(slot: Guard) { drop(slot); }
+}
+impl Guard {
+    async fn future() -> Option<Self> { None }
+    fn unrelated(_: fn() -> Option<Self>) -> u32 { 0 }
+}
+fn unrelated() {
+    let a = Guard::future();
+    let b = Guard::unrelated(Guard::maybe);
+    drop(a);
+    drop(b);
+}
+";
+    let (_dir, root, db) = built(RustSource::Mvp);
+    let file = root.join("src/lib.rs");
+    let shifted = SOURCE.replace("drop(lock);", "drop(&lock);");
+    saves_store_what_a_full_build_stores(
+        &root,
+        &db,
+        &[
+            ("src/lib.rs", Some(SOURCE)),
+            ("src/lib.rs", Some(&shifted)),
+            ("src/lib.rs", Some(SOURCE)),
+        ],
+    );
+    let hits = || {
+        let store = GraphStore::open(&db).unwrap();
+        let target = id(&store, "src/lib.rs", "Guard::drop");
+        let sym = store.symbol_by_id(target).unwrap().unwrap();
+        let via =
+            pixel_graph::mvp_adapter::rust_via::indirect_callers(&root, &store, &sym).unwrap();
+        assert!(
+            store
+                .edges_to(target, Some(EdgeKind::Calls))
+                .unwrap()
+                .is_empty()
+        );
+        let mut found: Vec<_> = via
+            .into_iter()
+            .map(|(edge, label)| {
+                assert_eq!(edge.tier, Tier::Probable);
+                assert_eq!(edge.dst_id, target);
+                assert_eq!(
+                    edge.src_id,
+                    id(
+                        &store,
+                        "src/lib.rs",
+                        if edge.site_line == 9 {
+                            "release"
+                        } else {
+                            "run"
+                        }
+                    )
+                );
+                (edge.site_line, label)
+            })
+            .collect();
+        found.sort_unstable();
+        found
+    };
+    let mut expected = vec![
+        (9, "drop(slot)".into()),
+        (12, "drop(lock)".into()),
+        (14, "drop(guard) -> Option<Guard>".into()),
+        (16, "drop(tty)".into()),
+    ];
+    assert_eq!(hits(), expected);
+    fs::write(&file, shifted).unwrap();
+    assert!(hits().is_empty(), "a stale graph cannot prove a binding");
+    update_file(&root, &db, "src/lib.rs").unwrap();
+    expected.remove(1);
+    assert_eq!(hits(), expected);
+    fs::write(file, format!("use std::mem::forget as drop;\n{SOURCE}")).unwrap();
+    update_file(&root, &db, "src/lib.rs").unwrap();
+    assert!(
+        hits().is_empty(),
+        "an imported function shadows the prelude"
+    );
+}
