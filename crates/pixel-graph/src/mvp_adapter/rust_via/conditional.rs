@@ -137,7 +137,7 @@ pub(super) fn function<'a>(src: &[u8], root: Node<'a>, sym: &SymbolRow) -> Optio
 
 // A second method for the same owner may be an earlier trait candidate.
 // Even when both definitions are visible, their order is not evidence.
-fn unique_method(store: &GraphStore, target: &SymbolRow) -> Result<bool, StoreError> {
+pub(super) fn unique_method(store: &GraphStore, target: &SymbolRow) -> Result<bool, StoreError> {
     Ok(store.conn().query_row(
         "SELECT count(*)=1 FROM symbols WHERE file_id=?1 AND name=?2 AND qualified=?3",
         rusqlite::params![target.file_id, target.name, target.qualified],

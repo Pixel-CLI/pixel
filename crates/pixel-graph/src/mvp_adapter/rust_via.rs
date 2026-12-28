@@ -16,6 +16,7 @@ use tree_sitter::Node;
 mod conditional;
 mod destructor;
 mod dispatch;
+mod elements;
 
 const MAX_CALLBACK_HOPS: usize = 2;
 
@@ -41,6 +42,17 @@ pub fn indirect_callers(
         hits.extend(dispatch::callers(root, store, target)?);
     }
     add_index_hints(root, store, target, &mut hits)?;
+    if target.kind == SymbolKind::Method {
+        let extra = elements::callers(root, store, target)?;
+        if !extra.is_empty() {
+            let mut seen: HashSet<_> = hits.iter().map(|(e, _)| (e.src_id, e.site_line)).collect();
+            hits.extend(
+                extra
+                    .into_iter()
+                    .filter(|(e, _)| seen.insert((e.src_id, e.site_line))),
+            );
+        }
+    }
     Ok(hits)
 }
 
