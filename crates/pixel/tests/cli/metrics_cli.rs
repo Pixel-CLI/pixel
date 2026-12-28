@@ -11,6 +11,53 @@ use serde_json::{Value, json};
 
 const PIXEL: &str = env!("CARGO_BIN_EXE_pixel");
 
+// Closing the reader before spawn avoids a race with a consumer such as head.
+fn closed_pipe() -> Stdio {
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    writer.into()
+}
+
+#[test]
+fn a_closed_stdout_should_not_turn_success_into_a_panic() {
+    let fixture = Fixture::new();
+    let args = ["scope-task", "--clear", "."];
+    let control = fixture.run(&args);
+    assert_success(&control);
+    assert!(!control.stdout.is_empty());
+    let out = fixture
+        .command()
+        .args(args)
+        .stdout(closed_pipe())
+        .output()
+        .unwrap();
+    assert_success(&out);
+}
+
+#[test]
+fn a_closed_stderr_should_not_make_a_hook_block_the_prompt() {
+    let fixture = Fixture::new();
+    let args = [
+        "run-hook",
+        "task-event",
+        "--provider",
+        "claude",
+        "--event",
+        "prompt-submit",
+        "--future-flag",
+    ];
+    let control = fixture.run(&args);
+    assert_success(&control);
+    assert!(String::from_utf8_lossy(&control.stderr).contains("--future-flag"));
+    let out = fixture
+        .command()
+        .args(args)
+        .stderr(closed_pipe())
+        .output()
+        .unwrap();
+    assert_success(&out);
+}
+
 #[test]
 fn execution_brief_is_visible_in_cli_help() {
     let fixture = Fixture::new();

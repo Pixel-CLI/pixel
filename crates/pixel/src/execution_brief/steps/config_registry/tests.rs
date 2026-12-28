@@ -167,6 +167,19 @@ fn a_maximum_bound_question_matches_a_zoom_constant() {
 }
 
 #[test]
+fn a_singular_byte_question_finds_a_plural_limit_documented_only_in_a_comment() {
+    let out = ask(
+        &[(
+            "limits.ts",
+            "// Rendered size cap\nexport const BRIEF_BYTES = 9800;\nexport const MAX_ZOOM = 17;\n",
+        )],
+        "where is the maximum byte size defined",
+    );
+    has(&out, &["BRIEF_BYTES | constant default 9800 | limits.ts:2"]);
+    lacks(&out, &["MAX_ZOOM"]);
+}
+
+#[test]
 fn a_maximum_pool_question_matches_the_pool_bound() {
     let out = ask(
         &[(
