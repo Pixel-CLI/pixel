@@ -306,8 +306,6 @@ impl Index<'_> {
         let scope = words.next()?.parse().ok()?;
         let written = words.next()?;
         let path: Vec<_> = written.split("::").map(str::to_owned).collect();
-        let owner = (*pairs.unique.get(name)?)?;
-        let target = (*pairs.methods.get(&(owner, name))?)?;
         let file = *self
             .by_path
             .get(self.world.symbols[*self.symbols.get(src)?].file.as_str())?;
@@ -316,6 +314,35 @@ impl Index<'_> {
             scope,
             module: self.sole_instance(file, scope)?,
         };
+        if shape == "field" {
+            let field = words.next()?;
+            let Res::Found(Def::Item(f, i)) = self.path(pos, &path, Ns::Type, 0) else {
+                return None;
+            };
+            let source = &self.files[f];
+            let item = &source.facts.items[i as usize];
+            if item.scope != 0 || !matches!(item.kind, ItemKind::Enum { .. }) {
+                return None;
+            }
+            let key = format!("variant {} {field}", item.uid);
+            let mut types = source.facts.outputs.iter().filter(|(k, _)| k == &key);
+            let (_, owner) = types.next()?;
+            if types.next().is_some() {
+                return None;
+            }
+            let target = (*pairs.methods.get(&(owner, name))?)?;
+            // Require a concrete owner and its method beside the enum.
+            // A re-export or an alias may name another type entirely.
+            return (source.path == self.world.symbols[target].file
+                && source.facts.items.iter().any(|t| {
+                    t.scope == 0
+                        && t.name == *owner
+                        && matches!(t.kind, ItemKind::Struct { .. } | ItemKind::Enum { .. })
+                }))
+            .then(|| (target, format!("{written}::{field} -> {owner}")));
+        }
+        let owner = (*pairs.unique.get(name)?)?;
+        let target = (*pairs.methods.get(&(owner, name))?)?;
         if shape == "clone" {
             let Res::Found(Def::Item(f, i)) = self.path(pos, &path, Ns::Type, 0) else {
                 return None;

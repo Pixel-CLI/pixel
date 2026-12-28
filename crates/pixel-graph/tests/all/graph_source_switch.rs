@@ -4266,3 +4266,96 @@ fn literal_module_callers_need_one_live_parent_and_keep_rename_strict() {
     build_graph_from(&root, &db, RustSource::Mvp).unwrap();
     check(false);
 }
+
+#[test]
+fn match_callers_need_the_selected_field_or_agreement_across_all_arms() {
+    let (_dir, root, db) = built(RustSource::Mvp);
+    let lib = "src/lib.rs";
+    let jobs = "src/jobs.rs";
+    let types = r#"pub struct Queue;
+pub struct Other;
+pub enum Event { Ready { work: Queue }, Later { work: Other } }
+impl Queue {
+    pub fn first() -> Self { Queue }
+    pub fn second() -> Queue { Queue }
+    pub fn tune(self) -> Self { self }
+    pub fn flush(&self) {}
+}
+impl Other { pub fn flush(&self) {} }
+"#;
+    let callers = r#"mod jobs;
+use jobs::Event;
+fn handle(e: Event) {
+    match e {
+        Event::Ready { work } => work.flush(),
+        Event::Later { work } => work.flush(),
+    }
+}
+fn start(ok: bool) {
+    let next = match ok {
+        true => { jobs::Queue::first().tune() }
+        false => jobs::Queue::second().tune(),
+    };
+    next.flush();
+}
+fn renamed(e: Event) {
+    match e {
+        Event::Ready { work: job } => job.flush(),
+        _ => ()
+    }
+}
+fn mixed(ok: bool) {
+    let choice = match ok {
+        true => jobs::Queue::first().tune(),
+        false => { let q = jobs::Queue::second(); q.tune() }
+    };
+    choice.flush();
+}
+"#;
+    fs::write(root.join(jobs), types).unwrap();
+    fs::write(root.join(lib), callers).unwrap();
+    crate::mvp_adapter::git(&root, &["add", "src"]);
+    build_graph_from(&root, &db, RustSource::Mvp).unwrap();
+    let check = |expected: &[u32]| {
+        let store = GraphStore::open(&db).unwrap();
+        let target = store
+            .symbol_by_id(id(&store, jobs, "Queue::flush"))
+            .unwrap()
+            .unwrap();
+        let hits =
+            pixel_graph::mvp_adapter::rust_via::indirect_callers(&root, &store, &target).unwrap();
+        let mut lines = Vec::new();
+        for (edge, _) in &hits {
+            assert_eq!((edge.tier, edge.site_byte), (Tier::Probable, None));
+            lines.push(edge.site_line);
+        }
+        lines.sort_unstable();
+        assert_eq!(lines, expected, "{hits:?}");
+        assert!(
+            store
+                .edges_to(target.id, Some(EdgeKind::Calls))
+                .unwrap()
+                .is_empty()
+        );
+        let plan = pixel_graph::rename::plan(&store, &root, &target, "send").unwrap();
+        assert!(!plan.files.contains_key(lib));
+    };
+    check(&[5, 14, 18]);
+    // The local still spells Queue in both arms, but a setter may switch types.
+    let changed = types.replace(
+        "tune(self) -> Self { self }",
+        "tune(self) -> Other { Other }",
+    );
+    fs::write(root.join(jobs), &changed).unwrap();
+    update_file(&root, &db, jobs).unwrap();
+    check(&[5, 18]);
+    fs::write(
+        root.join(jobs),
+        changed.replace("work: Queue", "work: Other"),
+    )
+    .unwrap();
+    update_file(&root, &db, jobs).unwrap();
+    check(&[]);
+    build_graph_from(&root, &db, RustSource::Mvp).unwrap();
+    check(&[]);
+}
