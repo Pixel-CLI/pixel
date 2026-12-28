@@ -14,12 +14,33 @@ struct Pairs<'a> {
     outputs: HashMap<String, HashSet<&'a str>>,
     methods: HashMap<(&'a str, &'a str), Option<usize>>,
     unique: HashMap<&'a str, Option<&'a str>>,
+    aliases: HashMap<&'a str, Option<&'a str>>,
     units: HashMap<&'a str, bool>,
 }
 
 impl<'a> Pairs<'a> {
     fn record(&mut self, key: String, owner: &'a str) {
+        if let Some((kind, source)) = key.split_once(' ')
+            && matches!(kind, "Option" | "Result")
+        {
+            self.outputs
+                .entry(format!("unwrap {source}"))
+                .or_default()
+                .insert(owner);
+        }
         self.outputs.entry(key).or_default().insert(owner);
+    }
+
+    fn component(&self, key: &str, name: &str) -> Option<(usize, String)> {
+        let owner = (*self.unique.get(name)?)?;
+        let types = self.outputs.get(key)?;
+        if types.len() != 1 || !types.contains(owner) {
+            return None;
+        }
+        Some((
+            (*self.methods.get(&(owner, name))?)?,
+            format!("{key} -> {owner}"),
+        ))
     }
 
     fn destination(&self, producer: &str, name: &str) -> Option<(usize, String)> {
@@ -33,6 +54,17 @@ impl<'a> Pairs<'a> {
             // use them when a single method body supplies the second clue.
             let owner = (*self.unique.get(name)?)?;
             let types = self.outputs.get(producer)?;
+            if producer.starts_with('.')
+                && producer.ends_with(')')
+                && types.len() == 1
+                && let Some(alias) = types.iter().next()
+                && self.aliases.get(alias) == Some(&Some(owner))
+            {
+                return Some((
+                    (*self.methods.get(&(owner, name))?)?,
+                    format!("{producer} -> {alias} -> {owner}"),
+                ));
+            }
             if !types.contains(owner)
                 || (producer.ends_with(')') && types.len() != 1)
                 || producer.trim_start_matches('.').split('(').next() == Some(name)
@@ -53,6 +85,30 @@ impl Index<'_> {
                 pairs.record(key.trim_start_matches('&').to_owned(), output);
             }
             for (idx, item) in source.facts.items.iter().enumerate() {
+                // Only one concrete, non-generic alias can explain a
+                // result. A second declaration invalidates that clue.
+                if matches!(
+                    item.kind,
+                    ItemKind::Struct { .. }
+                        | ItemKind::Enum { .. }
+                        | ItemKind::Union { .. }
+                        | ItemKind::Alias { .. }
+                ) {
+                    let target = match &item.kind {
+                        ItemKind::Alias {
+                            target: Some(layer),
+                            params: 0,
+                        } if !layer.dynamic && !cfg::is_false(&item.cfg) => {
+                            layer.path.last().map(String::as_str)
+                        }
+                        _ => None,
+                    };
+                    pairs
+                        .aliases
+                        .entry(&item.name)
+                        .and_modify(|v| *v = None)
+                        .or_insert(target);
+                }
                 if let ItemKind::Struct { fields, value, .. } = &item.kind {
                     // The value namespace also holds tuple constructors.
                     // Accept only an unambiguous unit declaration.
@@ -101,7 +157,25 @@ impl Index<'_> {
                 else {
                     continue;
                 };
-                if layer.dynamic || *receiver == SelfKind::None || cfg::is_false(&a.cfg) {
+                if layer.dynamic || cfg::is_false(&a.cfg) {
+                    continue;
+                }
+                if *receiver == SelfKind::None {
+                    if let Some(ty) = returns.as_ref().filter(|ty| !ty.dynamic)
+                        && let Some(result) = ty.path.last()
+                    {
+                        let key = format!("{owner}::{}()", a.name);
+                        if result == "Self" || result == owner {
+                            pairs.record(format!("value {key}"), owner);
+                        } else if matches!(result.as_str(), "Result" | "Option")
+                            && ty
+                                .args
+                                .first()
+                                .is_some_and(|inner| inner == "Self" || inner == owner)
+                        {
+                            pairs.record(format!("{result} {key}"), owner);
+                        }
+                    }
                     continue;
                 }
                 if returns
@@ -187,24 +261,30 @@ impl Index<'_> {
                 let Form::Method {
                     name,
                     producer,
+                    payload,
                     local,
                     ..
                 } = ctx.form
                 else {
                     return None;
                 };
-                if producer.is_empty() || cfg::is_false(&ctx.cfg) {
+                if (producer.is_empty() && payload.is_empty()) || cfg::is_false(&ctx.cfg) {
                     return None;
                 }
-                let (index, label) = pairs.destination(&producer, &name)?;
-                if !producer.starts_with('.') && producer.contains('(') {
-                    self.imported_result(
-                        &edge.src,
-                        local?.scope,
-                        &producer,
-                        (*pairs.unique.get(name.as_str())?)?,
-                    )?;
-                }
+                let (index, label) = pairs
+                    .destination(&producer, &name)
+                    .and_then(|dest| {
+                        if !producer.starts_with('.') && producer.contains('(') {
+                            self.imported_result(
+                                &edge.src,
+                                local?.scope,
+                                &producer,
+                                (*pairs.unique.get(name.as_str())?)?,
+                            )?;
+                        }
+                        Some(dest)
+                    })
+                    .or_else(|| pairs.component(&payload, &name))?;
                 let dst = &self.world.symbols[index].uid;
                 if known.contains(&(&edge.src, edge.line, dst)) {
                     return None;

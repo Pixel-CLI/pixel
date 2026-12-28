@@ -162,7 +162,7 @@ use crate::mvp_index::codec;
 use crate::mvp_index::lang::{Extraction, Rules, World};
 
 /// Bumped by any change to the grammar or these rules.
-pub const VERSION: u32 = 32;
+pub const VERSION: u32 = 33;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LocalBinding {
@@ -263,6 +263,8 @@ pub enum Form {
         local: Option<LocalBinding>,
         /// Terminal field or call producing this value, for suggestions only.
         producer: String,
+        /// Separate query-only witness for a component of a container.
+        payload: String,
     },
     /// Nothing an item could be: a local or parameter called by name, a path
     /// rooted at a generic parameter, a callee shape the rules do not read.
@@ -1025,6 +1027,7 @@ impl Context {
                 local: None,
                 byte: None,
                 producer,
+                ..
             } => (
                 "method",
                 vec![name.clone(), receiver.encode(), producer.clone()],
@@ -1044,6 +1047,11 @@ impl Context {
         };
         let mut fields = vec![tag.to_owned(), self.scope.to_string(), conjuncts(&self.cfg)];
         fields.extend(form);
+        if let Form::Method { payload, .. } = &self.form
+            && !payload.is_empty()
+        {
+            fields.push(payload.clone());
+        }
         codec::record(&fields)
     }
 
@@ -1082,6 +1090,7 @@ impl Context {
                 receiver: Receiver::Unknown,
                 byte: None,
                 producer: field(7)?.to_owned(),
+                payload: field(8).unwrap_or_default().to_owned(),
                 local: Some(LocalBinding {
                     at: number(field(4)?)?,
                     scope: number(field(5)?)?,
@@ -1090,6 +1099,7 @@ impl Context {
             },
             tag @ ("method" | "guarded") => Form::Method {
                 local: None,
+                payload: field(6).unwrap_or_default().to_owned(),
                 producer: if tag == "method" {
                     field(5)?.to_owned()
                 } else {
@@ -1881,6 +1891,7 @@ mod contract_tests {
                 form: Form::Method {
                     local: None,
                     producer: String::new(),
+                    payload: String::new(),
                     byte: None,
                     name: "go".to_owned(),
                     receiver: Receiver::Type(TypeRef {
@@ -1906,6 +1917,7 @@ mod contract_tests {
                 form: Form::Method {
                     local: None,
                     producer: String::new(),
+                    payload: String::new(),
                     byte: Some(71),
                     name: "run".to_owned(),
                     receiver: Receiver::Ctor {

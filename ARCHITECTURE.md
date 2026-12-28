@@ -1059,6 +1059,11 @@ envelope talks to the daemon socket directly.
   `lib.rs` and `main.rs` roots. A caller reached from one such root can
   appear as probable via that file. More than 32 roots suppress this
   pass. These hints never supply direct edges or rename edits.
+  Rust rule 33 and graph extractor 85 record a separate receiver hint
+  for elements of `Vec`, `Option`, `Result` and `RefCell`. A bounded walk
+  follows local bindings and recognized operations to a declared source.
+  A method result can also name a single concrete type alias. Both paths
+  require a unique method body and supply probable callers only.
   The graph still uses its fallback when there is no `Cargo.toml` at
   the root, the root is not the top level of a Git worktree, or Git
   tracks `.pixel/`. It keeps this resolver's Rust edges

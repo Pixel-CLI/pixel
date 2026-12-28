@@ -269,7 +269,8 @@ pub const EXTRACTOR_VERSION_KEY: &str = "extractor_version";
 /// 82: refresh Rust caller hints for stated receiver types (#1349).
 /// 83: refresh Rust caller hints for borrowed results and unit receivers (#1349).
 /// 84: refresh Rust caller hints for files outside Cargo packages (#1349).
-pub const EXTRACTOR_VERSION: &str = "84";
+/// 85: refresh Rust caller hints for container elements and aliases (#1349).
+pub const EXTRACTOR_VERSION: &str = "85";
 
 /// A full build alone chooses the Rust resolver. The unavailable marker
 /// cannot distinguish a missing Cargo.toml from a failed index refresh

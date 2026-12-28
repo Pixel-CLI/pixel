@@ -12,6 +12,8 @@
 //! its consequence, not its `else`; a `for` pattern in its body, not its
 //! iterator; a match arm's pattern in its guard too).
 
+pub(super) mod payload;
+
 use tree_sitter::Node;
 
 use super::extract::Walker;
