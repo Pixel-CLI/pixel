@@ -4724,6 +4724,27 @@ mod tests {
         assert!(busy.behind().is_none());
     }
 
+    #[test]
+    fn an_overflow_rescan_must_block_reads_of_the_previous_generation() {
+        let (tx, rx) = writer_channel();
+        let busy = Arc::new(Busy::default());
+        let mut queued = Queued::new(PathBuf::from("/repo"), tx, Arc::clone(&busy));
+        queued.sweep();
+        assert!(
+            busy.read_may_bypass(),
+            "a sweep alone leaves the index valid"
+        );
+
+        // Overflow lost the individual file events. A reader must wait for
+        // the rescan just as it would for a batch of known edits.
+        queued.watcher_rescan();
+        assert!(!busy.read_may_bypass());
+        assert!(busy.behind().is_some());
+        drop(queued);
+        run_writer(&mut LogCorpus(Arc::default()), &rx, &busy);
+        assert!(busy.behind().is_none());
+    }
+
     /// Every callback the loop makes reaches the writer as a job, in the
     /// order it was made, and the writer runs them in that order: a watcher
     /// batch queued before a request is applied before it is answered.

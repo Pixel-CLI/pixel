@@ -2452,6 +2452,57 @@ mod tests {
     }
 
     #[test]
+    fn an_upgraded_graph_should_support_the_same_import_and_call_reads_as_a_new_graph() {
+        // Freeze the two tables as they were before #262. Building this
+        // fixture from SCHEMA would silently give it every future column.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("graph.db");
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE imports (
+                id INTEGER PRIMARY KEY, file_id INTEGER NOT NULL, spec TEXT NOT NULL,
+                resolved_file_id INTEGER, bindings TEXT NOT NULL DEFAULT ''
+            );
+            CREATE TABLE edges (
+                id INTEGER PRIMARY KEY, src_id INTEGER NOT NULL, dst_id INTEGER NOT NULL,
+                kind TEXT NOT NULL, tier TEXT NOT NULL, site_line INTEGER NOT NULL DEFAULT 0,
+                receiver TEXT
+            );
+            INSERT INTO imports VALUES (1, 2, 'crate::api::push', 3, 'push');
+            INSERT INTO edges VALUES (1, 4, 5, 'calls', 'exact', 7, NULL);",
+            )
+            .unwrap();
+
+        let columns = |store: &GraphStore, table: &str| {
+            store
+                .conn()
+                .prepare("SELECT name FROM pragma_table_info(?1) ORDER BY name")
+                .unwrap()
+                .query_map([table], |row| row.get::<_, String>(0))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+        };
+        let fresh = GraphStore::open_in_memory().unwrap();
+        let upgraded = GraphStore::open(&path).unwrap();
+        for table in ["imports", "edges"] {
+            assert_eq!(columns(&upgraded, table), columns(&fresh, table), "{table}");
+        }
+        // A pre-grouped import resolved its entire spec. The old call
+        // carries no evidence of an alias or a precise byte position.
+        let imports = upgraded.imports_from(2).unwrap();
+        assert_eq!(imports.len(), 1);
+        assert_eq!(imports[0].path, "crate::api::push");
+        assert_eq!(imports[0].resolved_file_id, Some(3));
+        let edges = upgraded.edges_from(4, Some(EdgeKind::Calls)).unwrap();
+        assert_eq!(edges.len(), 1);
+        assert_eq!(edges[0].dst_id, 5);
+        assert_eq!(edges[0].callee, None);
+        assert_eq!(edges[0].site_byte, None);
+    }
+
+    #[test]
     fn old_go_imports_should_have_no_explicit_name_after_migration() {
         let store = super::GraphStore::open_in_memory().unwrap();
         let db = store.conn();
