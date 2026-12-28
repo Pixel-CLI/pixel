@@ -102,9 +102,9 @@ slug = "grep-or-code-index"
 gist = "grep finds the line; the whole-file read after it is the cost an index removes."
 short = '''Both, for different steps. Grep finds the line with nothing to build; the cost is the whole-file read that follows, which an index replaces with the file's signatures: {big.full} estimated tokens against {big.pixel} on {big.owner} {big.file} (UTF-8 bytes divided by four). For "who calls this", grep's matches are the ground truth our blast-radius benchmark scores against, and it returns every line that names the function, callers or not.'''
 bench = ["well-known-files", "against-gitnexus", "on-whole-agent-tasks"]
-limits = '''Grep needs no index and runs on any file the moment it exists; Pixel builds one in <code>.pixel/</code> first. Pixel's graph misses callers grep sees: 0.86 of them overall, 0.56 on one Ruby repository. For a question in plain English, neither is the best tool: semble is.'''
+limits = '''Grep needs no index and runs on any file the moment it exists; Pixel builds one in <code>.pixel/</code> first. Pixel found 0.91 of the direct caller files in the sample overall and 0.68 on one Ruby repository.'''
 related = ["vs/grep/", "vs/semble/", "vs/language-server/"]
-checked = 2026-09-30
+checked = 2026-12-28
 
   [[answer.row]]
   label = "Finds the matching line"
@@ -120,7 +120,7 @@ checked = 2026-09-30
 
   [[answer.row]]
   label = "Callers found, 29 blast-radius cases scored against grep"
-  value = "0.86 recall"
+  value = "0.91 recall"
 
 [[answer]]
 slug = "will-my-agent-use-the-tool"
@@ -145,16 +145,16 @@ checked = 2026-09-30
 
 [[answer]]
 slug = "what-will-a-change-break"
-gist = "ask for the blast radius first: pixel impact found 0.86 of the callers on 29 cases, with a warning when an answer may be incomplete."
-short = '''Ask for the blast radius before the edit: <code>pixel impact</code> lists the callers upstream of a symbol from a code graph, and <code>pixel who-calls</code> the direct ones. On 29 blast-radius cases in Rust, TypeScript and Ruby, Pixel found 0.86 of the callers grep confirms, in a 153 ms median. Static analysis never sees every dynamic call, so every graph answer says when it may be incomplete.'''
+gist = "ask for the blast radius first: pixel impact found 0.91 of the callers on 29 cases, with a warning when an answer may be incomplete."
+short = '''Ask for the blast radius before the edit: <code>pixel impact</code> lists the callers upstream of a symbol from a code graph, and <code>pixel who-calls</code> the direct ones. On 29 blast-radius cases in Rust, TypeScript and Ruby, Pixel found 0.91 of the callers grep confirms, with an average of 23 ms across case medians. Static analysis never sees every dynamic call, so every graph answer says when it may be incomplete.'''
 bench = ["against-gitnexus"]
-limits = '''The figure is callers found, not breakage predicted: a caller is where to look, not proof that it breaks. Ruby is the weak spot, 0.90 and 0.56 on two repositories where GitNexus finds 1.00 and 0.68. A language server resolves types, so its references are more exact for the language it serves; this page has no figure for it.'''
+limits = '''The figure is callers found, not breakage predicted: a caller is where to look, not proof that it breaks. Both tools scored 1.00 and 0.68 on the Ruby repositories. A language server resolves types, so its references are more exact for the language it serves; this page has no figure for it.'''
 related = ["vs/gitnexus/", "vs/language-server/"]
-checked = 2026-09-25
+checked = 2026-12-28
 
   [[answer.row]]
   label = "Callers found, 29 cases"
-  value = "0.86 (GitNexus 0.84, a tie at this sample size)"
+  value = "0.91 (GitNexus 0.84)"
 
   [[answer.row]]
   label = "Callers found in Rust and TypeScript"
@@ -162,8 +162,8 @@ checked = 2026-09-25
 
   [[answer.row]]
   label = "Callers found in Ruby, two repositories"
-  value = "0.90 and 0.56"
+  value = "1.00 and 0.68"
 
   [[answer.row]]
-  label = "Median time per answer"
-  value = "153&nbsp;ms"
+  label = "Mean of case medians"
+  value = "23&nbsp;ms"

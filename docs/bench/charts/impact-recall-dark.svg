@@ -26,16 +26,16 @@
 <rect x="313.2" y="131.8" width="34.0" height="204.2" rx="4" fill="#d95926"/>
 <text x="330.2" y="125.8" text-anchor="middle" font-family="system-ui,-apple-system,'Segoe UI',sans-serif" font-size="10.5" fill="#c3c2b7">0.88</text>
 <text x="312.2" y="356" text-anchor="middle" font-family="system-ui,-apple-system,'Segoe UI',sans-serif" font-size="12" fill="#ffffff">TypeScript (GitNexus)</text>
-<rect x="446.8" y="127.2" width="34.0" height="208.8" rx="4" fill="#3987e5"/>
-<text x="463.8" y="121.2" text-anchor="middle" font-family="system-ui,-apple-system,'Segoe UI',sans-serif" font-size="10.5" fill="#c3c2b7">0.90</text>
+<rect x="446.8" y="104.0" width="34.0" height="232.0" rx="4" fill="#3987e5"/>
+<text x="463.8" y="98.0" text-anchor="middle" font-family="system-ui,-apple-system,'Segoe UI',sans-serif" font-size="10.5" fill="#c3c2b7">1.00</text>
 <rect x="482.8" y="104.0" width="34.0" height="232.0" rx="4" fill="#d95926"/>
 <text x="499.8" y="98.0" text-anchor="middle" font-family="system-ui,-apple-system,'Segoe UI',sans-serif" font-size="10.5" fill="#c3c2b7">1.00</text>
 <text x="481.8" y="356" text-anchor="middle" font-family="system-ui,-apple-system,'Segoe UI',sans-serif" font-size="12" fill="#ffffff">Ruby (alonetone)</text>
-<rect x="616.2" y="206.1" width="34.0" height="129.9" rx="4" fill="#3987e5"/>
-<text x="633.2" y="200.1" text-anchor="middle" font-family="system-ui,-apple-system,'Segoe UI',sans-serif" font-size="10.5" fill="#c3c2b7">0.56</text>
+<rect x="616.2" y="178.2" width="34.0" height="157.8" rx="4" fill="#3987e5"/>
+<text x="633.2" y="172.2" text-anchor="middle" font-family="system-ui,-apple-system,'Segoe UI',sans-serif" font-size="10.5" fill="#c3c2b7">0.68</text>
 <rect x="652.2" y="178.2" width="34.0" height="157.8" rx="4" fill="#d95926"/>
 <text x="669.2" y="172.2" text-anchor="middle" font-family="system-ui,-apple-system,'Segoe UI',sans-serif" font-size="10.5" fill="#c3c2b7">0.68</text>
 <text x="651.2" y="356" text-anchor="middle" font-family="system-ui,-apple-system,'Segoe UI',sans-serif" font-size="12" fill="#ffffff">Ruby (dd-trace-rb)</text>
 <line x1="58" y1="336" x2="736" y2="336" stroke="#383835" stroke-width="1"/>
-<text x="24" y="382" font-family="system-ui,-apple-system,'Segoe UI',sans-serif" font-size="11" fill="#898781">pixel wins Rust and TypeScript; GitNexus wins both Ruby corpora.</text>
+<text x="24" y="382" font-family="system-ui,-apple-system,'Segoe UI',sans-serif" font-size="11" fill="#898781">Pixel 0.12.9 found more callers on Rust and TypeScript. Both tools tied on the Ruby samples.</text>
 </svg>
