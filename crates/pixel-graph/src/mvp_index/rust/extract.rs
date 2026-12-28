@@ -658,6 +658,7 @@ impl<'a> Walker<'a> {
                         .proc_macros
                         .extend(proc_macros(self.src, item, &name));
                 }
+                self.record_output(node, &name, false);
                 self.push_item(name, uid, vis, ItemKind::Fn);
                 def
             }
@@ -685,14 +686,53 @@ impl<'a> Walker<'a> {
         }
     }
 
+    fn record_output(&mut self, node: Node, name: &str, method: bool) {
+        let Some(ty) = node.child_by_field_name("return_type") else {
+            return;
+        };
+        if is_async_function(self.src, node) {
+            return;
+        }
+        let (refs, ty) = types::references(ty);
+        let generics = generics_at(self.src, ty);
+        let Some(layer) = outer_layer(self.src, ty, &generics) else {
+            return;
+        };
+        let Some(outer) = layer.path.last() else {
+            return;
+        };
+        // Fluent setters returning &mut Builder and blanket Self results
+        // supply no independent clue. Keep named accessors such as
+        // binary_detection() -> &BinaryDetection.
+        if layer.dynamic
+            || outer == "Self"
+            || (!refs.is_empty() && !name.replace('_', "").eq_ignore_ascii_case(outer))
+        {
+            return;
+        }
+        let prefix = if method { "." } else { "" };
+        let mut key = format!("{prefix}{name}()");
+        let output = if matches!(outer.as_str(), "Result" | "Option") {
+            let Some(inner) =
+                types::first_type_argument(ty).and_then(|t| outer_layer(self.src, t, &generics))
+            else {
+                return;
+            };
+            let Some(output) = inner.path.last().filter(|s| !inner.dynamic && *s != "Self") else {
+                return;
+            };
+            key.push('?');
+            output.clone()
+        } else {
+            outer.clone()
+        };
+        self.facts.outputs.push((key, output));
+    }
+
     fn push_assoc(&mut self, node: Node, name: String, uid: String, body: bool) {
+        self.record_output(node, &name, true);
         // An `async fn` returns a future of its written return type.
-        let asynchronous = named_children(node).into_iter().any(|child| {
-            child.kind() == "function_modifiers"
-                && text(self.src, child)
-                    .split_whitespace()
-                    .any(|w| w == "async")
-        });
+        let asynchronous = is_async_function(self.src, node);
         let returns = node
             .child_by_field_name("return_type")
             .filter(|_| !asynchronous)
@@ -1423,9 +1463,10 @@ impl<'a> Walker<'a> {
                 };
                 let name = text(self.src, field);
                 let value = function.child_by_field_name("value");
-                let (receiver, local) = value.map_or((super::Receiver::Unknown, None), |value| {
-                    bindings::receiver(self, call, value)
-                });
+                let (receiver, local, producer) = value
+                    .map_or((super::Receiver::Unknown, None, String::new()), |value| {
+                        bindings::receiver(self, call, value)
+                    });
                 let shown = value
                     .map(|value| short(self.src, value))
                     .unwrap_or_default();
@@ -1434,6 +1475,7 @@ impl<'a> Walker<'a> {
                     line(field),
                     format!("{shown}.{name}"),
                     Form::Method {
+                        producer,
                         local,
                         name,
                         receiver,
@@ -2025,4 +2067,11 @@ fn misread(node: Node) -> bool {
         current = n.parent();
     }
     false
+}
+
+fn is_async_function(src: &[u8], node: Node) -> bool {
+    named_children(node).into_iter().any(|child| {
+        child.kind() == "function_modifiers"
+            && text(src, child).split_whitespace().any(|w| w == "async")
+    })
 }

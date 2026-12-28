@@ -1406,12 +1406,48 @@ impl Index<'_> {
         Some(Def::Assoc(pos.file, target))
     }
 
+    /// Index only named results. Free functions are local to the source
+    /// file for this heuristic. Conflicting named results cancel each other.
+    fn producer_types(&self) -> HashMap<(Option<usize>, String), Option<String>> {
+        let mut results = HashMap::default();
+        for (file, source) in self.files.iter().enumerate() {
+            for (key, output) in &source.facts.outputs {
+                let scope = (!key.starts_with('.')).then_some(file);
+                let slot = results
+                    .entry((scope, key.clone()))
+                    .or_insert_with(|| Some(output.clone()));
+                if slot.as_ref() != Some(output) {
+                    *slot = None;
+                }
+            }
+            for item in &source.facts.items {
+                if let ItemKind::Struct { fields, .. } = &item.kind {
+                    for (field, ty) in fields {
+                        if let Some(layer) = ty.layers.first()
+                            && !layer.dynamic
+                            && let Some(owner) = layer.path.last()
+                            && field.replace('_', "").eq_ignore_ascii_case(owner)
+                        {
+                            let slot = results
+                                .entry((None, format!(".{field}")))
+                                .or_insert_with(|| Some(owner.clone()));
+                            if slot.as_ref() != Some(owner) {
+                                *slot = None;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        results
+    }
+
     /// Rust Reference, "Scopes" and "Method-call expressions". Two
     /// methods on one untyped binding may suggest a visible type. A
     /// single unique method may also agree with the full name of the
     /// local or the path in its initializer. Neither establishes type
     /// identity, as dependencies can supply the same method.
-    pub(super) fn local_hints(&self) -> Vec<mvp_model::CallHint> {
+    pub(super) fn local_hints(&self, proven: &[Option<usize>]) -> Vec<mvp_model::CallHint> {
         use super::{Context, Form};
         use mvp_model::{CallEvidence, CallHint, EdgeKind, SymbolKind};
         let mut unique = HashMap::default();
@@ -1424,10 +1460,14 @@ impl Index<'_> {
                     .or_insert(Some(i));
             }
         }
+        let outputs = self.producer_types();
         let mut candidates = Vec::new();
         let mut groups = HashMap::default();
-        for edge in self.world.edges {
-            if edge.kind != EdgeKind::Call || !edge.context.starts_with("local") {
+        for (edge, answer) in self.world.edges.iter().zip(proven) {
+            if edge.kind != EdgeKind::Call
+                || answer.is_some()
+                || !(edge.context.starts_with("local") || edge.context.starts_with("method"))
+            {
                 continue;
             }
             let Some(Context {
@@ -1436,13 +1476,17 @@ impl Index<'_> {
                 form:
                     Form::Method {
                         name,
-                        local: Some(binding),
+                        local: binding,
+                        producer,
                         ..
                     },
             }) = Context::decode(&edge.context)
             else {
                 continue;
             };
+            if binding.is_none() && producer.is_empty() {
+                continue;
+            }
             let Some((local, _)) = edge.target.rsplit_once('.') else {
                 continue;
             };
@@ -1474,6 +1518,30 @@ impl Index<'_> {
             if cfg::is_false(&caller) {
                 continue;
             }
+            let projection = || {
+                if producer.is_empty()
+                    || producer.trim_start_matches('.').split('(').next() == Some(&name)
+                {
+                    return None;
+                }
+                let scope = (!producer.starts_with('.')).then_some(file);
+                let found = outputs.get(&(scope, producer.clone()))?.as_deref()?;
+                (found == owner).then(|| format!("{producer} -> {owner}"))
+            };
+            let mut suggest = |witness| {
+                candidates.push(CallHint {
+                    src: edge.src.clone(),
+                    dst: target.uid.clone(),
+                    line: edge.line,
+                    evidence: CallEvidence::UniqueMethod(witness),
+                })
+            };
+            let Some(binding) = binding else {
+                if let Some(witness) = projection() {
+                    suggest(witness);
+                }
+                continue;
+            };
             let ty = self.as_caller(caller.clone(), || {
                 self.visible_owner(pos, &[owner.to_owned()], &name, i)
             });
@@ -1493,13 +1561,8 @@ impl Index<'_> {
             } else {
                 None
             };
-            if let Some(witness) = evidence {
-                candidates.push(CallHint {
-                    src: edge.src.clone(),
-                    dst: target.uid.clone(),
-                    line: edge.line,
-                    evidence: CallEvidence::UniqueMethod(witness),
-                });
+            if let Some(witness) = evidence.or_else(projection) {
+                suggest(witness);
             }
             if let Some(ty) = ty {
                 groups

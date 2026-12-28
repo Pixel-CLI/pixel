@@ -1032,6 +1032,14 @@ envelope talks to the daemon socket directly.
   the binding's scope. Dependencies and transformations can change the
   actual type. Companion schema 14 keeps this evidence separate from
   direct calls and prefers the two-method explanation when available.
+  Rust rule version 29 and graph extractor 81 record the final field
+  or call of an unknown receiver or plain local initializer. For a method
+  unique in the index, a field matching its declared type by name or a
+  function returning that type can suggest an incoming caller. Free
+  functions are compared within one file, methods across the Rust index.
+  Differing named return types cancel the suggestion. The payload of
+  `Option` or `Result` requires a matching `?`. The spelling cannot prove
+  the receiver type, so only `who-calls` uses this evidence.
   The graph still uses its fallback when there is no `Cargo.toml` at
   the root, the root is not the top level of a Git worktree, or Git
   tracks `.pixel/`. It keeps this resolver's Rust edges
