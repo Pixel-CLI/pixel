@@ -15,7 +15,9 @@
 //! transitively, as an impl reaches a caller only from a crate compiled
 //! into it. A trait cannot preempt a proven function in the same inherent
 //! impl at the first receiver step or through a direct `Self::function`
-//! path on a struct or union (see `function_in_impl`).
+//! path on a struct or union. A direct borrow in a default method can
+//! likewise name a method of its own trait at that first receiver step
+//! (see `local_function`).
 //! The same restriction applies when a crate uses a derive or attribute
 //! macro of the workspace (a procedural macro a workspace crate defines,
 //! matched by the last segment of its path, or by a name a `use` gives

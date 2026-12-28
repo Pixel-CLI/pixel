@@ -1023,3 +1023,53 @@ add!();
     }
     assert_eq!(edited, SOURCE.replace("target", "renamed"));
 }
+
+#[test]
+fn forwarding_impls_preserve_default_calls_but_a_different_borrow_needs_a_probe() {
+    const SOURCE: &str = "pub mod util;
+pub trait Read {
+    fn read(&self) {}
+    fn run(&self) { self.read(); }
+}
+";
+    const FORWARDER: &str = "use crate::Read;
+impl<T: Read> Read for &T {
+    fn read(&self) {}
+}
+";
+    const MACRO: &str = "macro_rules! add { () => { struct Other; } }
+add!();
+";
+    let (_dir, root, db) = built(RustSource::Mvp);
+    let different = SOURCE.replace("run(&self)", "run(&mut self)");
+    let both = format!("{FORWARDER}{MACRO}");
+    saves_store_what_a_full_build_stores(
+        &root,
+        &db,
+        &[
+            ("src/lib.rs", Some(SOURCE)),
+            ("src/util.rs", Some(FORWARDER)),
+            ("src/util.rs", Some(&both)),
+            ("src/lib.rs", Some(&different)),
+        ],
+    );
+    // A competing method taking &mut T could dispatch before &T.
+    assert_eq!(unresolved_named(&db, "read"), ["src/lib.rs read 4 .self"]);
+    saves_store_what_a_full_build_stores(&root, &db, &[("src/lib.rs", Some(SOURCE))]);
+    let store = GraphStore::open(&db).unwrap();
+    let caller = id(&store, "src/lib.rs", "Read::run");
+    let target = id(&store, "src/lib.rs", "Read::read");
+    let calls = store.edges_from(caller, Some(EdgeKind::Calls)).unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].dst_id, target);
+    assert_eq!(calls[0].site_line, 4);
+    assert_eq!(calls[0].tier, Tier::Exact);
+    assert!(unresolved_named(&db, "read").is_empty());
+    let sym = store.symbol_by_id(target).unwrap().unwrap();
+    let plan = pixel_graph::rename::plan(&store, &root, &sym, "fetch").unwrap();
+    let mut edited = SOURCE.to_owned();
+    for edit in plan.files["src/lib.rs"].iter().rev() {
+        edited.replace_range(edit.start_byte..edit.end_byte, "fetch");
+    }
+    assert_eq!(edited, SOURCE.replace("read", "fetch"));
+}

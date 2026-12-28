@@ -949,7 +949,10 @@ envelope talks to the daemon socket directly.
   attributes on sibling items. Attributes inside the impl still count.
   Rust rule version 10 applies the same impl and guard checks to
   `Self::function` calls and references on structs and unions. Enum
-  variants keep precedence. Graph extractor 61 rebuilds older rows.
+  variants keep precedence. Rust rule version 11 links a default method's
+  direct call to a method with a body in the same trait when both borrow
+  `self` identically. The edge identifies the trait method, leaving the
+  concrete implementation open. Graph extractor 62 rebuilds older rows.
   Where pixel-mvp cannot index (no
   `Cargo.toml` at the root, the root is not the top level of a git work
   tree, a tracked `.pixel/`), the graph keeps this resolver's Rust edges

@@ -1282,21 +1282,26 @@ impl Index<'_> {
     /// cannot beat an inherent method at the very first receiver step.
     /// No dereference or reborrow is safe here: a generated trait method
     /// could then take an earlier step.
-    fn first_in_impl(&self, pos: Pos, receiver: &Receiver, name: &str) -> Option<Def> {
+    fn first_self_method(&self, pos: Pos, receiver: &Receiver, name: &str) -> Option<Def> {
         let first = match receiver {
             Receiver::SelfValue => SelfKind::Value,
             Receiver::MutSelf => SelfKind::RefMut,
             Receiver::RefSelf => SelfKind::Ref,
             _ => return None,
         };
-        self.function_in_impl(pos, name, Some(first))
+        self.local_function(pos, name, Some(first))
     }
 
-    /// The same impl guarantees that its bounds and type arguments apply
-    /// at this site. A method needs the first receiver step. A value path
+    /// Rust Reference, "Method-call expressions": on a type parameter,
+    /// bound methods precede other traits at the same receiver step. In a
+    /// default method, Self has the enclosing trait as a bound. Link the
+    /// trait declaration, without choosing a concrete implementation.
+    ///
+    /// An inherent impl also guarantees that its own bounds and type
+    /// arguments apply here. A method needs the first step. A value path
     /// such as `Self::read` names the function directly (Rust Reference,
     /// "Associated items") and can pass the receiver explicitly.
-    pub(super) fn function_in_impl(
+    pub(super) fn local_function(
         &self,
         pos: Pos,
         name: &str,
@@ -1308,27 +1313,36 @@ impl Index<'_> {
         while matches!(scopes[owner as usize].kind, ScopeKind::Block) {
             owner = scopes[owner as usize].parent?;
         }
-        let ScopeKind::Impl {
-            plain_top_level,
-            self_type: Some(layer),
-            by_ref: false,
-            blanket: false,
-            trait_path,
-            ..
-        } = &scopes[owner as usize].kind
-        else {
-            return None;
+        let plain_top_level = match &scopes[owner as usize].kind {
+            ScopeKind::Impl {
+                plain_top_level,
+                self_type: Some(layer),
+                by_ref: false,
+                blanket: false,
+                trait_path,
+                ..
+            } if trait_path.is_empty() && !layer.dynamic => *plain_top_level,
+            ScopeKind::Trait { .. }
+                if matches!(first, Some(SelfKind::Ref | SelfKind::RefMut))
+                    && !self.macro_made(pos.file, owner) =>
+            {
+                false
+            }
+            _ => return None,
         };
-        if !trait_path.is_empty() || layer.dynamic {
-            return None;
-        }
         let &[target] = source.assocs_named(owner, name) else {
             return None;
         };
-        // The impl's guards necessarily apply to the caller too. An
-        // additional guard on the method could leave only a trait method.
+        // Standalone trait signatures have no symbol in the graph
+        // adapter. Keep the ordinary rules for those and for functions
+        // with an additional guard the caller might not carry.
         let item = self.assoc(pos.file, target);
-        let AssocKind::Fn { receiver, .. } = item.kind else {
+        let AssocKind::Fn {
+            receiver,
+            body: true,
+            ..
+        } = item.kind
+        else {
             return None;
         };
         if first.is_some_and(|kind| receiver != kind)
@@ -1336,7 +1350,7 @@ impl Index<'_> {
         {
             return None;
         }
-        // A procedural attribute could rewrite the impl or a method.
+        // A procedural attribute could rewrite the enclosing item or a method.
         // Derives on surrounding types can only add items.
         let mut scope = Some(owner);
         while let Some(id) = scope {
@@ -1350,7 +1364,7 @@ impl Index<'_> {
             }
             // We have checked the methods. For a known plain file-level
             // impl, the remaining attributes belong to sibling items.
-            if *plain_top_level {
+            if plain_top_level {
                 break;
             }
             scope = scopes[id as usize].parent;
@@ -1360,7 +1374,7 @@ impl Index<'_> {
 
     /// A method call: the receiver's type, then its method.
     pub fn method_call(&self, pos: Pos, receiver: &Receiver, name: &str) -> Res {
-        if let Some(target) = self.first_in_impl(pos, receiver, name) {
+        if let Some(target) = self.first_self_method(pos, receiver, name) {
             return Res::Found(target);
         }
         // An impl a macro writes may take the call (D23): an inherent

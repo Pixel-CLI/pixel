@@ -639,7 +639,7 @@ impl Index<'_> {
                         self.files[file].item_kind(item),
                         Some(ItemKind::Struct { .. } | ItemKind::Union { .. })
                     )
-                    && let Some(target) = self.function_in_impl(pos, name, None)
+                    && let Some(target) = self.local_function(pos, name, None)
                 {
                     return Res::Found(target);
                 }

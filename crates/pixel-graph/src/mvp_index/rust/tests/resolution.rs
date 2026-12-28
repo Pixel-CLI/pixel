@@ -1630,3 +1630,64 @@ impl Choice {
         );
     }
 }
+
+#[test]
+fn a_default_method_uses_its_own_trait_bound_at_the_first_receiver_step() {
+    // ripgrep implements Matcher for &M as well. That forwarding impl
+    // must not hide a call inside a default method or become its target.
+    for extra in [
+        "impl<T: Read> Read for &T { fn read(&self) {} }",
+        "macro_rules! add { () => { struct Other; } } add!();",
+        "trait Other { fn read(self); } impl<T> Other for T { fn read(self) {} }",
+    ] {
+        let src = format!(
+            "trait Read {{
+    fn read(&self) {{}}
+    fn run(&self) {{ self.read(); }}
+}}
+{extra}"
+        );
+        assert_eq!(
+            calls(&[("Cargo.toml", APP), ("src/lib.rs", &src)]),
+            [edge(
+                "Read::run",
+                "self.read",
+                Some("src/lib.rs#Read::read#method")
+            )],
+            "{src}"
+        );
+    }
+    let src = "generate!(); trait Write {
+    fn write(&mut self) {}
+    fn run(&mut self) { self.write(); }
+}";
+    assert_eq!(
+        calls(&[("Cargo.toml", APP), ("src/lib.rs", src)]),
+        [edge(
+            "Write::run",
+            "self.write",
+            Some("src/lib.rs#Write::write#method")
+        )]
+    );
+}
+
+#[test]
+fn a_default_method_requires_a_stable_first_step_and_an_indexed_body() {
+    // A blanket by-value method can win before the borrow. A trait
+    // signature alone has no corresponding symbol in the graph adapter.
+    for items in [
+        "fn read(&self) {} fn run(self) where Self: Sized { self.read(); }",
+        "fn read(&self) {} fn run(&mut self) { self.read(); }",
+        "#[cfg(test)] fn read(&self) {} fn run(&self) { self.read(); }",
+        "fn read(&self); fn run(&self) { self.read(); }",
+        "#[rewrite] fn read(&self) {} fn run(&self) { self.read(); }",
+        "extra!(); fn read(&self) {} fn run(&self) { self.read(); }",
+    ] {
+        let src = format!("generate!(); trait Read {{ {items} }}");
+        assert_eq!(
+            calls(&[("Cargo.toml", APP), ("src/lib.rs", &src)]),
+            [edge("Read::run", "self.read", None)],
+            "{items}"
+        );
+    }
+}
