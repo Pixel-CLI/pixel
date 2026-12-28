@@ -75,6 +75,130 @@ pub fn via_super(
     Ok(out)
 }
 
+/// A generated method the main graph could not pair may be a Rails
+/// delegate to a view context. Only an exact call to that delegate can
+/// explain a removed helper candidate. The context's actual class and
+/// mixins are dynamic, so the helper itself remains probable.
+pub fn via_view_context(
+    root: &Path,
+    store: &GraphStore,
+    target: &SymbolRow,
+) -> Result<Vec<(EdgeRow, String)>, StoreError> {
+    use mvp_model::Graph;
+    let Some((owner, name)) = target.qualified.rsplit_once('#') else {
+        return Ok(vec![]);
+    };
+    if target.kind != SymbolKind::Method
+        || !owner.ends_with("Helper")
+        || !store
+            .file_by_id(target.file_id)?
+            .is_some_and(|f| f.lang == "ruby" && f.path.starts_with("app/helpers/"))
+        || !super::ruby_switch::is_hybrid(store)?
+    {
+        return Ok(vec![]);
+    }
+    // Read the hybrid's undo log, never restore its guesses to the graph.
+    // Require the very same token to have been left unresolved.
+    let mut query = store.conn().prepare(
+        "SELECT h.src_id,h.site_line,h.site_byte,f.path
+         FROM ruby_hybrid_edges h JOIN files f ON f.id=h.file_id
+         WHERE h.dst_id=?1 AND h.op='removed' AND h.kind='calls' AND h.tier='probable'
+           AND h.receiver IS NULL AND h.callee=?2 AND f.path GLOB 'app/helpers/*'
+           AND NOT EXISTS (SELECT 1 FROM symbols x JOIN files z ON z.id=x.file_id
+             WHERE x.id<>?1 AND x.kind='method' AND x.name=?2 AND z.lang='ruby')
+           AND EXISTS (SELECT 1 FROM unresolved_calls u
+             WHERE u.kind=h.kind AND u.file_id=h.file_id AND u.enclosing_symbol_id=h.src_id
+               AND u.site_line=h.site_line AND u.site_byte=h.site_byte
+               AND u.name=h.callee AND u.receiver IS NULL)",
+    )?;
+    let rows = query
+        .query_map(rusqlite::params![target.id, name], |row| {
+            Ok((
+                EdgeRow {
+                    src_id: row.get(0)?,
+                    dst_id: target.id,
+                    site_line: row.get(1)?,
+                    site_byte: row.get(2)?,
+                    kind: EdgeKind::Calls,
+                    tier: Tier::Probable,
+                    receiver: None,
+                    callee: Some(name.to_owned()),
+                },
+                row.get::<_, String>(3)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    if rows.is_empty() || pixel_git::sidecar::check(root).is_err() {
+        return Ok(vec![]);
+    }
+    let Some(generation) = store.meta_get(super::ruby_switch::RUBY_GENERATION_KEY)? else {
+        return Ok(vec![]);
+    };
+    let Ok(index) = mvp_store::Store::open(&pixel_git::sidecar::dir(root)) else {
+        return Ok(vec![]);
+    };
+    if !index.provenance().is_ok_and(|p| p.generation == generation) {
+        return Ok(vec![]);
+    }
+    let mut files = std::collections::BTreeMap::new();
+    let mut out = Vec::new();
+    for (row, path) in rows {
+        let Some((edges, defs)) = files
+            .entry(path.clone())
+            .or_insert_with(|| Some((index.edges_of(&path).ok()?, index.symbols(&path).ok()?)))
+        else {
+            continue;
+        };
+        if let Some(via) = view_delegate(edges, defs, name, row.site_line) {
+            out.push((row, via));
+        }
+    }
+    Ok(out)
+}
+
+fn view_delegate(
+    edges: &[mvp_model::Edge],
+    defs: &[mvp_model::Symbol],
+    name: &str,
+    line: u32,
+) -> Option<String> {
+    use crate::mvp_index::ruby::{Context, DELEGATE};
+    // The companion index identifies calls by line. Do not mix two
+    // receivers that use the same spelling on that line.
+    let mut calls = edges
+        .iter()
+        .filter(|e| e.kind == mvp_model::EdgeKind::Call && e.line == line && e.target == name);
+    let call = calls.next()?;
+    if calls.next().is_some() || !Context::decode(&call.context).qualifier.is_empty() {
+        return None;
+    }
+    let uid = call.dst.as_ref()?;
+    let wrapper = defs.iter().find(|d| d.uid == *uid)?;
+    let (owner, method) = wrapper.name.rsplit_once('#')?;
+    let caller = defs.iter().find(|d| d.uid == call.src)?;
+    if method != name || caller.name.rsplit_once('#')?.0 != owner {
+        return None;
+    }
+    let receiver = edges.iter().find(|e| {
+        e.src == *uid
+            && e.kind == mvp_model::EdgeKind::Reference
+            && Context::decode(&e.context).qualifier == DELEGATE
+    })?;
+    // A prefix can change which method is actually sent to the context.
+    let field = receiver.target.as_str();
+    if !matches!(field, "context" | "view_context" | "helpers")
+        || !wrapper
+            .signature
+            .strip_prefix("delegate ")?
+            .strip_suffix(&format!(", to: :{field}"))?
+            .split(',')
+            .any(|arg| arg.trim().strip_prefix(':') == Some(name))
+    {
+        return None;
+    }
+    Some(format!("{} → {field}", wrapper.name))
+}
+
 fn forwards(path: &str, bytes: &[u8], wrapper: &SymbolRow) -> bool {
     let Some(tree) = parse_file(path, bytes) else {
         return false;
