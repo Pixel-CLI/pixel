@@ -92,7 +92,7 @@ impl Index<'_> {
                 };
                 if associated && (trait_path.is_empty() || trait_path.as_slice() == ["From"]) {
                     constructors
-                        .entry((file, owner, &assoc.name))
+                        .entry((file, owner, assoc.name.as_str()))
                         .and_modify(|v| *v = false)
                         .or_insert(direct);
                 }
@@ -172,7 +172,9 @@ impl Index<'_> {
                             ..
                         }
                     );
-                    let direct = constructors.get(&(target, owner, c)) == Some(&true);
+                    let direct = c
+                        .split(',')
+                        .all(|ctor| constructors.get(&(target, owner, ctor)) == Some(&true));
                     if mapped || !direct {
                         // Only an owned constructor may start a method chain.
                         // A borrowed new() or the Ok value after map_err
@@ -189,7 +191,7 @@ impl Index<'_> {
                     }
                 }
                 if let Some(chain) = &chain {
-                    for step in chain.steps.split(' ') {
+                    for step in chain.steps.split_whitespace() {
                         let (step, kind) = step
                             .strip_suffix('?')
                             .map_or((step, Step::Direct), |name| (name, Step::Try));
@@ -211,6 +213,9 @@ impl Index<'_> {
                         dst: dst.clone(),
                         line: edge.line,
                         evidence: CallEvidence::UniqueMethod(match &chain {
+                            Some(c) if c.ctor.contains(',') => {
+                                format!("match arms -> {}::{name}", path.join("::"))
+                            }
                             Some(c) => {
                                 format!("{}::{}() -> {owner}::{name}", path.join("::"), c.ctor)
                             }
@@ -314,7 +319,7 @@ impl<'a> Chain<'a> {
         let path = words.next()?.split("::").map(str::to_owned).collect();
         let ctor = words.next()?.to_owned();
         let steps = words.next()?;
-        (!steps.is_empty()).then_some(Self {
+        (!steps.is_empty() || ctor.contains(',')).then_some(Self {
             scope,
             path,
             ctor,

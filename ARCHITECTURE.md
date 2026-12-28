@@ -1110,6 +1110,13 @@ envelope talks to the daemon socket directly.
   the probe. It adds no strict module or edit location. The query checks
   the declaring module and its ancestors through the root, up to four
   source files, and omits deeper paths.
+  Rust rule 42 and graph extractor 94 extend probable incoming calls
+  through `match`. A named field pattern must resolve to the declaring
+  enum. The field type and method must be defined beside that enum.
+  For a local initialized by a match, every arm must start with a
+  constructor of the same type in the same scope. The existing chain
+  check verifies every constructor and intermediate result. Neither
+  suggestion creates an editable occurrence.
   The graph still uses its fallback when there is no `Cargo.toml` at
   the root, the root is not the top level of a Git worktree, or Git
   tracks `.pixel/`. It keeps this resolver's Rust edges

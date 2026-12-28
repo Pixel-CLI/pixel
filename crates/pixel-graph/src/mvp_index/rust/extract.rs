@@ -1112,6 +1112,31 @@ impl<'a> Walker<'a> {
         };
         let (def, uid) = self.def(SymbolKind::Variant, &format!("{enum_name}::{name}"), node);
         let cfg = self.cfg_now();
+        // Preserve the declaring enum and variant. Flattening these
+        // fields into struct outputs would conflate unrelated patterns.
+        if let Some(fields) = node.child_by_field_name("body")
+            && fields.kind() == "field_declaration_list"
+            && attribute_items(node).is_empty()
+            && !cfg::is_false(&cfg)
+        {
+            let generics = generics_at(self.src, owner);
+            let enum_uid = &self.facts.items[item as usize].uid;
+            for field in named_children(fields) {
+                if let Some(ty) = field.child_by_field_name("type")
+                    && ty.kind() == "type_identifier"
+                    && attribute_items(field).is_empty()
+                    && let Some(key) = self.field(field, "name")
+                    && let Some(layer) = outer_layer(self.src, ty, &generics)
+                    && !layer.dynamic
+                    && let [ty] = layer.path.as_slice()
+                    && ty != "Self"
+                {
+                    self.facts
+                        .outputs
+                        .push((format!("variant {enum_uid} {name}.{key}"), ty.clone()));
+                }
+            }
+        }
         self.facts.variants.push(Variant {
             tuple: node
                 .child_by_field_name("body")
@@ -1564,6 +1589,7 @@ impl<'a> Walker<'a> {
                     format!("{shown}.{name}"),
                     Form::Method {
                         chain: witness
+                            .filter(|v| v.kind() != "identifier" || local.is_some())
                             .and_then(|v| bindings::chain(self, v))
                             .map(String::into_boxed_str),
                         payload: witness

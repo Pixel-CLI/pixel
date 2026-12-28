@@ -24,8 +24,7 @@ use super::{Projection, Receiver, SelfKind, TypeRef};
 // path and each intermediate method, never their arguments. A single
 // unannotated local may stand for the constructor. Bound both the work
 // per call and the size of the stored context on generated chains.
-pub(super) fn chain(w: &Walker, mut v: Node) -> Option<String> {
-    let mut steps = Vec::new();
+fn chain_base<'a>(w: &Walker, mut v: Node<'a>, steps: &mut Vec<String>) -> Option<Node<'a>> {
     while steps.len() < 32 {
         let projected = v.kind() == "try_expression";
         if projected {
@@ -47,20 +46,10 @@ pub(super) fn chain(w: &Walker, mut v: Node) -> Option<String> {
         steps.push(step);
         v = f.child_by_field_name("value")?;
     }
-    if steps.is_empty() {
-        return None;
-    }
-    if v.kind() == "identifier" {
-        let name = text(w.src, v);
-        let (_, decl) = local_until(w, v, &name, false)?;
-        if decl.kind() != "let_declaration"
-            || decl.child_by_field_name("type").is_some()
-            || text(w.src, decl.child_by_field_name("pattern")?) != name
-        {
-            return None;
-        }
-        v = decl.child_by_field_name("value")?;
-    }
+    Some(v)
+}
+
+fn constructor(w: &Walker, v: Node) -> Option<(u32, Vec<String>, String)> {
     if v.kind() != "call_expression" {
         return None;
     }
@@ -76,6 +65,31 @@ pub(super) fn chain(w: &Walker, mut v: Node) -> Option<String> {
     if !path.last()?.starts_with(char::is_uppercase) || path.last()? == "Self" {
         return None;
     }
+    Some((scope, path, method))
+}
+
+pub(super) fn chain(w: &Walker, value: Node) -> Option<String> {
+    let mut steps = Vec::new();
+    let mut v = chain_base(w, value, &mut steps)?;
+    if v.kind() == "identifier" {
+        let name = text(w.src, v);
+        let (_, decl) = local_until(w, v, &name, false)?;
+        if decl.kind() != "let_declaration"
+            || decl.child_by_field_name("type").is_some()
+            || text(w.src, decl.child_by_field_name("pattern")?) != name
+        {
+            return None;
+        }
+        let init = decl.child_by_field_name("value")?;
+        if steps.is_empty() && init.kind() == "match_expression" {
+            return match_chain(w, init);
+        }
+        v = init;
+    }
+    if steps.is_empty() {
+        return None;
+    }
+    let (scope, path, method) = constructor(w, v)?;
     steps.reverse();
     let key = format!(
         "chain {scope} {} {method} {}",
@@ -83,6 +97,44 @@ pub(super) fn chain(w: &Walker, mut v: Node) -> Option<String> {
         steps.join(" ")
     );
     (key.len() <= 1024).then_some(key)
+}
+
+// A match has one result type (Rust Reference, "Match expressions").
+// Require every arm to start at the same written type in the same scope.
+// The resolver must check every constructor and every intermediate step.
+fn match_chain(w: &Walker, value: Node) -> Option<String> {
+    let body = value.child_by_field_name("body")?;
+    if body.has_error() || body.named_child_count() > 32 {
+        return None;
+    }
+    let mut origin = None;
+    let mut ctors = Vec::new();
+    let mut steps = Vec::new();
+    for arm in named_children(body) {
+        if matches!(arm.kind(), "line_comment" | "block_comment") {
+            continue;
+        }
+        let mut v = arm.child_by_field_name("value")?;
+        if v.kind() == "block" && v.named_child_count() == 1 {
+            v = v.named_child(0)?;
+        }
+        let base = chain_base(w, v, &mut steps)?;
+        let (scope, path, method) = constructor(w, base)?;
+        let here = (scope, path);
+        if origin.as_ref().is_some_and(|first| first != &here) {
+            return None;
+        }
+        origin = Some(here);
+        ctors.push(method);
+    }
+    let (scope, path) = origin?;
+    let key = format!(
+        "chain {scope} {} {} {}",
+        path.join("::"),
+        ctors.join(","),
+        steps.join(" ")
+    );
+    (ctors.len() >= 2 && key.len() <= 1024).then_some(key)
 }
 
 // A question mark belongs to the method that produces the Result.

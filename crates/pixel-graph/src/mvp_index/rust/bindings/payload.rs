@@ -177,6 +177,28 @@ fn binding<'a>(w: &Walker, value: Node<'a>, container: &mut &'static str) -> Opt
     }
     if b.kind() == "match_arm" {
         pat = pat.named_child(0)?;
+        if pat.kind() == "struct_pattern" {
+            // Only a direct binding of a named field. A nested pattern
+            // would bind a component of the field instead.
+            let path = segments(w.src, pat.child_by_field_name("type")?)?;
+            let (variant, owner) = path.split_last()?;
+            if owner.is_empty() || types::rooted_at(&path, &generics_at(w.src, pat)) {
+                return None;
+            }
+            let field = named_children(pat).into_iter().find_map(|f| {
+                let key = f.child_by_field_name("name")?;
+                let local = f.child_by_field_name("pattern").unwrap_or(key);
+                (f.kind() == "field_pattern"
+                    && matches!(local.kind(), "identifier" | "shorthand_field_identifier")
+                    && text(w.src, local) == name)
+                    .then(|| text(w.src, key))
+            })?;
+            return Some(Source::Witness(format!(
+                "project field {} {} {variant}.{field}",
+                w.scope_at(pat),
+                owner.join("::")
+            )));
+        }
         b = b.parent()?.parent()?;
     }
     if let Some(ty) = b.child_by_field_name("type") {
