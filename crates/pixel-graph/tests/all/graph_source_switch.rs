@@ -3083,3 +3083,80 @@ impl Worker { pub fn next_job(&self) -> Job { Job } }";
         &all[1..],
     );
 }
+
+#[test]
+fn a_stated_owner_needs_a_supported_path_and_a_matching_constructor() {
+    const LIB: &str = r#"#[path = "alt.rs"]
+mod app;
+struct Task;
+impl Task {
+    fn new() -> Self { Task }
+    fn run(&self) {}
+}
+struct Other;
+impl Other { fn run(&self) {} }
+"#;
+    const ALT: &str = "use super::*;
+fn launch(task: Task, away: external::Task) {
+    task.run();
+    Task::new().run();
+    away.run();
+    external::Task::new().run();
+}
+";
+    let (_dir, root, db) = built(RustSource::Mvp);
+    let lib = "src/lib.rs";
+    let alt = "src/alt.rs";
+    fs::write(root.join(lib), LIB).unwrap();
+    fs::write(root.join(alt), ALT).unwrap();
+    build_graph_from(&root, &db, RustSource::Mvp).unwrap();
+    let check = |method: &str, expected: &[u32]| {
+        let store = GraphStore::open(&db).unwrap();
+        let uid = id(&store, lib, method);
+        let target = store.symbol_by_id(uid).unwrap().unwrap();
+        let caller = id(&store, alt, "launch");
+        let hits =
+            pixel_graph::mvp_adapter::rust_via::indirect_callers(&root, &store, &target).unwrap();
+        let mut lines = Vec::new();
+        for (edge, label) in hits {
+            assert_eq!(label, format!("unique method, stated {method}"));
+            assert_eq!(
+                (edge.src_id, edge.dst_id, edge.tier, edge.site_byte),
+                (caller, uid, Tier::Probable, None)
+            );
+            lines.push(edge.site_line);
+        }
+        lines.sort_unstable();
+        assert_eq!(lines, expected, "{method}");
+        assert!(
+            store
+                .edges_to(uid, Some(EdgeKind::Calls))
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            !pixel_graph::rename::plan(&store, &root, &target, "replacement")
+                .unwrap()
+                .files
+                .contains_key(alt)
+        );
+    };
+    check("Task::run", &[3, 4]);
+    check("Task::new", &[4]);
+    check("Other::run", &[]);
+    let change = |path, code: &str| {
+        fs::write(root.join(path), code).unwrap();
+        update_file(&root, &db, path).unwrap();
+    };
+    change(lib, &LIB.replace("-> Self { Task }", "-> Other { Other }"));
+    check("Task::run", &[3]);
+    change(lib, &LIB.replace("alt.rs", "different.rs"));
+    check("Task::run", &[]);
+    change(lib, LIB);
+    change(alt, &ALT.replace("use super::*;", "use external::Task;"));
+    check("Task::run", &[]);
+    change(alt, ALT);
+    check("Task::run", &[3, 4]);
+    change(lib, &format!("{LIB}impl Task {{ fn run(&self) {{}} }}"));
+    check("Task::run", &[]);
+}

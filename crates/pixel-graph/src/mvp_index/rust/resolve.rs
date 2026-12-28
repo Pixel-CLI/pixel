@@ -198,7 +198,7 @@ pub fn resolve(
             })) {
                 out.extend(found);
             }
-            // Both remaining passes consider only methods visible in the index.
+            // Remaining passes consider only methods visible in the index.
             index.method_probe.set(MethodProbe::VisibleOnly);
             if let Ok(found) =
                 std::panic::catch_unwind(AssertUnwindSafe(|| macro_hints(&index, blocked)))
@@ -207,6 +207,11 @@ pub fn resolve(
             }
             if let Ok(found) =
                 std::panic::catch_unwind(AssertUnwindSafe(|| index.local_hints(&proven)))
+            {
+                out.extend(found);
+            }
+            if let Ok(found) =
+                std::panic::catch_unwind(AssertUnwindSafe(|| index.stated_hints(&proven, out)))
             {
                 out.extend(found);
             }
