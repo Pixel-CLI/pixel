@@ -3753,3 +3753,113 @@ fn run(queue: Queue, t: &Task) {
     update_file(&root, &db, path).unwrap();
     check(&[6], &[]);
 }
+
+#[test]
+fn loose_workspace_method_probes_need_a_single_live_root_and_no_rename() {
+    // An item macro can add another method. The inferred crate root lets
+    // us explain the visible candidate, but cannot prove dispatch.
+    const LIB: &str = "pub mod jars; mod worker;\nmacro_rules! add { () => {} }\nadd!();";
+    let (_dir, root, db) = built(RustSource::Mvp);
+    let lib = "src/lib.rs";
+    let main = "src/main.rs";
+    let caller = "src/worker.rs";
+    let dest = "src/jars.rs";
+    fs::write(root.join("Cargo.toml"), "[workspace]\n").unwrap();
+    fs::write(root.join(lib), LIB).unwrap();
+    fs::write(root.join(main), "fn main() {}").unwrap();
+    fs::write(
+        root.join(caller),
+        "use crate::jars::Jar;\npub fn pour(j: Jar) -> u8 { j.size() }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join(dest),
+        "pub struct Jar;\nimpl Jar { pub fn size(&self) -> u8 { 11 } }\n",
+    )
+    .unwrap();
+    crate::mvp_adapter::git(&root, &["add", "src", "Cargo.toml"]);
+    build_graph_from(&root, &db, RustSource::Mvp).unwrap();
+    let check = |expected: bool| {
+        let store = GraphStore::open(&db).unwrap();
+        let symbol = store
+            .symbol_by_id(id(&store, dest, "Jar::size"))
+            .unwrap()
+            .unwrap();
+        let hits =
+            pixel_graph::mvp_adapter::rust_via::indirect_callers(&root, &store, &symbol).unwrap();
+        assert_eq!(hits.len(), usize::from(expected));
+        if expected {
+            let (edge, via) = &hits[0];
+            assert_eq!(via, "crate root src/lib.rs");
+            assert_eq!(
+                (edge.src_id, edge.site_line, edge.dst_id),
+                (id(&store, caller, "pour"), 2, symbol.id)
+            );
+            assert_eq!(
+                (edge.kind, edge.tier, edge.site_byte),
+                (EdgeKind::Calls, Tier::Probable, None)
+            );
+        }
+        assert!(
+            store
+                .edges_to(symbol.id, Some(EdgeKind::Calls))
+                .unwrap()
+                .is_empty()
+        );
+        let plan = pixel_graph::rename::plan(&store, &root, &symbol, "capacity").unwrap();
+        assert!(!plan.files.contains_key(caller));
+    };
+    check(true);
+    // A competing entry cannot borrow the first one's import path.
+    fs::write(root.join(main), "mod worker; fn main() {}").unwrap();
+    update_file(&root, &db, main).unwrap();
+    check(false);
+    fs::write(root.join(main), "fn main() {}").unwrap();
+    update_file(&root, &db, main).unwrap();
+    check(true);
+    fs::write(root.join(lib), "mod jars;").unwrap();
+    check(false);
+    update_file(&root, &db, lib).unwrap();
+    check(false);
+}
+
+#[test]
+fn loose_workspace_preserves_a_more_specific_method_chain_witness() {
+    // The local chain explains dispatch even if the package root is unknown.
+    // The root hypothesis should neither duplicate it nor replace that evidence.
+    let (_dir, root, db) = built(RustSource::Mvp);
+    fs::write(root.join("Cargo.toml"), "[workspace]\n").unwrap();
+    fs::write(
+        root.join("src/lib.rs"),
+        "mod plan;\nmacro_rules! add { () => {} }\nadd!();",
+    )
+    .unwrap();
+    let path = "src/plan.rs";
+    fs::write(
+        root.join(path),
+        "pub struct Plan;
+impl Plan {
+    pub fn new() -> Self { Plan }
+    pub fn change(self) -> Self { self }
+    pub fn send(self) {}
+}
+pub fn run() { Plan::new().change().send(); }
+pub struct Other;
+impl Other { pub fn change(self) -> Self { self } }
+",
+    )
+    .unwrap();
+    crate::mvp_adapter::git(&root, &["add", "src", "Cargo.toml"]);
+    build_graph_from(&root, &db, RustSource::Mvp).unwrap();
+    let store = GraphStore::open(&db).unwrap();
+    let target = store
+        .symbol_by_id(id(&store, path, "Plan::send"))
+        .unwrap()
+        .unwrap();
+    let hits =
+        pixel_graph::mvp_adapter::rust_via::indirect_callers(&root, &store, &target).unwrap();
+    assert_eq!(hits.len(), 1);
+    let (edge, label) = &hits[0];
+    assert_eq!((edge.src_id, edge.site_line), (id(&store, path, "run"), 7));
+    assert!(label.contains("Plan::new() -> Plan::send"), "{label}");
+}
