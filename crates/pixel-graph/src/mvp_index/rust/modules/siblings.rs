@@ -177,3 +177,198 @@ pub fn wire(index: &mut Index<'_>, roots: &[usize]) -> Links {
     }
     links
 }
+
+/// Where the strict lookup abstained, use the fallback's file-module rule
+/// only for a complete library path. A literal child can inherit the path
+/// through its parent's explicit import. Neither case supplies rename edges.
+pub fn function_hints(index: &Index<'_>, proven: &[Option<usize>]) -> Vec<mvp_model::CallHint> {
+    use crate::mvp_index::rust::{
+        Context, Form,
+        resolve::{Def, Res},
+    };
+    use crate::resolve::RustModule;
+    use mvp_model::{CallEvidence, CallHint, EdgeKind};
+
+    let mut libraries = HashMap::default();
+    for (file, source) in index.files.iter().enumerate() {
+        if source.path.ends_with("/src/lib.rs")
+            && let Some(key) = package(source.path)
+        {
+            libraries
+                .entry(key)
+                .and_modify(|f| *f = None)
+                .or_insert(Some(file));
+        }
+    }
+    if libraries.is_empty() {
+        return vec![];
+    }
+    let mut functions: HashMap<_, Vec<_>> = HashMap::default();
+    let mut modules = Vec::with_capacity(index.files.len());
+    for (file, source) in index.files.iter().enumerate() {
+        modules.push(RustModule::new(source.path));
+        for (i, item) in source.facts.items.iter().enumerate() {
+            if item.kind == ItemKind::Fn && item.scope == 0 && !cfg::is_false(&item.cfg) {
+                functions.entry(&item.name).or_default().push((file, i));
+            }
+        }
+    }
+
+    let parents = index.literal_parents();
+    let shadowed = |file: usize, name: &str| {
+        let facts = &index.files[file].facts;
+        facts
+            .items
+            .iter()
+            .any(|i| i.name == name && !cfg::is_false(&i.cfg))
+            || facts
+                .uses
+                .iter()
+                .any(|u| u.local.as_deref() == Some(name) && !cfg::is_false(&u.cfg))
+    };
+    index
+        .world
+        .edges
+        .iter()
+        .zip(proven)
+        .filter_map(|(edge, answer)| {
+            if answer.is_some()
+                || edge.kind != EdgeKind::Call
+                || !edge.context.starts_with("pathcall")
+            {
+                return None;
+            }
+            let Context {
+                scope,
+                cfg,
+                form: Form::PathCall { mut path, .. },
+            } = Context::decode(&edge.context)?
+            else {
+                return None;
+            };
+            let name = path.pop()?;
+            let head = path.first()?;
+            let choices = functions.get(&name)?;
+            let src = *index.symbols.get(edge.src.as_str())?;
+            let file = *index.by_path.get(index.world.symbols[src].file.as_str())?;
+            if cfg::is_false(&cfg)
+                || shadowed(file, head)
+                || index.sole_instance(file, scope)? != index.sole_instance(file, 0)?
+            {
+                return None;
+            }
+            let origin = expand_parent_import(index, &parents, file, &mut path)?;
+            let krate = path.first()?;
+            if matches!(
+                krate.as_str(),
+                "core" | "alloc" | "std" | "proc_macro" | "crate" | "self" | "super"
+            ) || shadowed(origin, krate)
+            {
+                return None;
+            }
+            let source = index.files[origin].path;
+            let group = match source.rfind("/crates/") {
+                Some(i) => &source[..i + "/crates".len()],
+                None if source.starts_with("crates/") => "crates",
+                None => return None,
+            };
+            let lib = (*libraries.get(&(group, krate.clone()))?)?;
+            let module = index.sole_instance(origin, 0)?;
+            match index.extern_crate(module, krate) {
+                Res::Found(Def::Module(m)) if index.tree.modules[m].file == lib => {}
+                Res::Absent
+                    if !index.tree.libs.contains_key(krate)
+                        && index.tree.modules[module].krate.is_none() => {}
+                _ => return None,
+            }
+            let (target, i) = modules[file].select(
+                &path.join("::"),
+                choices.iter().map(|&pair| (pair, &modules[pair.0])),
+            )?;
+            if modules[target].path() != path
+                || index.files[target].facts.items[i].vis != Vis::Public
+            {
+                return None;
+            }
+            let mut roots = vec![];
+            if origin != file {
+                roots.push(index.files[origin].path.to_owned());
+            }
+            // The same module tree that resolved strict calls must connect
+            // this library to the actual definition, including each pub mod.
+            let mut at = index.sole_instance(lib, 0)?;
+            roots.push(index.files[lib].path.to_owned());
+            for part in &path[1..] {
+                let m = &index.tree.modules[at];
+                let mut children = m.children.iter().filter(|(i, _)| {
+                    let item = &index.files[m.file].facts.items[**i as usize];
+                    &item.name == part && !cfg::is_false(&item.cfg)
+                });
+                let (&i, &next) = children.next()?;
+                if children.next().is_some()
+                    || index.files[m.file].facts.items[i as usize].vis != Vis::Public
+                {
+                    return None;
+                }
+                at = next;
+                let child = &index.tree.modules[at];
+                if child.scope != 0 {
+                    return None;
+                }
+                if child.file != target {
+                    roots.push(index.files[child.file].path.to_owned());
+                }
+            }
+            if index.tree.modules[at].file != target {
+                return None;
+            }
+            let dst = index.symbol(Def::Item(target, i as u32))?;
+            Some(CallHint {
+                src: edge.src.clone(),
+                line: edge.line,
+                dst: index.world.symbols[dst].uid.clone(),
+                evidence: match roots.len() {
+                    1 => CallEvidence::CrateRoot(roots.pop()?),
+                    2..=4 => CallEvidence::SiblingRoots(roots),
+                    _ => return None,
+                },
+            })
+        })
+        .collect()
+}
+
+/// An empty glob marks an opaque item macro. Only probable answers may look
+/// past that mark. A real glob must be the one literal parent's import.
+fn expand_parent_import(
+    index: &Index<'_>,
+    parents: &HashMap<usize, Option<usize>>,
+    file: usize,
+    path: &mut Vec<String>,
+) -> Option<usize> {
+    use crate::mvp_index::rust::Leaf;
+    let mut origin = file;
+    for u in &index.files[file].facts.uses {
+        if u.leaf != Leaf::Glob || u.path.is_empty() || cfg::is_false(&u.cfg) {
+            continue;
+        }
+        if u.scope != 0 || u.path != ["super"] || origin != file {
+            return None;
+        }
+        origin = (*parents.get(&file)?)?;
+        let mut imports = index.files[origin]
+            .facts
+            .uses
+            .iter()
+            .filter(|imp| imp.local.as_ref() == path.first() && !cfg::is_false(&imp.cfg));
+        let imp = imports.next()?;
+        if imp.scope != 0
+            || imp.leaf != Leaf::Name
+            || imp.path.last() != path.first()
+            || imports.next().is_some()
+        {
+            return None;
+        }
+        path.splice(0..1, imp.path.iter().cloned());
+    }
+    Some(origin)
+}

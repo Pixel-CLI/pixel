@@ -227,7 +227,7 @@ pub struct ResolveIndex {
     /// and how many of its leading segments name its Cargo target's crate
     /// root (`rust_crate_depth`, `None` outside `src/`), for the module-path
     /// receiver rule (`module_match`).
-    rust_modules: HashMap<i64, (Vec<String>, Option<usize>)>,
+    rust_modules: HashMap<i64, RustModule>,
     /// file_id → the directory of every Go file and whether it is a
     /// `_test.go` one, for the package receiver rule (`go_package_match`).
     go_files: HashMap<i64, (String, bool)>,
@@ -297,10 +297,7 @@ impl ResolveIndex {
             let mut stmt = conn.prepare("SELECT id, path FROM files WHERE lang = 'rust'")?;
             let rows = stmt.query_map([], |row| {
                 let path = row.get::<_, String>(1)?;
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    (rust_module_path(&path), rust_crate_depth(&path)),
-                ))
+                Ok((row.get::<_, i64>(0)?, RustModule::new(&path)))
             })?;
             rows.collect::<Result<HashMap<_, _>, _>>()?
         };
@@ -965,50 +962,15 @@ impl ResolveIndex {
         target
     }
 
-    /// The sole free function `name` defined in the Rust file whose module
-    /// path the receiver spells. A path anchored at the caller (`crate::`,
-    /// `self::`, `super::`) is resolved against the caller's own module and
-    /// must equal the file's path; any other path names a module by its
-    /// trailing segments: `pixel_rank::signals` is
-    /// `crates/pixel-rank/src/signals.rs`, `gitsync` any `gitsync.rs` or
-    /// `gitsync/mod.rs`. Methods never match: a module path calls a free
-    /// function, and a type path is `qualified_match`'s. Two files ending the
-    /// same way (`a/util.rs` and `b/util.rs` for `util::f`) are ambiguous and
-    /// return `None`, as do a receiver that is not a plain path, a caller
-    /// that is not a Rust file, and an anchor the caller's module cannot
-    /// place (a file outside `src/`, `super` past the crate root). `crate`
-    /// is the caller's Cargo target: a binary under `src/bin/` is its own
-    /// crate, not the library's. The caller's module is its file's: inside an inline
-    /// `mod`, `self`/`super` read one level off, which the `Probable` tier
-    /// allows for.
     fn module_match(&self, caller_file_id: i64, receiver: &str, name: &str) -> Option<i64> {
-        if !is_value_receiver(receiver) {
-            return None;
-        }
-        let (caller, depth) = self.rust_modules.get(&caller_file_id)?;
-        let segments: Vec<&str> = receiver.trim().split("::").collect();
-        let target = if matches!(segments[0], "crate" | "self" | "super") {
-            Some(anchor_module_path(caller, (*depth)?, &segments)?)
-        } else {
-            None
-        };
-        let mut hit: Option<i64> = None;
-        for cand in self.by_name.get(name)? {
-            let Some((module, _)) = self.rust_modules.get(&cand.file_id) else {
-                continue;
-            };
-            let names_it = target
-                .as_ref()
-                .map_or_else(|| ends_with_path(module, &segments), |t| module == t);
-            if cand.kind != SymbolKind::Function || !names_it {
-                continue;
-            }
-            if hit.is_some() {
-                return None;
-            }
-            hit = Some(cand.symbol_id);
-        }
-        hit
+        let caller = self.rust_modules.get(&caller_file_id)?;
+        let functions = self
+            .by_name
+            .get(name)?
+            .iter()
+            .filter(|c| c.kind == SymbolKind::Function)
+            .filter_map(|c| Some((c.symbol_id, self.rust_modules.get(&c.file_id)?)));
+        caller.select(receiver, functions)
     }
 
     /// The method `name` of the TS/JS class `ty` that a call on a typed field
@@ -1210,6 +1172,66 @@ impl ResolveIndex {
             .filter(|c| c.file_id == file_id)
             .collect();
         best(&hits).map(Decision::Exact)
+    }
+}
+
+/// File-based Rust module lookup shared by the fallback and incoming call hints.
+#[derive(Clone, Debug)]
+pub(crate) struct RustModule {
+    path: Vec<String>,
+    depth: Option<usize>,
+}
+
+impl RustModule {
+    pub(crate) fn new(path: &str) -> Self {
+        Self {
+            path: rust_module_path(path),
+            depth: rust_crate_depth(path),
+        }
+    }
+
+    pub(crate) fn path(&self) -> &[String] {
+        &self.path
+    }
+
+    /// The sole candidate free function defined in the Rust file whose module
+    /// path the receiver spells. A path anchored at the caller (`crate::`,
+    /// `self::`, `super::`) is resolved against the caller's own module and
+    /// must equal the file's path; any other path names a module by its
+    /// trailing segments: `pixel_rank::signals` is
+    /// `crates/pixel-rank/src/signals.rs`, `gitsync` any `gitsync.rs` or
+    /// `gitsync/mod.rs`. Methods never match: a module path calls a free
+    /// function, and a type path is `qualified_match`'s. Two files ending the
+    /// same way (`a/util.rs` and `b/util.rs` for `util::f`) are ambiguous and
+    /// return `None`, as do a receiver that is not a plain path, a caller
+    /// that is not a Rust file, and an anchor the caller's module cannot
+    /// place (a file outside `src/`, `super` past the crate root). `crate`
+    /// is the caller's Cargo target: a binary under `src/bin/` is its own
+    /// crate, not the library's. The caller's module is its file's: inside an inline
+    /// `mod`, `self`/`super` read one level off, which the `Probable` tier
+    /// allows for.
+    pub(crate) fn select<'a, T>(
+        &self,
+        receiver: &str,
+        functions: impl Iterator<Item = (T, &'a Self)>,
+    ) -> Option<T> {
+        if !is_value_receiver(receiver) {
+            return None;
+        }
+        let segments: Vec<&str> = receiver.trim().split("::").collect();
+        let target = if matches!(segments[0], "crate" | "self" | "super") {
+            Some(anchor_module_path(&self.path, self.depth?, &segments)?)
+        } else {
+            None
+        };
+        let mut hits = functions.filter(|(_, module)| {
+            target.as_ref().map_or_else(
+                || ends_with_path(&module.path, &segments),
+                |t| &module.path == t,
+            )
+        });
+        let (hit, _) = hits.next()?;
+        hits.next().is_none().then_some(hit)
     }
 }
 

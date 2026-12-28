@@ -1096,6 +1096,13 @@ envelope talks to the daemon socket directly.
   For an associated type, its own bound must identify a trait in
   the same source file. These suggestions stop at the trait contract
   because an implementation can override a default method.
+  Rust rule 40 and graph extractor 92 share the fallback's file-based
+  module lookup with incoming queries. For a qualified function call
+  the candidate must also match a unique library under `crates/` and
+  its public module tree. A literal child using `super::*` can inherit
+  a module from one explicit parent import. Item macros can introduce
+  other bindings, so these callers remain probable and carry no edit
+  location. Queries recheck the import and module files before display.
   The graph still uses its fallback when there is no `Cargo.toml` at
   the root, the root is not the top level of a Git worktree, or Git
   tracks `.pixel/`. It keeps this resolver's Rust edges
