@@ -15,6 +15,7 @@ struct Pairs<'a> {
     methods: HashMap<(&'a str, &'a str), Option<usize>>,
     unique: HashMap<&'a str, Option<&'a str>>,
     aliases: HashMap<&'a str, Option<&'a str>>,
+    calls: HashMap<(&'a str, u32, &'a str), Option<&'a str>>,
     units: HashMap<&'a str, bool>,
 }
 
@@ -31,16 +32,37 @@ impl<'a> Pairs<'a> {
         self.outputs.entry(key).or_default().insert(owner);
     }
 
-    fn component(&self, key: &str, name: &str) -> Option<(usize, String)> {
+    fn component(&self, src: &str, key: &str, name: &str) -> Option<(usize, String)> {
         let owner = (*self.unique.get(name)?)?;
-        let types = self.outputs.get(key)?;
+        let index = (*self.methods.get(&(owner, name))?)?;
+        if let Some(typed) = key.strip_prefix("typed ") {
+            let (kind, ty) = typed.split_once(' ')?;
+            return (owner == ty).then(|| (index, format!("{kind} element -> {owner}")));
+        }
+        let (types, label) = if key.starts_with("callback ") || key.starts_with("returned ") {
+            let mut fields = key.split_whitespace();
+            let kind = fields.next()?;
+            let line = fields.next()?.parse().ok()?;
+            let function = fields.next()?;
+            let shape = fields.next()?;
+            let uid = (*self.calls.get(&(src, line, function))?)?;
+            let types = self.outputs.get(&format!("{kind} {shape} {uid}"))?;
+            let label = if kind == "callback" {
+                format!("{function} callback")
+            } else {
+                format!("{function}() {shape}")
+            };
+            (types, label)
+        } else {
+            (
+                self.outputs.get(key)?,
+                key.replace("optional-items .", "optional sequence ."),
+            )
+        };
         if types.len() != 1 || !types.contains(owner) {
             return None;
         }
-        Some((
-            (*self.methods.get(&(owner, name))?)?,
-            format!("{key} -> {owner}"),
-        ))
+        Some((index, format!("{label} -> {owner}")))
     }
 
     fn destination(&self, producer: &str, name: &str) -> Option<(usize, String)> {
@@ -82,7 +104,18 @@ impl Index<'_> {
         let mut pairs = Pairs::default();
         for (file, source) in self.files.iter().enumerate() {
             for (key, output) in &source.facts.outputs {
-                pairs.record(key.trim_start_matches('&').to_owned(), output);
+                // Extraction writes a file-local UID. Qualify it exactly
+                // as Index::symbol does before joining resolved calls.
+                if (key.starts_with("callback ") || key.starts_with("returned "))
+                    && let Some((shape, uid)) = key.rsplit_once(' ')
+                {
+                    pairs.record(
+                        format!("{shape} {}{uid}", mvp_model::uid_path(source.path)),
+                        output,
+                    );
+                } else {
+                    pairs.record(key.trim_start_matches('&').to_owned(), output);
+                }
             }
             for (idx, item) in source.facts.items.iter().enumerate() {
                 // Only one concrete, non-generic alias can explain a
@@ -244,7 +277,18 @@ impl Index<'_> {
         proven: &[Option<usize>],
         prior: &[CallHint],
     ) -> Vec<CallHint> {
-        let pairs = self.result_pairs();
+        let mut pairs = self.result_pairs();
+        // A callback or return type belongs to a specific function. If
+        // two calls on one line could supply it, neither is a witness.
+        for (edge, answer) in self.world.edges.iter().zip(proven) {
+            if edge.kind == EdgeKind::Call && !edge.target.contains(['.', ':']) {
+                pairs
+                    .calls
+                    .entry((&edge.src, edge.line, &edge.target))
+                    .and_modify(|slot| *slot = None)
+                    .or_insert_with(|| answer.map(|id| self.world.symbols[id].uid.as_str()));
+            }
+        }
         let known: HashSet<_> = prior.iter().map(|h| (&h.src, h.line, &h.dst)).collect();
         self.world
             .edges
@@ -284,7 +328,7 @@ impl Index<'_> {
                         }
                         Some(dest)
                     })
-                    .or_else(|| pairs.component(&payload, &name))?;
+                    .or_else(|| pairs.component(&edge.src, &payload, &name))?;
                 let dst = &self.world.symbols[index].uid;
                 if known.contains(&(&edge.src, edge.line, dst)) {
                     return None;

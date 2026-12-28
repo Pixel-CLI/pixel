@@ -99,7 +99,7 @@ pub(super) fn local_until<'a>(
                 }
             }
             "if_expression" | "while_expression" => {
-                if condition_binds(w, parent, node, site, ident) {
+                if condition_binding(w, parent, node, site, ident).is_some() {
                     return Some((Bound::Untyped, parent));
                 }
             }
@@ -144,10 +144,14 @@ fn field_binds(w: &Walker, parent: Node, field: &str, ident: &str) -> bool {
 
 /// `if let` and `while let`: the condition's patterns bind in the body, and
 /// a `let` of a chain binds in the conditions after it.
-fn condition_binds(w: &Walker, parent: Node, from: Node, site: Node, ident: &str) -> bool {
-    let Some(condition) = parent.child_by_field_name("condition") else {
-        return false;
-    };
+fn condition_binding<'a>(
+    w: &Walker,
+    parent: Node<'a>,
+    from: Node,
+    site: Node,
+    ident: &str,
+) -> Option<Node<'a>> {
+    let condition = parent.child_by_field_name("condition")?;
     let body = if parent.kind() == "if_expression" {
         "consequence"
     } else {
@@ -163,7 +167,7 @@ fn condition_binds(w: &Walker, parent: Node, from: Node, site: Node, ident: &str
             .collect(),
         _ => Vec::new(),
     };
-    lets.into_iter().any(|binding| {
+    lets.into_iter().rev().find(|&binding| {
         let before = binding.end_byte() <= site.start_byte();
         (from_body || (from_condition && before)) && field_binds(w, binding, "pattern", ident)
     })
