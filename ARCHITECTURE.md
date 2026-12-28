@@ -980,9 +980,15 @@ envelope talks to the daemon socket directly.
   resolves the field type and the caller's scope supplies the traits.
   Fields with attributes, fields typed by a generic parameter and
   nested accesses stay outside this rule.
-  Where pixel-mvp cannot index (no
-  `Cargo.toml` at the root, the root is not the top level of a git work
-  tree, a tracked `.pixel/`), the graph keeps this resolver's Rust edges
+  Rust rule version 20 and graph extractor 72 let `graph-shadow` follow
+  explicit file modules without a Cargo manifest. Each file declaring an
+  external module is a possible entry point. Leaves also keep their
+  standalone interpretation. All interpretations of a site must agree.
+  Path overrides, item macros, possible attribute macros or more than 32
+  entry files leave the index with file-local resolution only.
+  The graph still uses its fallback when there is no `Cargo.toml` at
+  the root, the root is not the top level of a Git worktree, or Git
+  tracks `.pixel/`. It keeps this resolver's Rust edges
   and records `rust=v1, pixel-mvp unavailable`, which counts as current
   while the switch is on and root manifest presence is unchanged.
   Graph extractor 63 hashes Cargo manifests as walked files. Editing a

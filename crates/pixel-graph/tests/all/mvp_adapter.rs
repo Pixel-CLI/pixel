@@ -415,3 +415,53 @@ fn a_refresh_writes_only_its_index_under_the_state_directory_it_is_given() {
     assert_eq!(copies.len(), 1, "{held:?}");
     assert!(held.contains(&"graph.db".to_owned()), "{held:?}");
 }
+
+#[test]
+fn bare_module_relinks_a_kept_import_after_an_entry_or_target_changes() {
+    const LIB: &str = "mod api; use self::api::work; pub fn start() { work(); }";
+    const TARGET: &str = "pub fn work() {}";
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let lib = "src/lib.rs";
+    let api = "src/api.rs";
+    let entry = "src/main.rs";
+    fs::create_dir_all(root.join("src/lib")).unwrap();
+    fs::write(root.join(lib), LIB).unwrap();
+    fs::write(root.join(api), TARGET).unwrap();
+    fs::write(root.join("src/lib/api.rs"), TARGET).unwrap();
+    fs::write(root.join(entry), "").unwrap();
+    git(&root, &["init", "-q"]);
+    git(&root, &["add", "src"]);
+    let state = root.join(".pixel");
+    let check = |linked: bool, changed: Option<&str>| {
+        let (index, changes) = refresh_changes(&root, &state).unwrap();
+        if let Some(path) = changed {
+            assert_eq!(changes.rewritten.iter().collect::<Vec<_>>(), [path]);
+        }
+        let edges = index.edges_of(lib).unwrap();
+        for kind in [mvp_model::EdgeKind::Call, mvp_model::EdgeKind::Import] {
+            let hits: Vec<_> = edges
+                .iter()
+                .filter(|e| e.kind == kind)
+                .map(|e| e.dst.as_deref())
+                .collect();
+            assert_eq!(hits, [linked.then_some("src/api.rs#work#function")]);
+        }
+    };
+    check(true, None);
+    for (path, body, linked) in [
+        (entry, "mod lib;", false),
+        (entry, "", true),
+        (api, "pub fn other() {}", false),
+        (api, TARGET, true),
+        (
+            lib,
+            "use self::api::work; pub fn start() { work(); }",
+            false,
+        ),
+        (lib, LIB, true),
+    ] {
+        fs::write(root.join(path), body).unwrap();
+        check(linked, Some(path));
+    }
+}

@@ -249,12 +249,10 @@ pub fn apply_in(store: &GraphStore, rows: &RustRows, scope: Scope<'_>) -> Result
     Ok(())
 }
 
-/// Whether the switch can take `root`'s Rust edges from pixel-mvp: `root`
-/// holds a `Cargo.toml`. pixel-mvp's Rust rules resolve a module path from
-/// a Cargo crate root, so in a tree without one (a bare `src/` of `.rs`
-/// files, or no Rust at all) they prove nearly nothing, and pixel-mvp's
-/// index is not built there. A Rust crate kept below the root (`rust/`,
-/// `backend/`) is left to this graph's resolver too.
+/// The default graph still requires a root manifest. The comparison
+/// can follow explicit modules in bare trees, but a site shared by two
+/// possible roots may have two valid destinations and no exact answer.
+/// A manifest only under `backend/` also keeps the default fallback.
 pub fn crate_root(root: &Path) -> bool {
     root.join("Cargo.toml").is_file()
 }
