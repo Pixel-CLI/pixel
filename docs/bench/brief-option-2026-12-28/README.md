@@ -2,9 +2,7 @@
 
 On this ripgrep question, adding three source ranges to Pixel's brief
 took the agent from 16 calls to 16 across three repetitions. It still
-read the surrounding functions. Drop this variant. A useful next test
-would include the conversion helpers, which the agent read even when
-it had the final use.
+read the surrounding functions. Drop this variant. A replay below tests adding the two conversion excerpts as well.
 
 ## Where the chain breaks
 
@@ -36,7 +34,7 @@ field. Copying that field qualifies. The later use is in another function.
 
 The live brief also included a repository map and `Cargo.toml:1–45`.
 Neither variant included the helper bodies in `defs.rs:7984–7994`
-and `cli/src/human.rs:79–99`.
+and `cli/src/human.rs:79–100`.
 
 ## Test and decision
 
@@ -104,3 +102,42 @@ All briefs contained text. Of the 54 questions with replayable traces,
 none covered all recorded calls. `flask-04` and `express-04` lack a trace.
 Offline coverage cannot determine whether a live agent would need tools
 or answer correctly. The full paired evaluation remains open under #1410.
+
+## Would adding the conversion helpers avoid the follow-up reads?
+
+Require two fewer calls per trial to justify more live sessions. For
+each Read in the six enabled trials, intersect its requested lines
+(offset through offset + limit − 1, capped at EOF) with numbered source
+lines in the delivered excerpts, matching path, line and trimmed text.
+Score a replaceable read only if every requested line is present. Repeat
+with defs.rs lines 7984–7994 and human.rs lines 79–100 added as an oracle.
+Count repeated lines once per read. [Per-read results](read-coverage.csv)
+use the same arm and repetition IDs as the live trials.
+
+| Brief | Reads | Requested lines | Covered | With helpers | Whole reads with helpers |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Current | 11 | 512 | 0 | 88 | 0 |
+| Extra excerpts | 12 | 593 | 21 | 104 | 0 |
+
+Neither clears the gate. This conservative replay cannot predict whether
+a person or agent might accept a narrower answer. It does rule out
+replacing full reads with those excerpts while returning identical lines.
+
+### Synthetic guard checks
+
+Use a tracked main.rs with a guarded `self.ember_quota` passed to
+`heater.ember_quota(size)`, a setter assigning `self.opts.ember_quota`
+and a consumer `heater.attach(self.opts.ember_quota)`. Seed the brief with
+`ember_quota: low.ember_quota,`. In the scratch prototype the following
+checks supplemented the default, comment and test decoys above.
+
+- Duplicate the handoff before the test module. The prototype reports
+  “No unique source for handoff.” An initial copy after cfg(test) was
+  ignored because this sketch skips the entire suffix, including any
+  non-test functions after the module. That shortcut is unsafe to ship.
+- Put a password assignment in a comment beside the handoff. The added
+  line is masked. Pad each line with 146 spaces and the 1,400-byte
+  excerpt cap suppresses the addition.
+- Advance the test clock one second before file scanning (320 ms cutoff)
+  or run outside a Git tree. Neither case adds context. These checks cover
+  the sketch only. No production deadline, masking or classifier changes.
