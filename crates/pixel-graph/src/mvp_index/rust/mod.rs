@@ -148,7 +148,7 @@ mod uses;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use extract::calls_local_item;
+pub(crate) use extract::{PARSE_BUDGET, callback_name_visible, calls_local_item, parse_within};
 pub(crate) use manifest::is_manifest;
 use mvp_model::Lang;
 

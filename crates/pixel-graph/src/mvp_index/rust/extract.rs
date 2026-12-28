@@ -127,6 +127,24 @@ pub(crate) fn calls_local_item(src: &[u8], node: Node) -> bool {
     })
 }
 
+/// Rust Reference, "Scopes". A local or a block item can hide the
+/// supplied function. A nested item cannot capture the parameter.
+pub(crate) fn callback_name_visible(src: &[u8], node: Node, name: &str, parameter: bool) -> bool {
+    for parent in std::iter::successors(node.parent(), Node::parent) {
+        if parent.kind() == "function_item" {
+            break;
+        }
+        if parent.kind() == "block"
+            && named_children(parent)
+                .iter()
+                .any(|n| BLOCK_ITEMS.contains(&n.kind()))
+        {
+            return false;
+        }
+    }
+    bindings::local_until(&Walker::new(src), node, name, parameter).is_none()
+}
+
 impl<'a> Walker<'a> {
     fn new(src: &'a [u8]) -> Walker<'a> {
         Walker {

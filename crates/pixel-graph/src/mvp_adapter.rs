@@ -50,6 +50,21 @@ use crate::store::{
 pub mod ruby;
 pub mod ruby_switch;
 pub mod ruby_via;
+pub mod rust_via;
+
+/// Only interpret syntax from the indexed snapshot inside this repository.
+fn indexed_source(root: &Path, file: &crate::store::FileRow) -> Option<Vec<u8>> {
+    let path = root.join(&file.path);
+    if Path::new(&file.path)
+        .components()
+        .any(|c| !matches!(c, std::path::Component::Normal(_)))
+        || !path.canonicalize().ok()?.starts_with(root)
+    {
+        return None;
+    }
+    let bytes = crate::build::read_source_file(&path)?;
+    (crate::build::content_oid(&bytes) == file.blob_oid).then_some(bytes)
+}
 
 type BoxErr = Box<dyn std::error::Error + Send + Sync>;
 
