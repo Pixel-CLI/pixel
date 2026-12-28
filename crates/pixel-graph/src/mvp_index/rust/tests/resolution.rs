@@ -1960,3 +1960,34 @@ fn run() -> u8 {{ {expr}.score() }}"
         );
     }
 }
+
+#[test]
+fn c10_workspace_members_do_not_supply_a_crate_or_dependencies_to_a_loose_driver() {
+    const DRIVER: &str = "mod api; use api::work;
+pub fn run() { work(); app::foreign(); }";
+    // Put the loose file first. Its index must not double as the package
+    // number of the only library in the repository.
+    let mut files = vec![
+        ("driver.rs", DRIVER),
+        ("api.rs", "pub fn work() {}"),
+        ("member/Cargo.toml", APP),
+        ("member/src/lib.rs", "pub fn foreign() {}"),
+    ];
+    for _ in 0..2 {
+        assert_eq!(
+            calls(&files),
+            [
+                edge("run", "work", Some("api.rs#work#function")),
+                edge("run", "app::foreign", None),
+            ]
+        );
+        files.reverse();
+    }
+    files.push(("Cargo.toml", "[workspace]\nmembers = [\"member\"]"));
+    assert_eq!(
+        imports(&files),
+        [edge("driver.rs", "api::work", Some("api.rs#work#function"))]
+    );
+    files[3].1 = "#[path = \"../../driver.rs\"] mod alternate;";
+    assert!(calls(&files).iter().all(|e| e.2.is_none()));
+}

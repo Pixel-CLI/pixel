@@ -29,7 +29,7 @@
 //! A file several targets declare (`mod util;` in both `lib.rs` and
 //! `main.rs`) is a module of each. A file no target reaches is a crate of
 //! its own with no name: its items resolve inside it, `crate::` and the
-//! names of other crates do not. In a tree without manifests, explicit
+//! names of other crates do not. Outside Cargo packages, explicit
 //! file-module declarations also supply possible entry points. A site
 //! needs agreement across every module tree that reaches it.
 
@@ -54,7 +54,7 @@ pub enum Target {
 #[derive(Debug)]
 pub struct Crate {
     pub target: Target,
-    /// Manifest index for Cargo targets. Without manifests each entry
+    /// Manifest index for Cargo targets. Outside packages each entry
     /// file is its own package, with no dependencies or library name.
     pub package: usize,
     pub root: ModId,
@@ -349,18 +349,24 @@ pub fn build(
             builder.tree.libs.entry(name).or_default().push(krate);
         }
     }
-    let entries = if manifests.is_empty() {
-        bare_entries(files)
+    // A virtual workspace supplies no target for its loose source files.
+    // Keep the conservative path and macro checks across the whole tree:
+    // even a Cargo member could include a loose file under a different parent.
+    let entries = if builder.package_of.contains(&None) {
+        bare_entries(files, &builder.package_of)
     } else {
         Vec::new()
     };
     for &file in &entries {
-        builder.target(file, Target::Bin, file);
+        // Never let an entry inherit a Cargo package's library or dependencies.
+        builder.target(manifests.len() + file, Target::Bin, file);
     }
     for index in 0..files.len() {
         // A leaf may also compile alone. Keep its file-local interpretation
         // so a caller cannot silently acquire a parent from another entry.
-        if (!entries.is_empty() && entries.binary_search(&index).is_err())
+        if (!entries.is_empty()
+            && builder.package_of[index].is_none()
+            && entries.binary_search(&index).is_err())
             || !builder.tree.at.contains_key(&(index, 0))
         {
             let module = builder.module(index, 0, None, None, (None, None), Vec::new());
@@ -381,7 +387,7 @@ pub(super) const MAX_BARE_ENTRIES: usize = 32;
 /// A path override could attach a file the ordinary layout never reaches.
 /// Bound the number of walks over shared subtrees. Never take a prefix
 /// of the candidates: that would let file order settle an ambiguity.
-fn bare_entries(files: &[SourceFile<'_>]) -> Vec<usize> {
+fn bare_entries(files: &[SourceFile<'_>], package_of: &[Option<usize>]) -> Vec<usize> {
     let mut entries = Vec::new();
     for (index, file) in files.iter().enumerate() {
         // An unexpanded item macro can attach the same file under
@@ -398,7 +404,7 @@ fn bare_entries(files: &[SourceFile<'_>]) -> Vec<usize> {
                 declares_file |= body.is_none();
             }
         }
-        if declares_file {
+        if declares_file && package_of[index].is_none() {
             if entries.len() == MAX_BARE_ENTRIES {
                 return Vec::new();
             }

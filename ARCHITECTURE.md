@@ -1009,6 +1009,11 @@ envelope talks to the daemon socket directly.
   A dependency may implement both too. The companion index (schema 12)
   records the other method as evidence for a probable `who-calls` result.
   This hint never becomes a resolved edge or a rename edit.
+  Rust rule version 25 and graph extractor 77 also follow explicit modules
+  outside Cargo packages in mixed trees. A virtual workspace supplies no
+  crate of its own. Each standalone entry has an identity separate from
+  all Cargo packages and cannot inherit their libraries or dependencies.
+  The guards for macros and path overrides still cover the whole tree.
   The graph still uses its fallback when there is no `Cargo.toml` at
   the root, the root is not the top level of a Git worktree, or Git
   tracks `.pixel/`. It keeps this resolver's Rust edges
