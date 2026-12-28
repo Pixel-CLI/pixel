@@ -26,6 +26,30 @@ pub(in crate::mvp_index::rust) fn declared(
     (!layer.dynamic && owner != "Self").then(|| (format!("{container} {key}"), owner.clone()))
 }
 
+// Read both layers before offering a result. In particular neither
+// Option<T> nor Result<T, E> alone can explain Ok(Some(value)).
+pub(in crate::mvp_index::rust) fn nested(
+    src: &[u8],
+    ty: Node,
+    outer: &str,
+    inner: &str,
+) -> Option<String> {
+    let generics = generics_at(src, ty);
+    let mut value = ty;
+    for expected in [outer, inner] {
+        let layer = types::outer_layer(src, value, &generics)?;
+        if layer.dynamic || layer.path.last()? != expected {
+            return None;
+        }
+        value = types::first_type_argument(value)?;
+    }
+    let layer = types::outer_layer(src, value, &generics)?;
+    if layer.dynamic {
+        return None;
+    }
+    layer.path.last().cloned()
+}
+
 // A slice reached through as_deref or unwrap_or_default still
 // needs both the Option and the inner sequence in its declaration.
 fn optional_items(src: &[u8], ty: Node, generics: &[String]) -> Option<String> {
@@ -179,6 +203,17 @@ fn binding<'a>(w: &Walker, value: Node<'a>, container: &mut &'static str) -> Opt
         } else {
             arg
         };
+        if arg.kind() == "tuple_struct_pattern" && text(w.src, variant) == "Ok" {
+            let [some, value]: [Node; 2] = named_children(arg).try_into().ok()?;
+            if text(w.src, some) != "Some"
+                || value.kind() != "identifier"
+                || text(w.src, value) != name
+            {
+                return None;
+            }
+            *container = "ResultOption";
+            return b.child_by_field_name("value").map(Source::Expr);
+        }
         if arg.kind() != "identifier" || text(w.src, arg) != name {
             return None;
         }
@@ -280,6 +315,10 @@ pub(in crate::mvp_index::rust) fn witness(w: &Walker, mut v: Node) -> Option<Str
                 container = "Vec";
                 v.named_child(0)?
             }
+            "try_expression" if container == "Option" => {
+                container = "ResultOption";
+                v.named_child(0)?
+            }
             "try_expression" if container == "Vec" => {
                 container = "optional-items";
                 v.named_child(0)?
@@ -299,6 +338,16 @@ pub(in crate::mvp_index::rust) fn witness(w: &Walker, mut v: Node) -> Option<Str
                 if f.kind() != "field_expression" {
                     let path = segments(w.src, f)?;
                     let (name, prefix) = path.split_last()?;
+                    if container == "ResultOption" || (container == "Option" && prefix.len() > 1) {
+                        if types::rooted_at(&path, &generics_at(w.src, v)) {
+                            return None;
+                        }
+                        return Some(format!(
+                            "project {container} {} {}",
+                            w.scope_at(v),
+                            path.join("::")
+                        ));
+                    }
                     if let Some(owner) = prefix.last().filter(|s| s.starts_with(char::is_uppercase))
                     {
                         // Do not drop a module qualifier and connect
@@ -326,6 +375,46 @@ pub(in crate::mvp_index::rust) fn witness(w: &Walker, mut v: Node) -> Option<Str
                 let name = text(w.src, f.child_by_field_name("field")?);
                 let base = f.child_by_field_name("value")?;
                 match (name.as_str(), container) {
+                    ("map_err", "ResultOption") => {}
+                    ("read", "unwrap") if base.kind() == "field_expression" => {
+                        container = "ArcRwLock"
+                    }
+                    ("clone", "") if base.kind() == "field_expression" => container = "clone",
+                    ("clone", "") if base.kind() == "identifier" => {
+                        if let Some(ty) = super::parameter_type(w, v, base) {
+                            let [layer] = ty.layers.as_slice() else {
+                                return None;
+                            };
+                            if !layer.dynamic && layer.path.len() == 1 {
+                                return Some(format!(
+                                    "project clone {} {}",
+                                    ty.scope,
+                                    layer.path.last()?
+                                ));
+                            }
+                        }
+                    }
+                    ("clone", "")
+                        if base.kind() == "self"
+                            && matches!(
+                                super::self_receiver(w, v),
+                                super::Receiver::RefSelf
+                                    | super::Receiver::MutSelf
+                                    | super::Receiver::SelfValue
+                            ) =>
+                    {
+                        let imp = std::iter::successors(base.parent(), Node::parent)
+                            .find(|n| n.kind() == "impl_item")?;
+                        let ty = imp.child_by_field_name("type")?;
+                        let layer = types::outer_layer(w.src, ty, &generics_at(w.src, ty))?;
+                        if !layer.dynamic && layer.path.len() == 1 {
+                            return Some(format!(
+                                "project clone {} {}",
+                                w.scope_at(ty),
+                                layer.path.last()?
+                            ));
+                        }
+                    }
                     ("unwrap_or_default", "Vec") => container = "optional-items",
                     ("as_deref", "optional-items")
                     | ("as_ref" | "as_mut", "Option" | "Result" | "unwrap")
@@ -333,6 +422,7 @@ pub(in crate::mvp_index::rust) fn witness(w: &Walker, mut v: Node) -> Option<Str
                     | ("clone", "") => {}
                     ("borrow" | "borrow_mut", "") => container = "RefCell",
                     ("unwrap" | "expect", "") => container = "unwrap",
+                    (_, "") if depth > 0 => return Some(format!("accessor .{name}()")),
                     (_, "") => return None,
                     _ => return Some(format!("{container} .{name}()")),
                 }

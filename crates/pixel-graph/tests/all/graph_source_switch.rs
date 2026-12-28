@@ -3663,3 +3663,93 @@ fn run() {
         );
     }
 }
+
+#[test]
+fn rust_projected_receivers_keep_the_type_only_across_compatible_operations() {
+    const API: &str = "pub struct Task;
+pub struct Other;
+pub struct Queue {
+    pub active: Arc<RwLock<Task>>,
+    pub task: Task,
+    #[serde(default)]
+    pub next: Option<Task>,
+    pub inactive: Arc<RwLock<Other>>,
+}
+impl Task {
+    pub fn new() -> &'static Task { todo!() }
+    pub fn load() -> Result<Self, ()> { todo!() }
+    pub fn lookup() -> Result<Option<Self>, ()> { todo!() }
+    pub fn retry(&self) {}
+}
+pub fn pending() -> Result<Option<Task>, ()> { todo!() }
+";
+    const USER: &str = "mod api;
+use api::{Task, Queue};
+fn run(queue: Queue, t: &Task) {
+    queue.active.read().expect(\"locked\").retry();
+    queue.task.clone().retry();
+    let x = t.clone(); x.retry();
+    if let Some(y) = queue.next.as_ref() { y.retry(); }
+    Task::new().retry();
+    let z = Task::load().map_err(log)?;
+    z.retry();
+    if let Some(a) = api::Task::lookup().map_err(log)? { a.retry(); }
+    if let Ok(Some(b)) = api::pending() { b.retry(); }
+    queue.inactive.read().expect(\"locked\").retry();
+    queue.active.write().expect(\"locked\").retry();
+    queue.active.read().map(convert).expect(\"locked\").retry();
+    if let Some(c) = api::Task::lookup().map(convert)? { c.retry(); }
+    other::Task::load().map_err(log)?.retry();
+    let t = unknown(); t.clone().retry();
+    {
+        use api::Other as Task;
+        fn aliased(task: &Task) { task.clone().retry(); }
+        Task::new().retry();
+        Task::load().map_err(log)?.retry();
+    }
+}
+";
+    let (_dir, root, db) = built(RustSource::Mvp);
+    let path = "src/api.rs";
+    fs::write(root.join(path), API).unwrap();
+    fs::write(root.join("src/lib.rs"), USER).unwrap();
+    build_graph_from(&root, &db, RustSource::Mvp).unwrap();
+    let check = |expected: &[u32], exact: &[u32]| {
+        let store = GraphStore::open(&db).unwrap();
+        let target = store
+            .symbol_by_id(id(&store, path, "Task::retry"))
+            .unwrap()
+            .unwrap();
+        let mut lines = Vec::new();
+        for (edge, label) in
+            pixel_graph::mvp_adapter::rust_via::indirect_callers(&root, &store, &target).unwrap()
+        {
+            assert_eq!((edge.tier, edge.site_byte), (Tier::Probable, None));
+            assert!(label.contains("Task"), "{label}");
+            lines.push(edge.site_line);
+        }
+        let direct = store.edges_to(target.id, Some(EdgeKind::Calls)).unwrap();
+        // Keep a constructor the resolver already proves in the direct tier.
+        assert_eq!(
+            direct
+                .iter()
+                .map(|e| (e.site_line, e.tier))
+                .collect::<Vec<_>>(),
+            exact.iter().map(|&l| (l, Tier::Exact)).collect::<Vec<_>>()
+        );
+        lines.sort_unstable();
+        assert_eq!(lines, expected);
+    };
+    check(&[4, 5, 6, 7, 8, 11, 12], &[10]);
+    // The calling file did not change. Only the cloned parameter
+    // still has its original type after this declaration-only edit.
+    let changed = API
+        .replace("<Task>", "<Other>")
+        .replace("task: Task", "task: Other")
+        .replace("static Task", "static Other")
+        .replace("Result<Self", "Result<Other")
+        .replace("Option<Self>", "Option<Other>");
+    fs::write(root.join(path), changed).unwrap();
+    update_file(&root, &db, path).unwrap();
+    check(&[6], &[]);
+}

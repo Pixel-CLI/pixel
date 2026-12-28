@@ -666,7 +666,7 @@ impl<'a> Walker<'a> {
                 {
                     self.facts.outputs.push((format!("returned {key}"), owner));
                 }
-                self.record_output(node, &name, false);
+                self.record_output(node, &name, &uid, false);
                 self.push_item(name, uid, vis, ItemKind::Fn);
                 def
             }
@@ -694,12 +694,15 @@ impl<'a> Walker<'a> {
         }
     }
 
-    fn record_output(&mut self, node: Node, name: &str, method: bool) {
+    fn record_output(&mut self, node: Node, name: &str, uid: &str, method: bool) {
         let Some(ty) = node.child_by_field_name("return_type") else {
             return;
         };
         if is_async_function(self.src, node) {
             return;
+        }
+        if let Some(output) = bindings::payload::nested(self.src, ty, "Result", "Option") {
+            self.facts.outputs.push((format!("nested {uid}"), output));
         }
         let (refs, ty) = types::references(ty);
         let generics = generics_at(self.src, ty);
@@ -757,7 +760,7 @@ impl<'a> Walker<'a> {
     }
 
     fn push_assoc(&mut self, node: Node, name: String, uid: String, body: bool) {
-        self.record_output(node, &name, true);
+        self.record_output(node, &name, &uid, true);
         // An `async fn` returns a future of its written return type.
         let asynchronous = is_async_function(self.src, node);
         let returns = node
@@ -1004,14 +1007,31 @@ impl<'a> Walker<'a> {
         let generics = generics_at(self.src, node);
         named_children(body)
             .into_iter()
-            .filter(|f| f.kind() == "field_declaration" && attribute_items(*f).is_empty())
+            .filter(|f| f.kind() == "field_declaration")
             .filter_map(|f| {
                 let name = self.field(f, "name")?;
                 let ty = f.child_by_field_name("type")?;
+                let attrs = attribute_items(f);
+                if !attrs.iter().all(|&a| {
+                    applied(self.src, a)
+                        .is_some_and(|items| items.iter().all(|a| a.path == ["serde"]))
+                }) {
+                    return None;
+                }
+                if let Some(owner) = bindings::payload::nested(self.src, ty, "Arc", "RwLock") {
+                    self.facts
+                        .outputs
+                        .push((format!("ArcRwLock .{name}"), owner));
+                }
                 if let Some(output) =
                     bindings::payload::declared(self.src, ty, &generics, &format!(".{name}"))
                 {
                     self.facts.outputs.push(output);
+                }
+                // Derive helper attributes supply query evidence only.
+                // Never pass these fields into strict method resolution.
+                if !attrs.is_empty() {
+                    return None;
                 }
                 if let Some(output) = bindings::payload::field_items(self.src, ty, &generics, &name)
                 {

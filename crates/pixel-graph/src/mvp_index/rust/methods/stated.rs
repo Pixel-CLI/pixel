@@ -82,6 +82,16 @@ impl Index<'_> {
                 let direct = returns.as_ref().is_some_and(|r| {
                     !r.dynamic && (r.path == ["Self"] || r.path == [owner.as_str()])
                 });
+                let step = if direct {
+                    Some(Step::Direct)
+                } else {
+                    results.get(assoc.uid.as_str()).and_then(|&ty| {
+                        let (name, step) = ty
+                            .strip_suffix('?')
+                            .map_or((ty, Step::Direct), |name| (name, Step::Try));
+                        (name == "Self" || name == owner).then_some(step)
+                    })
+                };
                 if associated && (trait_path.is_empty() || trait_path.as_slice() == ["From"]) {
                     constructors
                         .entry((file, owner, &assoc.name))
@@ -93,16 +103,7 @@ impl Index<'_> {
                         file,
                         index: i as u32,
                         associated,
-                        step: if direct {
-                            Some(Step::Direct)
-                        } else {
-                            results.get(assoc.uid.as_str()).and_then(|&ty| {
-                                let (name, step) = ty
-                                    .strip_suffix('?')
-                                    .map_or((ty, Step::Direct), |name| (name, Step::Try));
-                                (name == "Self" || name == owner).then_some(step)
-                            })
-                        },
+                        step,
                     };
                     for key in [None, Some(file)] {
                         methods
@@ -140,7 +141,7 @@ impl Index<'_> {
                 // Resolve the constructor's type before choosing between
                 // homonyms. An import can rename a different type from
                 // the very same file, so a file match alone is insufficient.
-                let origin = if chain.is_some() {
+                let resolved_owner = || {
                     let pos = Pos {
                         file,
                         scope,
@@ -150,19 +151,44 @@ impl Index<'_> {
                         return None;
                     };
                     let item = &self.files[f].facts.items[i as usize];
-                    if !self.is_type((f, i)) || item.scope != 0 || item.name != *owner {
-                        return None;
-                    }
-                    Some(f)
+                    (self.is_type((f, i)) && item.scope == 0 && item.name == *owner).then_some(f)
+                };
+                let origin = if chain.is_some() {
+                    Some(resolved_owner()?)
                 } else {
                     None
                 };
                 let method = (*methods.get(&(origin, owner, name))?)?;
                 let target = method.file;
-                if method.associated != matches!(context.form, Form::PathCall { .. })
-                    || ctor.is_some_and(|c| constructors.get(&(target, owner, c)) != Some(&true))
-                {
+                if method.associated != matches!(context.form, Form::PathCall { .. }) {
                     return None;
+                }
+                if let Some(c) = ctor {
+                    let mapped = matches!(
+                        context.form,
+                        Form::Method {
+                            receiver: Receiver::Ctor {
+                                projection: Projection::MapErr,
+                                ..
+                            },
+                            ..
+                        }
+                    );
+                    let direct = constructors.get(&(target, owner, c)) == Some(&true);
+                    if mapped || !direct {
+                        // Only an owned constructor may start a method chain.
+                        // A borrowed new() or the Ok value after map_err
+                        // can independently support one incoming caller.
+                        if chain.is_some() || (!mapped && c != "new") || resolved_owner()? != target
+                        {
+                            return None;
+                        }
+                        let init = (*methods.get(&(Some(target), owner, c.as_str()))?)?;
+                        let expected = if mapped { Step::Try } else { Step::Direct };
+                        if !init.associated || init.step != Some(expected) {
+                            return None;
+                        }
+                    }
                 }
                 if let Some(chain) = &chain {
                     for step in chain.steps.split(' ') {
@@ -351,7 +377,7 @@ fn stated_call(c: &Context) -> Option<StatedCall<'_>> {
                     scope,
                     path,
                     method,
-                    projection: Projection::Direct,
+                    projection: Projection::Direct | Projection::MapErr,
                 },
             name,
             ..
