@@ -343,7 +343,7 @@ fn names_one_of(src: &[u8], node: Node, names: &[String]) -> bool {
     false
 }
 
-fn first_type_argument(ty: Node) -> Option<Node> {
+pub(super) fn first_type_argument(ty: Node) -> Option<Node> {
     let arguments = ty.child_by_field_name("type_arguments")?;
     named_children(arguments)
         .into_iter()

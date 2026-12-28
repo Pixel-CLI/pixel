@@ -2972,3 +2972,114 @@ impl JobQueue {
         change(lib, &code, None);
     }
 }
+
+#[test]
+fn rust_projection_needs_a_declared_result_and_never_licenses_a_rename() {
+    const LIB: &str = "mod pool;
+use pool::*;
+fn acquire() -> Result<Job, ()> { Ok(Job) }
+fn run() -> Result<(), ()> {
+    let worker = connect(); worker.next_job().commit_job();
+    worker.job.commit_job();
+    let pending = acquire()?;
+    pending.commit_job();
+    Ok(())
+}";
+    const POOL: &str = "pub struct Job;
+impl Job { pub fn commit_job(&self) {} }
+pub struct Worker { pub job: Job }
+impl Worker { pub fn next_job(&self) -> Job { Job } }";
+    let (_dir, root, db) = built(RustSource::Mvp);
+    let lib = "src/lib.rs";
+    let pool = "src/pool.rs";
+    // Bind through a local so that field lookup has no typed parameter.
+    let code = LIB;
+    fs::write(root.join(lib), code).unwrap();
+    fs::write(root.join(pool), POOL).unwrap();
+    build_graph_from(&root, &db, RustSource::Mvp).unwrap();
+    let check = |expected: &[(u32, &str)]| {
+        let store = GraphStore::open(&db).unwrap();
+        let uid = id(&store, pool, "Job::commit_job");
+        let target = store.symbol_by_id(uid).unwrap().unwrap();
+        let via =
+            pixel_graph::mvp_adapter::rust_via::indirect_callers(&root, &store, &target).unwrap();
+        assert!(
+            store
+                .edges_to(uid, Some(EdgeKind::Calls))
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            !pixel_graph::rename::plan(&store, &root, &target, "replacement")
+                .unwrap()
+                .files
+                .contains_key(lib)
+        );
+        let caller = id(&store, lib, "run");
+        let mut lines = Vec::new();
+        for (edge, label) in &via {
+            assert_eq!(
+                (edge.src_id, edge.dst_id, edge.tier, edge.site_byte),
+                (caller, uid, Tier::Probable, None)
+            );
+            lines.push((edge.site_line, label.as_str()));
+        }
+        lines.sort_unstable();
+        assert_eq!(lines, expected);
+    };
+    let all = [
+        (5, "unique method, .next_job() -> Job"),
+        (6, "unique method, .job -> Job"),
+        (8, "unique method, acquire()? -> Job"),
+    ];
+    check(&all);
+    let change = |file, content: &str, expected: &[(u32, &str)]| {
+        fs::write(root.join(file), content).unwrap();
+        update_file(&root, &db, file).unwrap();
+        check(expected);
+    };
+    let wrong = POOL.replace("-> Job { Job }", "-> String { String::new() }");
+    fs::write(root.join(pool), &wrong).unwrap();
+    check(&[]);
+    change(pool, &wrong, &all[1..]);
+    change(
+        pool,
+        &format!(
+            "{POOL}\nstruct Other; impl Other {{ fn next_job(&self) -> String {{ String::new() }} }}"
+        ),
+        &all[1..],
+    );
+    change(
+        pool,
+        &POOL.replace("job: Job", "job: String"),
+        &[all[0], all[2]],
+    );
+    change(
+        pool,
+        &format!("{POOL}\nstruct Other; impl Other {{ fn commit_job(&self) {{}} }}"),
+        &[],
+    );
+    change(pool, POOL, &all);
+    change(lib, &code.replace("acquire()?", "acquire()"), &all[..2]);
+    change(
+        lib,
+        &code.replace(
+            "pending.commit_job()",
+            "let pending: External = other(); pending.commit_job()",
+        ),
+        &all[..2],
+    );
+    change(
+        lib,
+        &code.replace(
+            "let pending = acquire()?;",
+            "let Some(pending) = worker.next_job() else { return Ok(()) };",
+        ),
+        &all[..2],
+    );
+    change(
+        lib,
+        &code.replace("worker.next_job()", "external(worker.next_job())"),
+        &all[1..],
+    );
+}

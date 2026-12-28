@@ -265,7 +265,8 @@ pub const EXTRACTOR_VERSION_KEY: &str = "extractor_version";
 /// 78: resolve calls through named fields of typed Rust parameters (#1349).
 /// 79: refresh Rust caller hints for crate paths behind external globs (#1349).
 /// 80: record the path at the start of an untyped Rust binding (#1349).
-pub const EXTRACTOR_VERSION: &str = "80";
+/// 81: refresh Rust caller hints for field and call results (#1349).
+pub const EXTRACTOR_VERSION: &str = "81";
 
 /// A full build alone chooses the Rust resolver. The unavailable marker
 /// cannot distinguish a missing Cargo.toml from a failed index refresh

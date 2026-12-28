@@ -357,8 +357,13 @@ fn initializer_path(w: &Walker, binding: Node) -> Option<Vec<String>> {
 /// The type a method call's receiver is when the code states it (v1's
 /// `rust_receiver_type`): `self`, a local whose binding states a type, or a
 /// constructor written as the receiver itself (`Runner::new(root).run()`).
-pub fn receiver(w: &Walker, call: Node, value: Node) -> (Receiver, Option<super::LocalBinding>) {
+pub fn receiver(
+    w: &Walker,
+    call: Node,
+    value: Node,
+) -> (Receiver, Option<super::LocalBinding>, String) {
     let mut local = None;
+    let mut origin = Some(value);
     let receiver = match value.kind() {
         "self" => self_receiver(w, call),
         "field_expression" => named_fields(w, call, value).unwrap_or(Receiver::Unknown),
@@ -376,6 +381,14 @@ pub fn receiver(w: &Walker, call: Node, value: Node) -> (Receiver, Option<super:
                     _ => false,
                 };
                 if eligible && !binding.has_error() {
+                    // Destructuring, iteration and match arms bind a component,
+                    // not the value returned by the expression.
+                    origin = binding
+                        .child_by_field_name("pattern")
+                        .filter(|pattern| {
+                            binding.kind() == "let_declaration" && pattern.kind() == "identifier"
+                        })
+                        .and_then(|_| binding.child_by_field_name("value"));
                     local =
                         u32::try_from(binding.start_byte())
                             .ok()
@@ -394,7 +407,38 @@ pub fn receiver(w: &Walker, call: Node, value: Node) -> (Receiver, Option<super:
         }
         _ => Receiver::Unknown,
     };
-    (receiver, local)
+    let producer = origin
+        .filter(|_| receiver == Receiver::Unknown)
+        .and_then(|v| producer(w.src, v))
+        .unwrap_or_default();
+    (receiver, local, producer)
+}
+
+/// Match the expression's outer operation only. An argument or earlier
+/// chain link may have a completely different type (Rust Reference,
+/// "Method-call expressions", "Field access expressions", "Try propagation").
+fn producer(src: &[u8], mut value: Node) -> Option<String> {
+    let tried = value.kind() == "try_expression";
+    if tried {
+        value = named_children(value).into_iter().next()?;
+    }
+    match value.kind() {
+        "field_expression" if !tried => Some(format!(
+            ".{}",
+            text(src, value.child_by_field_name("field")?)
+        )),
+        "call_expression" => {
+            let f = value.child_by_field_name("function")?;
+            let name = match f.kind() {
+                "field_expression" => format!(".{}", text(src, f.child_by_field_name("field")?)),
+                "identifier" => text(src, f),
+                _ => return None,
+            };
+            let suffix = if tried { "?" } else { "" };
+            Some(format!("{name}(){suffix}"))
+        }
+        _ => None,
+    }
 }
 
 /// Rust Reference, "Field access expressions". Walk only named projections.

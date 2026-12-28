@@ -162,7 +162,7 @@ use crate::mvp_index::codec;
 use crate::mvp_index::lang::{Extraction, Rules, World};
 
 /// Bumped by any change to the grammar or these rules.
-pub const VERSION: u32 = 28;
+pub const VERSION: u32 = 29;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LocalBinding {
@@ -261,6 +261,8 @@ pub enum Form {
         byte: Option<u32>,
         /// Declaration byte for grouping local calls, never an edit location.
         local: Option<LocalBinding>,
+        /// Terminal field or call producing this value, for suggestions only.
+        producer: String,
     },
     /// Nothing an item could be: a local or parameter called by name, a path
     /// rooted at a generic parameter, a callee shape the rules do not read.
@@ -364,6 +366,9 @@ pub enum Leaf {
 /// The declarations of one source file that resolution reads back.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Facts {
+    /// Function spelling and result name. A leading dot denotes a method,
+    /// a trailing question mark the payload of Result or Option.
+    pub outputs: Vec<(String, String)>,
     /// Scope 0 is the file.
     pub scopes: Vec<Scope>,
     pub items: Vec<Item>,
@@ -1001,6 +1006,7 @@ impl Context {
             Form::Method {
                 name,
                 local: Some(binding),
+                producer,
                 ..
             } => (
                 "local",
@@ -1009,6 +1015,7 @@ impl Context {
                     binding.at.to_string(),
                     binding.scope.to_string(),
                     join(&binding.path),
+                    producer.clone(),
                 ],
             ),
             Form::Method {
@@ -1016,12 +1023,17 @@ impl Context {
                 receiver,
                 local: None,
                 byte: None,
-            } => ("method", vec![name.clone(), receiver.encode()]),
+                producer,
+            } => (
+                "method",
+                vec![name.clone(), receiver.encode(), producer.clone()],
+            ),
             Form::Method {
                 name,
                 receiver,
                 local: None,
                 byte: Some(byte),
+                ..
             } => (
                 "guarded",
                 vec![name.clone(), receiver.encode(), byte.to_string()],
@@ -1068,6 +1080,7 @@ impl Context {
                 name: field(3)?.to_owned(),
                 receiver: Receiver::Unknown,
                 byte: None,
+                producer: field(7)?.to_owned(),
                 local: Some(LocalBinding {
                     at: number(field(4)?)?,
                     scope: number(field(5)?)?,
@@ -1076,6 +1089,11 @@ impl Context {
             },
             tag @ ("method" | "guarded") => Form::Method {
                 local: None,
+                producer: if tag == "method" {
+                    field(5)?.to_owned()
+                } else {
+                    String::new()
+                },
                 byte: if tag == "guarded" {
                     Some(number(field(5)?)?)
                 } else {
@@ -1167,6 +1185,9 @@ fn optional(index: Option<u32>) -> String {
 impl Facts {
     pub fn encode(&self) -> String {
         let mut records: Vec<Vec<String>> = Vec::new();
+        for (source, output) in &self.outputs {
+            records.push(vec!["output".to_owned(), source.clone(), output.clone()]);
+        }
         for scope in &self.scopes {
             let mut record = vec![
                 "scope".to_owned(),
@@ -1359,6 +1380,11 @@ impl Facts {
         let mut facts = Facts::default();
         for record in codec::list(text) {
             match record.first().map(String::as_str) {
+                Some("output") => {
+                    if let [_, source, output] = record.as_slice() {
+                        facts.outputs.push((source.clone(), output.clone()));
+                    }
+                }
                 Some("scope") => facts.scopes.extend(decode_scope(&record)),
                 Some("item") => facts.items.extend(decode_item(&record)),
                 Some("variant") => facts.variants.extend(decode_variant(&record)),
@@ -1853,6 +1879,7 @@ mod contract_tests {
                 cfg: Vec::new(),
                 form: Form::Method {
                     local: None,
+                    producer: String::new(),
                     byte: None,
                     name: "go".to_owned(),
                     receiver: Receiver::Type(TypeRef {
@@ -1877,6 +1904,7 @@ mod contract_tests {
                 cfg: Vec::new(),
                 form: Form::Method {
                     local: None,
+                    producer: String::new(),
                     byte: Some(71),
                     name: "run".to_owned(),
                     receiver: Receiver::Ctor {
@@ -1939,6 +1967,7 @@ mod contract_tests {
     #[test]
     fn facts_round_trip() {
         let facts = Facts {
+            outputs: vec![(".open()?".to_owned(), "Port".to_owned())],
             scopes: vec![
                 Scope {
                     parent: None,
