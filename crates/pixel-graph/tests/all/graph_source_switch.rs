@@ -1347,3 +1347,68 @@ add!();
     saves_store_what_a_full_build_stores(&root, &db, &[("src/lib.rs", Some(SOURCE))]);
     check(SOURCE, true);
 }
+
+#[test]
+fn a_borrowed_callback_rename_edits_only_the_supplied_function() {
+    const SOURCE: &str = "pub mod util;
+pub mod paths;
+use paths::fetch;
+fn invoke(fetch: &dyn Fn()) { fetch(); }
+pub fn run() {
+    invoke(&fetch); util::fetch();
+    let fetch = || {};
+    invoke(&fetch);
+}
+";
+    const TARGET: &str = "pub fn fetch() {}\n";
+    let (_dir, root, db) = built(RustSource::Mvp);
+    let switched = SOURCE.replace("use paths::fetch", "use util::fetch");
+    let shifted = format!("\n{TARGET}");
+    saves_store_what_a_full_build_stores(
+        &root,
+        &db,
+        &[
+            ("src/lib.rs", Some(SOURCE)),
+            ("src/paths.rs", Some(TARGET)),
+            ("src/util.rs", Some(TARGET)),
+            ("src/lib.rs", Some(&switched)),
+            ("src/paths.rs", Some(&shifted)),
+            ("src/lib.rs", Some(SOURCE)),
+        ],
+    );
+    let store = GraphStore::open(&db).unwrap();
+    let target = id(&store, "src/paths.rs", "fetch");
+    let refs = store.edges_to(target, Some(EdgeKind::References)).unwrap();
+    assert_eq!(refs.len(), 1);
+    assert_eq!(refs[0].src_id, id(&store, "src/lib.rs", "run"));
+    assert_eq!(refs[0].tier, Tier::Probable);
+    assert_eq!(refs[0].site_line, 6);
+    assert_eq!(
+        refs[0].site_byte,
+        Some(SOURCE.find("fetch);").unwrap() as u32)
+    );
+    assert!(
+        store
+            .edges_to(target, Some(EdgeKind::Calls))
+            .unwrap()
+            .is_empty()
+    );
+    let sym = store.symbol_by_id(target).unwrap().unwrap();
+    let plan = pixel_graph::rename::plan(&store, &root, &sym, "download").unwrap();
+    let mut edited = SOURCE.to_owned();
+    for edit in plan.files["src/lib.rs"].iter().rev() {
+        edited.replace_range(edit.start_byte..edit.end_byte, "download");
+    }
+    assert_eq!(
+        edited,
+        SOURCE
+            .replace("paths::fetch", "paths::download")
+            .replace("invoke(&fetch); util", "invoke(&download); util")
+    );
+    fs::write(root.join("src/lib.rs"), switched).unwrap();
+    let error = pixel_graph::rename::plan(&store, &root, &sym, "download").unwrap_err();
+    assert!(
+        error.contains("src/lib.rs changed since indexing"),
+        "{error}"
+    );
+}

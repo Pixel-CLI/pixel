@@ -250,7 +250,8 @@ pub const EXTRACTOR_VERSION_KEY: &str = "extractor_version";
 /// 63: track Cargo manifests and the Rust source selected at the root (#1349).
 /// 64: store required Rust trait methods as typed call targets (#1349).
 /// 65: resolve first-step Rust self calls across matching impl headers (#1349).
-pub const EXTRACTOR_VERSION: &str = "65";
+/// 66: preserve Rust item references in borrowed arguments (#1349).
+pub const EXTRACTOR_VERSION: &str = "66";
 
 /// A full build alone chooses the Rust resolver. The unavailable marker
 /// cannot distinguish a missing Cargo.toml from a failed index refresh

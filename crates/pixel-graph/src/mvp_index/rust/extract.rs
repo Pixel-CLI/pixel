@@ -1466,6 +1466,21 @@ impl<'a> Walker<'a> {
             return;
         };
         for argument in named_children(arguments) {
+            // Rust Reference, "Borrow operators". In pass(&fetch)
+            // the item is read at fetch. It is not called here. Keep
+            // the token offset so rename leaves other::fetch() alone.
+            let borrowed = argument.kind() == "reference_expression";
+            let argument = if borrowed {
+                let Some(value) = argument
+                    .child_by_field_name("value")
+                    .filter(|v| v.kind() == "identifier")
+                else {
+                    continue;
+                };
+                value
+            } else {
+                argument
+            };
             match argument.kind() {
                 "identifier" => {
                     let name = text(self.src, argument);
@@ -1475,12 +1490,16 @@ impl<'a> Walker<'a> {
                     {
                         continue;
                     }
-                    self.site(
-                        EdgeKind::Reference,
-                        line(argument),
-                        name.clone(),
-                        Form::Path(vec![name]),
-                    );
+                    let path = vec![name.clone()];
+                    let form = if borrowed {
+                        Form::Binding {
+                            path,
+                            byte: argument.start_byte() as u32,
+                        }
+                    } else {
+                        Form::Path(path)
+                    };
+                    self.site(EdgeKind::Reference, line(argument), name, form);
                 }
                 "scoped_identifier" => {
                     let form = self.path_form(argument);
