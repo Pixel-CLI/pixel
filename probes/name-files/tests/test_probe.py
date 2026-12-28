@@ -7,11 +7,13 @@
 import json
 import importlib.util
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 PROBE = Path(__file__).resolve().parents[1] / "probe"
 GIT_ENV = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t",
@@ -51,6 +53,28 @@ class TestModuleReferences(unittest.TestCase):
         "src/worker.rs": "use crate::exit_codes::ExitCode;\npub fn run() -> ExitCode { ExitCode::Success }\n",
         "tests/test_exit_codes.rs": "use crate::exit_codes::ExitCode;\n#[test]\nfn checks_exit_code() { let _ = ExitCode::Success; }\n",
     }
+
+    def test_compounds_share_a_single_content_scan(self):
+        # Count full scans instead of timing a small tree on a busy runner.
+        root = repo({"src/a.rs": "struct BatchReader;\n", "src/b.rs": "struct QueryPlan;\n"})
+        self.addCleanup(shutil.rmtree, root)
+        with tempfile.TemporaryDirectory() as tools:
+            wrapper = Path(tools) / "rg"
+            wrapper.write_text("""#!/bin/sh
+for arg do
+    if [ "$arg" = --files ]; then exec "$REAL_RG" "$@"; fi
+done
+echo scan >> "$SCANS"
+exec "$REAL_RG" "$@"
+""")
+            wrapper.chmod(0o755)
+            log = Path(tools) / "scans"
+            with patch.dict(os.environ, PATH=tools + os.pathsep + os.environ["PATH"],
+                            REAL_RG=shutil.which("rg"), SCANS=str(log)):
+                out = run(root, "how do batch reader and query plan work?")
+            self.assertIn("### src/a.rs:1", out)
+            self.assertIn("### src/b.rs:1", out)
+            self.assertEqual(log.read_text().splitlines(), ["scan"])
 
     def test_plural_prompt_matches_module_name_and_emits_source_uses_but_not_test_uses(self):
         root = repo(self.FILES)

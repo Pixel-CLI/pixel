@@ -142,6 +142,34 @@ for path in args:
             self.assertEqual(installed.strip(), "isolated-pixel-9.8.7")
             self.assertEqual(list(self.destination.glob(".pixel.tmp.*")), [])
 
+    def test_installer_flushes_the_new_binary_before_publish_and_directory_after(self):
+        # Observe both sides of the real rename. Syncing the previous inode
+        # or the directory before publication would leave a crash window.
+        self.destination.mkdir()
+        dest = self.destination / "pixel"
+        dest.write_text("previous")
+        sync = self.fake / "sync"
+        sync.write_text("""#!/usr/bin/env python3
+import os, sys
+from pathlib import Path
+path = Path(sys.argv[1])
+dest = Path(os.environ["PIXEL_INSTALL_DIR"]) / "pixel"
+with (Path(os.environ["FIXTURE_ROOT"]) / "flushes").open("a") as log:
+    print(path.stat().st_ino, dest.stat().st_ino, file=log)
+""")
+        sync.chmod(0o755)
+        previous = dest.stat().st_ino
+        result = self.install()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        published = dest.stat().st_ino
+        self.assertNotEqual(previous, published)
+        log = self.root / "flushes"
+        self.assertTrue(log.exists(), "installer skipped sync")
+        self.assertEqual(log.read_text().splitlines(), [
+            f"{published} {previous}",
+            f"{self.destination.stat().st_ino} {published}",
+        ])
+
     def test_a_binary_that_does_not_run_is_not_installed(self):
         stage = self.root / "pixel-v9.8.7-aarch64-apple-darwin"
         binary = stage / "bin/pixel"

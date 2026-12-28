@@ -500,26 +500,41 @@ fn definition_scan_should_only_rule_out_files_without_any_module_spelling() {
 }
 
 #[test]
-fn compound_definitions_use_warm_daemon_search_when_available() {
-    let dir = repo(&[(
-        "src/batch.rs",
-        "pub struct BatchReader {\n    pub size: usize,\n}\n",
-    )]);
+fn compound_definitions_share_one_warm_search_when_the_page_is_complete() {
+    let dir = repo(&[
+        ("src/batch.rs", "pub struct BatchReader;\n"),
+        ("src/query.rs", "pub struct QueryPlan;\n"),
+    ]);
     let daemon = FakeGraph::serve(dir.path(), |request| {
         assert_eq!(request["op"], "search");
         assert_eq!(request["stale_ok"], json!(true));
-        json!({
-            "matches": [
-                {"path": "src/batch.rs", "line": 1, "text": "pub struct BatchReader {"}
-            ],
-            "truncated": false
-        })
+        let pattern = Regex::new(request["pattern"].as_str().unwrap()).unwrap();
+        let rows = [
+            ("src/batch.rs", "pub struct BatchReader;"),
+            ("src/query.rs", "pub struct QueryPlan;"),
+        ];
+        let matches: Vec<_> = rows
+            .into_iter()
+            .filter(|(_, text)| pattern.is_match(text))
+            .map(|(path, text)| json!({"path": path, "line": 1, "text": text}))
+            .collect();
+        json!({"matches": matches, "truncated": false})
     });
-    let out = run(&STEP, dir.path(), "how does batch reader work?", "[PIXEL:BRIEF]\n");
+    let out = run(
+        &STEP,
+        dir.path(),
+        "how do batch reader and query plan work?",
+        "[PIXEL:BRIEF]\n",
+    );
     assert!(
         out.contains("### src/batch.rs:1 — BatchReader definition"),
         "{out}"
     );
+    assert!(
+        out.contains("### src/query.rs:1 — QueryPlan definition"),
+        "{out}"
+    );
+    // One scan per compound used to exhaust the prompt hook's deadline (#1082).
     assert_eq!(daemon.requests().len(), 1);
 }
 
