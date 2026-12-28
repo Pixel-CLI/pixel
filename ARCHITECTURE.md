@@ -971,6 +971,10 @@ envelope talks to the daemon socket directly.
   self call must carry exactly one side. Shared callers stay unresolved.
   Guarded self calls carry the method byte offset. Rename checks the
   source hash and edits only that token even on a shared line.
+  Rust rule version 18 and graph extractor 70 preserve the success type
+  through `T::f(…).map_err(…)?` only when the return type resolves to
+  the standard `Result` of `Self` or `T`, including a proven local alias.
+  A trait on `Option` can give `map_err` a different success type.
   Where pixel-mvp cannot index (no
   `Cargo.toml` at the root, the root is not the top level of a git work
   tree, a tracked `.pixel/`), the graph keeps this resolver's Rust edges

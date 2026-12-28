@@ -2050,3 +2050,149 @@ fn unknown<T: Measure>(item: T) { item.size(); }
         check(derived);
     }
 }
+
+#[test]
+fn map_err_preserves_only_a_proven_result_success_type() {
+    const SOURCE: &str = "type Alias<T> = core::result::Result<T, ()>;
+struct Door;
+impl Door {
+    fn open() -> Result<Self, ()> { Ok(Door) }
+    fn alias() -> Alias<Self> { Ok(Door) }
+    fn maybe() -> Option<Self> { Some(Door) }
+    fn finish(&self) -> u8 { 11 }
+}
+struct Other;
+impl Other { fn finish(&self) -> u8 { 22 } }
+trait Trap { fn map_err(self, f: fn(()) -> ()) -> Result<Other, ()>; }
+impl Trap for Option<Door> { fn map_err(self, _: fn(()) -> ()) -> Result<Other, ()> { Ok(Other) } }
+fn run() -> Result<u8, ()> {
+    let door = Door::open().map_err(|_| ())?;
+    let first = door.finish();
+    let second = Door::alias().map_err(|_| ())?.finish();
+    let third = Door::maybe().map_err(|_| ())?.finish();
+    let fourth = Door::open().map(|_| Other)?.finish();
+    Inspect::inspect(&door);
+    Ok(first + second + third + fourth)
+}
+trait Inspect { fn inspect(&self); }
+impl Inspect for Door { fn inspect(&self) {} }
+impl Inspect for Other { fn inspect(&self) {} }
+";
+    let (_dir, root, db) = built(RustSource::Mvp);
+    let path = "src/lib.rs";
+    let check = |expected: &[u32]| {
+        let store = GraphStore::open(&db).unwrap();
+        let door = store
+            .symbol_by_id(id(&store, path, "Door::finish"))
+            .unwrap()
+            .unwrap();
+        let run = id(&store, path, "run");
+        let mut lines: Vec<_> = store
+            .edges_to(door.id, Some(EdgeKind::Calls))
+            .unwrap()
+            .into_iter()
+            .map(|edge| {
+                assert_eq!((edge.src_id, edge.tier), (run, Tier::Exact));
+                edge.site_line
+            })
+            .collect();
+        lines.sort_unstable();
+        assert_eq!(lines, expected);
+        // Qualified trait calls consume the constructor independently of
+        // method lookup. The Option edit must invalidate both decisions.
+        let inspections = store
+            .edges_to(id(&store, path, "Door::inspect"), Some(EdgeKind::Calls))
+            .unwrap();
+        assert_eq!(
+            inspections
+                .iter()
+                .map(|e| (e.src_id, e.tier, e.site_line))
+                .collect::<Vec<_>>(),
+            if expected.is_empty() {
+                vec![]
+            } else {
+                vec![(run, Tier::Exact, 19)]
+            }
+        );
+        let plan = pixel_graph::rename::plan(&store, &root, &door, "close").unwrap();
+        let mut edits: Vec<_> = plan.files[path].iter().map(|e| e.line).collect();
+        edits.sort_unstable();
+        assert_eq!(edits, [&[7_u32][..], expected].concat());
+    };
+    fs::write(root.join(path), SOURCE).unwrap();
+    build_graph_from(&root, &db, RustSource::Mvp).unwrap();
+    check(&[15, 16]);
+    let changed = SOURCE
+        .replace("Door::open().map_err", "Door::maybe().map_err")
+        .replace(
+            "Alias<T> = core::result::Result<T, ()>",
+            "Alias<T> = Option<T>",
+        )
+        .replace("Alias<Self> { Ok(Door)", "Alias<Self> { Some(Door)");
+    fs::write(root.join(path), changed).unwrap();
+    update_file(&root, &db, path).unwrap();
+    check(&[]);
+    fs::write(root.join(path), SOURCE).unwrap();
+    update_file(&root, &db, path).unwrap();
+    check(&[15, 16]);
+}
+
+#[test]
+fn map_err_rechecks_a_kept_caller_after_a_constructor_or_impl_edit() {
+    const LIB: &str = "pub mod paths; pub mod store;
+use paths::Jar;
+pub fn pour() -> Result<u8, ()> {
+    let jar = Jar::open().map_err(|_| ())?;
+    Ok(jar.size())
+}";
+    const TARGET: &str = "pub struct Jar;
+impl Jar {
+    pub fn open() -> Result<Self, ()> { Ok(Jar) }
+    pub fn size(&self) -> u8 { 11 }
+}";
+    let (_dir, root, db) = built(RustSource::Mvp);
+    let lib = "src/lib.rs";
+    let target = "src/paths.rs";
+    let third = "src/store.rs";
+    fs::write(root.join(lib), LIB).unwrap();
+    fs::write(root.join(target), TARGET).unwrap();
+    fs::write(root.join(third), "").unwrap();
+    build_graph_from(&root, &db, RustSource::Mvp).unwrap();
+    let check = |linked| {
+        let store = GraphStore::open(&db).unwrap();
+        let jar = id(&store, target, "Jar::size");
+        let callers = store.edges_to(jar, Some(EdgeKind::Calls)).unwrap();
+        if linked {
+            assert_eq!(callers.len(), 1);
+            let edge = &callers[0];
+            assert_eq!(
+                (edge.src_id, edge.site_line, edge.tier),
+                (id(&store, lib, "pour"), 5, Tier::Exact)
+            );
+        } else {
+            assert!(callers.is_empty());
+        }
+    };
+    check(true);
+    let edit = |file, content: &str, linked| {
+        fs::write(root.join(file), content).unwrap();
+        update_file(&root, &db, file).unwrap();
+        check(linked);
+    };
+    edit(
+        target,
+        &TARGET
+            .replace("Result<Self, ()>", "Result<u8, ()>")
+            .replace("Ok(Jar)", "Ok(0)"),
+        false,
+    );
+    edit(target, TARGET, true);
+    edit(
+        third,
+        "impl crate::Jar { pub fn open() -> Result<Self, ()> { Ok(Self) } }",
+        false,
+    );
+    edit(third, "", true);
+    edit(lib, &LIB.replace(".map_err(|_| ())", ".map(|_| 0)"), false);
+    edit(lib, LIB, true);
+}

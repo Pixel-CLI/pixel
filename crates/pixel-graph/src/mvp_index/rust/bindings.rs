@@ -16,7 +16,7 @@ use tree_sitter::Node;
 
 use super::extract::Walker;
 use super::types::{self, named_children, rooted_at, segments, text};
-use super::{Receiver, SelfKind, TypeRef};
+use super::{Projection, Receiver, SelfKind, TypeRef};
 
 /// A local or parameter binds the name at the site.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -390,23 +390,35 @@ pub fn constructed(w: &Walker, value: Node) -> Option<Receiver> {
             })
         }
         "call_expression" => match unwrapped(w, value) {
-            Some(call) => associated_call(w, call, true),
-            None => associated_call(w, value, false),
+            Some(call) => associated_call(w, call, Projection::Unwrapped),
+            None => associated_call(w, value, Projection::Direct),
         },
         "try_expression" => {
             let operand = named_children(value).into_iter().next()?;
-            (operand.kind() == "call_expression")
-                .then(|| associated_call(w, operand, true))
-                .flatten()
+            if operand.kind() != "call_expression" {
+                return None;
+            }
+            // std::result::Result::map_err consumes self and preserves Ok(T).
+            // A same-named trait method on Option need not. Keep that
+            // distinction until lookup proves the constructor's return type.
+            let function = operand.child_by_field_name("function")?;
+            if function.kind() == "field_expression"
+                && text(w.src, function.child_by_field_name("field")?) == "map_err"
+            {
+                let inner = function.child_by_field_name("value")?;
+                return (inner.kind() == "call_expression")
+                    .then(|| associated_call(w, inner, Projection::MapErr))
+                    .flatten();
+            }
+            associated_call(w, operand, Projection::Unwrapped)
         }
         _ => None,
     }
 }
 
-/// `T::f(…)` as a [`Receiver::Ctor`], `unwrapped` when the value is what
-/// `?`, `.unwrap()` or `.expect(…)` takes out of what it returns. A path
+/// `T::f(…)` as a [`Receiver::Ctor`], with any success projection. A path
 /// rooted at a generic parameter names whatever the parameter is.
-fn associated_call(w: &Walker, call: Node, unwrapped: bool) -> Option<Receiver> {
+fn associated_call(w: &Walker, call: Node, projection: Projection) -> Option<Receiver> {
     let function = call.child_by_field_name("function")?;
     if function.kind() != "scoped_identifier" {
         return None;
@@ -417,7 +429,7 @@ fn associated_call(w: &Walker, call: Node, unwrapped: bool) -> Option<Receiver> 
         scope: w.scope_at(call),
         path,
         method,
-        unwrapped,
+        projection,
     })
 }
 

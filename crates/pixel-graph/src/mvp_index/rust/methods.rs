@@ -25,7 +25,8 @@ use super::modules::ModId;
 use super::resolve::{DEPTH, Def, Impl, InScope, Index, NamedImpls, Ns, Pick, Pos, Res, TraitOf};
 use super::types::{POINTERS, is_param};
 use super::{
-    Argument, Assoc, AssocKind, ItemKind, Layer, Receiver, ScopeKind, SelfKind, TypeRef, Vis,
+    Argument, Assoc, AssocKind, ItemKind, Layer, Projection, Receiver, ScopeKind, SelfKind,
+    TypeRef, Vis,
 };
 
 /// Methods a `Box`, `Rc` or `Arc` has itself, inherent or through a std
@@ -1455,13 +1456,13 @@ impl Index<'_> {
                 scope,
                 path,
                 method,
-                unwrapped,
+                projection,
             } => {
                 let at = Pos {
                     scope: *scope,
                     ..pos
                 };
-                self.constructed(at, path, method, *unwrapped)
+                self.constructed(at, path, method, *projection)
                     .map(|(ty, args)| Recv::Type {
                         ty,
                         pointer: false,
@@ -1527,7 +1528,7 @@ impl Index<'_> {
     /// `T::f(…)`: `T` when the function it calls is proven to return `Self`
     /// or `T`, or, for `T::default()`, when a plain `#[derive]` of `T`
     /// names `Default` (one a `cfg_attr` applies may not apply, and
-    /// `default` be another trait's); `unwrapped`, when it is proven to
+    /// `default` be another trait's); unwrapped, when it is proven to
     /// return std's `Result` or `Option` of `Self` or `T`
     /// ([`Index::try_output`]). With the value's generic arguments: those
     /// [`Index::written_args`] gives, unknown when unwrapped from anything
@@ -1537,9 +1538,9 @@ impl Index<'_> {
         pos: Pos,
         path: &[String],
         method: &str,
-        unwrapped: bool,
+        projection: Projection,
     ) -> Option<((usize, u32), Args)> {
-        let (ty, written) = self.constructed_type(pos, path, method, unwrapped)?;
+        let (ty, written) = self.constructed_type(pos, path, method, projection)?;
         let args = if written {
             self.written_args(pos, path)
         } else {
@@ -1556,7 +1557,7 @@ impl Index<'_> {
         pos: Pos,
         path: &[String],
         method: &str,
-        unwrapped: bool,
+        projection: Projection,
     ) -> Option<((usize, u32), bool)> {
         let Res::Found(Def::Item(file, item)) = self.type_def(self.path(pos, path, Ns::Type, 0), 0)
         else {
@@ -1572,7 +1573,7 @@ impl Index<'_> {
         }
         let others = found.total() > 1;
         let returns = |res: Res| match res {
-            Res::Found(Def::Assoc(f, a)) => self.returns(f, a, ty, unwrapped).map(|w| (ty, w)),
+            Res::Found(Def::Assoc(f, a)) => self.returns(f, a, ty, projection).map(|w| (ty, w)),
             _ => None,
         };
         let inherent = found.inherent_pick(|_, _| true);
@@ -1592,18 +1593,26 @@ impl Index<'_> {
             )
         );
         match (found.traits.is_empty(), found.hidden.is_empty()) {
-            (true, _) if method == "default" && derived && !unwrapped => Some((ty, true)),
+            (true, _) if method == "default" && derived && projection == Projection::Direct => {
+                Some((ty, true))
+            }
             (false, true) => returns(found.trait_pick(|_, _| true).alone(others)),
             _ => None,
         }
     }
 
     /// Whether an associated function's return type is `ty` (`Self` read in
-    /// its impl), or, when `unwrapped`, std's `Result` or `Option` of `ty`;
+    /// its impl), or, when unwrapped, std's `Result` or `Option` of `ty`;
     /// `Some(true)` when it is, as written, `Self` or a path to `ty`,
     /// `Some(false)` when it is unwrapped from a type written other than
     /// `Self` (whose generic arguments may be other than `Self`'s).
-    fn returns(&self, file: usize, assoc: u32, ty: (usize, u32), unwrapped: bool) -> Option<bool> {
+    fn returns(
+        &self,
+        file: usize,
+        assoc: u32,
+        ty: (usize, u32),
+        projection: Projection,
+    ) -> Option<bool> {
         let declared = self.assoc(file, assoc);
         let AssocKind::Fn {
             returns: Some(layer),
@@ -1621,11 +1630,11 @@ impl Index<'_> {
             module,
         };
         let target = Res::Found(Def::Item(ty.0, ty.1));
-        if !unwrapped {
+        if projection == Projection::Direct {
             return (self.type_def(self.path(pos, &layer.path, Ns::Type, 0), 0) == target)
                 .then_some(true);
         }
-        let (at, output) = self.try_output(pos, layer)?;
+        let (at, output) = self.try_output(pos, layer, projection)?;
         let path = plain_path(&output)?;
         (self.type_def(self.path(at, &path, Ns::Type, 0), 0) == target).then_some(output == "Self")
     }
@@ -1641,8 +1650,8 @@ impl Index<'_> {
     /// dependency's or std's own alias such as `io::Result`, which the
     /// rules do not read), an alias of an alias, one several crates compile
     /// or whose target takes a parameter's default.
-    fn try_output(&self, pos: Pos, layer: &Layer) -> Option<(Pos, String)> {
-        if let Some(arity) = self.std_wrapper(pos, &layer.path) {
+    fn try_output(&self, pos: Pos, layer: &Layer, projection: Projection) -> Option<(Pos, String)> {
+        if let Some(arity) = self.std_wrapper(pos, &layer.path, projection) {
             return (layer.args.len() == arity).then(|| (pos, layer.args[0].clone()));
         }
         let Res::Found(Def::Item(file, item)) = self.path(pos, &layer.path, Ns::Type, 0) else {
@@ -1664,7 +1673,7 @@ impl Index<'_> {
             scope: declared.scope,
             module: self.sole_instance(file, declared.scope)?,
         };
-        let arity = self.std_wrapper(at, &target.path)?;
+        let arity = self.std_wrapper(at, &target.path, projection)?;
         let first = target.args.first().filter(|_| target.args.len() == arity)?;
         match first.strip_prefix('$') {
             Some(k) => {
@@ -1680,10 +1689,10 @@ impl Index<'_> {
     /// scope, glob or crate name binds it, or its path in `std` or `core`
     /// (`std::result::Result`, `::core::option::Option`) where no scope
     /// binds that name and no dependency takes it.
-    fn std_wrapper(&self, pos: Pos, path: &[String]) -> Option<usize> {
+    fn std_wrapper(&self, pos: Pos, path: &[String], projection: Projection) -> Option<usize> {
         let arity = |name: &str| match name {
             "Result" => Some(2),
-            "Option" => Some(1),
+            "Option" if projection != Projection::MapErr => Some(1),
             _ => None,
         };
         let full = |root: &str, module: &str, name: &str| {
@@ -1923,8 +1932,8 @@ impl Index<'_> {
                 scope,
                 path,
                 method,
-                unwrapped,
-            } => match self.constructed(at(*scope), path, method, *unwrapped) {
+                projection,
+            } => match self.constructed(at(*scope), path, method, *projection) {
                 Some(found) => found,
                 None => return Some(Res::Unknown),
             },
