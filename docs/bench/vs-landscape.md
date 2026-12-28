@@ -7,22 +7,69 @@ capabilities. This page covers the two tools that solve *different* problems:
 plus a later retrieval run that adds [WarpGrep](https://www.morphllm.com/products/warpgrep)
 (an RL-trained search subagent).
 
-Measured 2026-09-21 on an Apple M2 / 16 GiB. Versions, corpus commits and the
-contamination control: [`vs-tools/raw/environment.txt`](vs-tools/raw/environment.txt).
-The natural-language retrieval section was re-measured on 2026-09-27 on pixel
-0.6.0 ([`vs-tools/raw/v0.6.0/environment.txt`](vs-tools/raw/v0.6.0/environment.txt)).
-Same house rule as the rest of `docs/bench/`: losses in the same voice as wins.
+## Local retrieval on Pixel 0.12.9
 
-**The short version.** On the 45 doc-comment queries, pixel 0.6.0's
-`search-meaning` puts the right file first more often than any other arm
-(r@1 0.87, against WarpGrep 0.69 and semble 0.64) and answers in 0.7 s on average against
-semble's 1.6 s and WarpGrep's 6.8 s. semble still leads the top-10 list
-(r@10 1.00 against 0.96: one TypeScript and one Ruby file it finds and pixel does
-not). The queries are the
-code's own doc comments, which favours a tool that keeps a comment and its
-symbol in one chunk, as pixel 0.6.0 does (see the caveat under the table).
-stacklit still produces a far cheaper orientation map than `pixel list-areas`:
-that loss stands. Every figure is reproducible with the committed scripts.
+On 2026-12-28, `search-meaning` ranked the expected file first for
+38 of 45 queries, down from 39 in September. It still found 43 in the
+top ten. Both misses (`di-metadata.ts` and `sidekiq/utils.rb`) ranked
+first in semble. The repository's own doc comments supply each query,
+which favors keeping comments with symbols. This tests file retrieval.
+It cannot tell us whether an agent answers a user's question correctly.
+
+| Local command | First | Top 5 | Top 10 | Mean case median | Mean bytes |
+|---|---:|---:|---:|---:|---:|
+| Pixel search-meaning | 38 | 43 | 43 | 447 ms | 2,641 |
+| Pixel find-code | 0 | 3 | 3 | 56 ms | 2,635 |
+| semble search | 29 | 43 | 45 | 2,119 ms | 8,812 |
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="charts/retrieval-recall-dark.svg">
+  <img alt="Top ten recall by repository. Only semble found all 45 files." src="charts/retrieval-recall-light.svg">
+</picture>
+
+We retired the public WarpGrep figures. A Morph API key was unavailable.
+No paid search ran and no previous score enters this table. The September
+sections below preserve historical results, including the repository map.
+
+### Replay the local comparison
+
+[Rows](vs-tools/raw/v0.12.9/) include each case's arm order, final rank,
+exit status and three timed CLI runs after a discarded warm-up. All 540
+invocations in the accepted run exited successfully. Rotate the first arm
+per question. Count each file once in order of appearance. Each corpus
+contributes 15 cases. Times include process startup under varying machine
+load. Avoid speed comparisons with September's M2.
+
+Apple M5 Pro, 24 GiB, Darwin 27.3.0 arm64. Python 3.15.3 drove Pixel
+0.12.9 (`fc9992768c20407a26822aaf9cf305910b1e6422`) and semble 0.6.0
+(Python 3.13.17, model2vec 0.9.0, tokenizers 0.22.2, huggingface-hub 1.33.0).
+The preflight failed with tokenizers 1.0.1 because model2vec called
+`get_vocab`. Pin the working version before running the harness.
+The model cache held minishlab/potion-code-16M-v2 at
+`e9d2a44ca6a05ac6685f3b23709ea57eb7352d5b`.
+
+Set `repos` to a directory of clean shallow clones in an isolated HOME.
+Use Pixel-CLI/pixel at `13d62bafdf64416c7b562ed4d7805435140c5f77`, plus
+GitNexus and dd-trace-rb at the [impact revisions](vs-gitnexus.md#reproduce).
+Keep the search clones free of graph benchmark artifacts. Warm the model
+cache with the first Rust question. We replayed the seventh Rust query
+with its original arm order after restoring the `pixel-install` fixture
+path. The committed cases already include this correction.
+
+```sh
+set -eu
+unset WARPGREP_SCRIPT MORPH_API_KEY
+export HF_HUB_OFFLINE=1
+out=$(mktemp -d)
+bench=scripts/bench/bench-vs
+for pair in pixel:rust GitNexus:typescript dd-trace-rb:ruby-ddtrace; do
+  repo="$repos/${pair%:*}"
+  lang=${pair#*:}
+  (cd "$repo" && pixel build-index --metrics off)
+  python3 "$bench/bench-retrieval.py" "$repo" "docs/bench/vs-tools/cases/queries-$lang.json" "$(command -v semble)" > "$out/retrieval-$lang.json"
+done
+python3 "$bench/summarize-retrieval.py" "$out"/retrieval-*.json
+```
 
 ## These three tools are not substitutes
 
@@ -47,6 +94,8 @@ prompt and the output of MCP `tools/list` as fixed input on every turn.
 [The current setup](vs-gitnexus.md#context-tax) no longer supports that assumption.
 
 ## Natural-language retrieval — pixel 0.6.0, four arms, 45 queries
+
+Historical comparison from September 2026 on an M2.
 
 Queries are the repositories' **own doc comments**, with every word of the
 documented symbol's identifier and of the file's basename stripped out, so the
@@ -102,11 +151,6 @@ a machine with a load average of 7 to 9; the arms of one run are interleaved,
 so their ratio holds, the absolute value moves about 25 %. Bytes are the ranked
 list with paths and snippets (for WarpGrep, the code it hands the agent);
 `files` is how many distinct files the answer names.
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="charts/retrieval-recall-dark.svg">
-  <img alt="Recall@10 by corpus. semble 1.00, 1.00, 1.00; pixel search-meaning 1.00, 0.93, 0.93; pixel find-code 0.07, 0.00, 0.07; WarpGrep 0.73, 0.60, 0.80 (Rust, TypeScript, Ruby)." src="charts/retrieval-recall-light.svg">
-</picture>
 
 Readings:
 
@@ -299,8 +343,6 @@ inside `lib/core_extra`.
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="charts/map-cost-coverage-dark.svg">
   <img alt="Repo map cost versus directory coverage across four repos." src="charts/map-cost-coverage-light.svg">
-</picture>
-
 - **stacklit beats `pixel list-areas` on 3 of 4 repos**, and on the two small
   ones it is not close: 372 tokens for 69 % directory coverage against 2 392
   tokens for 24 %. pixel wins only on GitNexus (0.244 vs 0.111).

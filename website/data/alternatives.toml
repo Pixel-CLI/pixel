@@ -469,13 +469,13 @@ name = "semble"
 about = "A search tool that finds code from a question in plain English."
 measure = "head-to-head"
 bench = "where-a-specialist-wins"
-answer = '''For a question in plain English, semble has the right file in its top 10 for 100% of 45 queries, Pixel 0.6.0 for 96%; Pixel puts it first more often, 87% against 64%, and answers in 0.7 s against 1.6 s on average. Pixel adds the call graph, blast radius, Git history and guarded Git writes.'''
-wins = "a top 10 that held the right file on every query."
-checked = 2026-09-27
+answer = '''On 45 queries drawn from doc comments, Pixel 0.12.9 ranked the right file first 38 times against 29 for semble 0.6.0. In the top 10, semble found all 45 and Pixel found 43. Pixel also offers a call graph, Git history and guarded writes.'''
+wins = "a top 10 that held the right file on every query in this sample."
+checked = 2026-12-28
 
   [[tool.row]]
   label = "Right file first (45 plain-English queries)"
-  pixel = "87%"
+  pixel = "84%"
   other = "64%"
   win = "pixel"
 
@@ -486,9 +486,9 @@ checked = 2026-09-27
   win = "other"
 
   [[tool.row]]
-  label = "Average answer time"
-  pixel = "0.7&nbsp;s"
-  other = "1.6&nbsp;s"
+  label = "Mean of case medians"
+  pixel = "447&nbsp;ms"
+  other = "2,119&nbsp;ms"
   win = "pixel"
 
   [[tool.row]]
@@ -507,29 +507,10 @@ checked = 2026-09-27
 slug = "warpgrep"
 name = "WarpGrep"
 about = "Morph's search subagent: a model trained with reinforcement learning drives ripgrep and file reads on your code for a few turns and hands back the relevant spans."
-measure = "head-to-head"
-bench = "where-a-specialist-wins"
-answer = '''On 45 plain-English queries, Pixel 0.6.0 puts the right file first for 87%, WarpGrep for 69%, and has it in its top 10 for 96% against 71%; Pixel answers in 0.7 s on average, WarpGrep in 6.8 s. WarpGrep needs no index and hands the agent the code spans themselves; each search is a paid call, and the lines its tools read go to Morph's API. Its own claim is agent-level, on SWE-Bench Pro, which this benchmark does not measure.'''
-wins = "nothing to build before the first search, and an answer that is the code itself, in one or two files, rather than a ranked list."
-checked = 2026-09-27
-
-  [[tool.row]]
-  label = "Right file first (45 plain-English queries)"
-  pixel = "87%"
-  other = "69%"
-  win = "pixel"
-
-  [[tool.row]]
-  label = "Right file in the top 10"
-  pixel = "96%"
-  other = "71%"
-  win = "pixel"
-
-  [[tool.row]]
-  label = "Average answer time"
-  pixel = "0.7&nbsp;s"
-  other = "6.8&nbsp;s"
-  win = "pixel"
+measure = "design"
+answer = '''WarpGrep sends results from local searches to Morph's API and returns selected code spans. Pixel ranks matches from a local index. No current head-to-head measurement is available.'''
+wins = "no index to build before searching and an answer containing selected code spans."
+checked = 2026-12-28
 
   [[tool.row]]
   label = "Index to build first"
