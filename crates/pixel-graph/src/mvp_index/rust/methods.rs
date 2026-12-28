@@ -1340,8 +1340,40 @@ impl Index<'_> {
             }
             _ => return None,
         };
-        let &[target] = source.assocs_named(provider, name) else {
-            return None;
+        let target = match *source.assocs_named(provider, name) {
+            [only]
+                if cfg::carried_by(
+                    &self.assoc(pos.file, only).cfg,
+                    &scopes[owner as usize].cfg,
+                ) =>
+            {
+                only
+            }
+            // At the first receiver step an inherent method in this
+            // impl wins even over generated trait methods. Both guards
+            // must be complementary and the caller must select one.
+            [a, b]
+                if first.is_some()
+                    && provider == owner
+                    && matches!(scopes[owner as usize].kind, ScopeKind::Impl { .. }) =>
+            {
+                let left = &self.assoc(pos.file, a).cfg;
+                let right = &self.assoc(pos.file, b).cfg;
+                if !cfg::opposite_options(left, right) {
+                    return None;
+                }
+                self.sensitive.set(true);
+                let caller = self.caller.borrow();
+                match (
+                    cfg::carried_by(left, &caller.0),
+                    cfg::carried_by(right, &caller.0),
+                ) {
+                    (true, false) => a,
+                    (false, true) => b,
+                    _ => return None,
+                }
+            }
+            _ => return None,
         };
         let item = self.assoc(pos.file, target);
         let AssocKind::Fn { receiver, body, .. } = item.kind else {
@@ -1351,9 +1383,7 @@ impl Index<'_> {
         if !body && !matches!(scopes[owner as usize].kind, ScopeKind::Trait { .. }) {
             return None;
         }
-        if first.is_some_and(|kind| receiver != kind)
-            || !cfg::carried_by(&item.cfg, &scopes[owner as usize].cfg)
-        {
+        if first.is_some_and(|kind| receiver != kind) {
             return None;
         }
         // A procedural attribute could rewrite the enclosing item or a method.

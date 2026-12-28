@@ -186,6 +186,26 @@ pub fn carried_by(cfg: &[String], carried: &[String]) -> bool {
     cfg.iter().all(|c| carried.binary_search(c).is_ok())
 }
 
+/// Rust Reference, "Conditional compilation". An option and its
+/// negation cannot both hold. Only compare bare options: compacting
+/// whitespace could make two different string values look identical.
+pub fn opposite_options(left: &[String], right: &[String]) -> bool {
+    let ([a], [b]) = (left, right) else {
+        return false;
+    };
+    let pair = |positive: &str, negative: &str| {
+        !positive.is_empty()
+            && positive
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || c == b'_')
+            && negative
+                .strip_prefix("not(")
+                .and_then(|n| n.strip_suffix(')'))
+                == Some(positive)
+    };
+    pair(a, b) || pair(b, a)
+}
+
 pub fn is_false(cfg: &[String]) -> bool {
     cfg.iter().any(|c| c == FALSE)
 }

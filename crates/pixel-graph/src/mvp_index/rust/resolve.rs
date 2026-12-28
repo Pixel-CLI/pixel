@@ -833,7 +833,7 @@ impl<'w> Index<'w> {
                     rest,
                 },
             ) => self.qualified(pos, ty.as_ref(), *by_ref, (trait_path, trait_args), rest),
-            (EdgeKind::Call, Form::Method { name, receiver }) => {
+            (EdgeKind::Call, Form::Method { name, receiver, .. }) => {
                 self.method_call(pos, receiver, name)
             }
             (EdgeKind::Import, Form::Use { path, leaf }) => self.import(pos, path, *leaf),

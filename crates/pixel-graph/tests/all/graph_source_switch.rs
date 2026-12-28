@@ -1521,3 +1521,66 @@ fn unrelated() {
         "an imported function shadows the prelude"
     );
 }
+
+#[test]
+fn opposite_cfg_methods_keep_distinct_callers_and_rename_sites_across_saves() {
+    const SOURCE: &str = "pub struct Dir;
+impl Dir {
+    #[cfg(not(alternate))]
+    fn link_dir(&self) {}
+    #[cfg(alternate)]
+    fn link_dir(&self) {}
+    #[cfg(not(alternate))]
+    fn primary(&self) { self.link_dir(); } fn shared(&self) { self.link_dir(); }
+    #[cfg(alternate)]
+    fn secondary(&self) { self.link_dir(); }
+}
+";
+    let (_dir, root, db) = built(RustSource::Mvp);
+    let ungated = SOURCE.replace("#[cfg(alternate)]\n    fn secondary", "\n    fn secondary");
+    saves_store_what_a_full_build_stores(
+        &root,
+        &db,
+        &[("src/lib.rs", Some(SOURCE)), ("src/lib.rs", Some(&ungated))],
+    );
+    assert_eq!(
+        unresolved_named(&db, "link_dir"),
+        [
+            "src/lib.rs link_dir 10 .self",
+            "src/lib.rs link_dir 8 .self"
+        ]
+    );
+    saves_store_what_a_full_build_stores(&root, &db, &[("src/lib.rs", Some(SOURCE))]);
+    let store = GraphStore::open(&db).unwrap();
+    for (name, decl, site) in [("primary", 4, 8), ("secondary", 6, 10)] {
+        let caller = id(&store, "src/lib.rs", &format!("Dir::{name}"));
+        let calls = store.edges_from(caller, Some(EdgeKind::Calls)).unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!((calls[0].site_line, calls[0].tier), (site, Tier::Exact));
+        let target = store.symbol_by_id(calls[0].dst_id).unwrap().unwrap();
+        assert_eq!(target.start_line, decl);
+        let plan = pixel_graph::rename::plan(&store, &root, &target, "create_dir").unwrap();
+        let mut edited = SOURCE.to_owned();
+        for edit in plan.files["src/lib.rs"].iter().rev() {
+            edited.replace_range(edit.start_byte..edit.end_byte, "create_dir");
+        }
+        let mut expected = SOURCE.lines().map(str::to_owned).collect::<Vec<_>>();
+        for row in [decl, site] {
+            let value = &mut expected[row as usize - 1];
+            *value = value.replacen("link_dir", "create_dir", 1);
+        }
+        assert_eq!(edited, format!("{}\n", expected.join("\n")));
+    }
+    // The token still matches at the same byte, but the guard has changed.
+    fs::write(
+        root.join("src/lib.rs"),
+        SOURCE.replace("not(alternate)", "not(something)"),
+    )
+    .unwrap();
+    let target = store
+        .symbol_by_uid("src/lib.rs#Dir::link_dir#method")
+        .unwrap()
+        .unwrap();
+    let error = pixel_graph::rename::plan(&store, &root, &target, "create_dir").unwrap_err();
+    assert!(error.contains("src/lib.rs changed since indexing"));
+}
