@@ -1,1 +1,1 @@
-Rust caller queries now retain calls to inherent methods on `&mut self` when a generic forwarding implementation shares the method name.
+**graph:** `pixel who-calls` now finds Rust calls on `&mut self` that a generic forwarding implementation with the same method name could hide.
