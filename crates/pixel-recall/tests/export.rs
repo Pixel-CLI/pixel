@@ -1,6 +1,14 @@
 // SPDX-FileCopyrightText: The Pixel contributors
 // SPDX-License-Identifier: MIT
 
+#![cfg_attr(
+    test,
+    expect(
+        clippy::disallowed_methods,
+        reason = "fixtures inspect complete test outputs"
+    )
+)]
+
 //! Bulk-export integration tests against a small fake ingested corpus.
 
 use std::path::Path;

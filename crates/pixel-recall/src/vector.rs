@@ -71,6 +71,10 @@ impl VectorStore {
     pub fn open(dir: &Path) -> Result<Self, String> {
         fs::create_dir_all(dir).map_err(|e| format!("vectors dir: {e}"))?;
         let meta_path = dir.join("meta.json");
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the vector store reads its own metadata"
+        )]
         let meta = match fs::read(&meta_path) {
             Ok(bytes) => {
                 serde_json::from_slice(&bytes).map_err(|e| format!("corrupt vector meta: {e}"))?
