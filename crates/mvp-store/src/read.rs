@@ -41,6 +41,12 @@ impl Store {
                 evidence: match r.get::<_, String>(2)?.as_str() {
                     crate::schema::HINT_MACRO => mvp_model::CallEvidence::Macro,
                     crate::schema::HINT_PEER => mvp_model::CallEvidence::SameLocal(r.get(3)?),
+                    crate::schema::HINT_SIBLINGS => mvp_model::CallEvidence::SiblingRoots(
+                        r.get::<_, String>(3)?
+                            .split('\0')
+                            .map(str::to_owned)
+                            .collect(),
+                    ),
                     crate::schema::HINT_ROOT => mvp_model::CallEvidence::CrateRoot(r.get(3)?),
                     crate::schema::HINT_UNIQUE => mvp_model::CallEvidence::UniqueMethod(r.get(3)?),
                     crate::schema::HINT_WILDCARD => {

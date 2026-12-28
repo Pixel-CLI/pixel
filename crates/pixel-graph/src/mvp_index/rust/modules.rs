@@ -35,6 +35,8 @@
 
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
+pub(super) mod siblings;
+
 use super::cfg;
 use super::resolve::SourceFile;
 use super::{DepKind, DepSource, DepSourceRef, DependencyRef, ItemKind, Manifest, ModPath};
@@ -88,6 +90,7 @@ pub struct Tree {
     /// Conventional entry points worth trying for hints alone when
     /// bare_entries cannot prove the module layout.
     pub possible_entries: Vec<usize>,
+    pub sibling_entries: Vec<usize>,
     pub crates: Vec<Crate>,
     pub modules: Vec<Module>,
     /// The modules a file's module scope is, one per target reaching it.
@@ -362,6 +365,7 @@ pub fn build(
         if entries.is_empty() {
             builder.tree.possible_entries = possible_entries(files, &builder.package_of);
         }
+        builder.tree.sibling_entries = siblings::candidates(files, &builder.package_of);
     }
     let entries = if possible.is_empty() {
         entries.as_slice()

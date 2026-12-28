@@ -230,7 +230,7 @@ impl Index<'_> {
         (stated, chains)
     }
 
-    fn literal_parents(&self) -> HashMap<usize, Option<usize>> {
+    pub(in crate::mvp_index::rust) fn literal_parents(&self) -> HashMap<usize, Option<usize>> {
         let mut parents = HashMap::default();
         for (file, source) in self.files.iter().enumerate() {
             // The main module tree deliberately abstains on #[path] file

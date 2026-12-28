@@ -324,7 +324,13 @@ fn apply(conn: &mut Connection, delta: &Delta) -> Result<(), StoreError> {
                  ON CONFLICT(dst,src,line,evidence,witness) DO NOTHING",
             )?;
             for hint in hints {
+                let joined;
                 let (evidence, witness) = match &hint.evidence {
+                    mvp_model::CallEvidence::SiblingRoots(paths) => {
+                        // NUL cannot be part of a filesystem path.
+                        joined = paths.join("\0");
+                        (crate::schema::HINT_SIBLINGS, joined.as_str())
+                    }
                     mvp_model::CallEvidence::Macro => (crate::schema::HINT_MACRO, ""),
                     mvp_model::CallEvidence::CrateRoot(path) => {
                         (crate::schema::HINT_ROOT, path.as_str())

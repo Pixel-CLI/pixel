@@ -183,23 +183,13 @@ pub fn resolve(
             {
                 out.extend(found);
             }
-            if let Ok(found) = std::panic::catch_unwind(AssertUnwindSafe(|| {
-                world
-                    .edges
-                    .iter()
-                    .zip(&proven)
-                    .filter(|(edge, answer)| {
-                        answer.is_none()
-                            && edge.kind == EdgeKind::Call
-                            && edge.context.starts_with("pathcall")
-                    })
-                    .filter_map(|(edge, _)| index.glob_hint(edge))
-                    .collect::<Vec<_>>()
-            })) {
+            if let Ok(found) =
+                std::panic::catch_unwind(AssertUnwindSafe(|| glob_hints(&index, &proven)))
+            {
                 out.extend(found);
             }
             let mut chains = method_hints(&index, &proven, blocked, out);
-            if !index.tree.possible_entries.is_empty()
+            if (!index.tree.possible_entries.is_empty() || !index.tree.sibling_entries.is_empty())
                 && let Ok(found) = std::panic::catch_unwind(AssertUnwindSafe(|| {
                     layout_hints(index, &proven, out, &chains)
                 }))
@@ -217,6 +207,19 @@ pub fn resolve(
         proven
     }))
     .unwrap_or_else(|_| vec![None; world.edges.len()])
+}
+
+fn glob_hints(index: &Index<'_>, proven: &[Option<usize>]) -> Vec<mvp_model::CallHint> {
+    index
+        .world
+        .edges
+        .iter()
+        .zip(proven)
+        .filter(|(edge, answer)| {
+            answer.is_none() && edge.kind == EdgeKind::Call && edge.context.starts_with("pathcall")
+        })
+        .filter_map(|(edge, _)| index.glob_hint(edge))
+        .collect()
 }
 
 /// Use the same receiver rules in a declared crate and in a possible
@@ -260,16 +263,77 @@ fn layout_hints(
         world, files, tree, ..
     } = index;
     let roots = tree.possible_entries;
-    let layout = Index::from_files(world, files, &roots);
+    let others = tree.sibling_entries;
+    let mut hints = Vec::new();
+    if !roots.is_empty() {
+        let layout = Index::from_files(world, files, &roots, false);
+        hints = project_layout(layout, &roots, proven, prior, deferred);
+    }
+    if !others.is_empty() {
+        let layout = Index::from_files(world, Index::sources(world), &others, true);
+        if !layout.siblings.is_empty() {
+            let known: HashSet<_> = hints.iter().map(|h| (&h.src, h.line, &h.dst)).collect();
+            let mut extra = project_layout(layout, &others, proven, prior, deferred);
+            extra.retain(|h| !known.contains(&(&h.src, h.line, &h.dst)));
+            hints.extend(extra);
+        }
+    }
+    hints
+}
+
+fn project_layout(
+    layout: Index<'_>,
+    roots: &[usize],
+    proven: &[Option<usize>],
+    prior: &[mvp_model::CallHint],
+    deferred: &[mvp_model::CallHint],
+) -> Vec<mvp_model::CallHint> {
+    let world = layout.world;
+    let sibling = !layout.siblings.is_empty();
+    let parents = if sibling {
+        layout.literal_parents()
+    } else {
+        HashMap::default()
+    };
     let entry = |uid: &str| {
         let symbol = *layout.symbols.get(uid)?;
         let file = *layout.by_path.get(world.symbols[symbol].file.as_str())?;
         let module = layout.sole_instance(file, 0)?;
-        let krate = layout.tree.modules[module].krate?;
+        let (krate, parent) = match layout.tree.modules[module].krate {
+            Some(krate) => (krate, None),
+            None => {
+                let parent = (*parents.get(&file)?)?;
+                let at = layout.sole_instance(parent, 0)?;
+                (layout.tree.modules[at].krate?, Some(parent))
+            }
+        };
         let root = layout.tree.modules[layout.tree.crates[krate].root].file;
-        roots.binary_search(&root).ok().map(|_| root)
+        roots.binary_search(&root).ok().map(|_| (root, parent))
+    };
+    let evidence = |(root, parent): (usize, Option<usize>), uid: &str, strict: bool| {
+        let path = |i: usize| layout.files[i].path.to_owned();
+        if !sibling {
+            return (strict || entry(uid) == Some((root, None)))
+                .then(|| mvp_model::CallEvidence::CrateRoot(path(root)));
+        }
+        let (lib, None) = entry(uid)? else {
+            return None;
+        };
+        let via = layout.siblings.get(&(root, lib))?;
+        let mut paths = vec![path(root)];
+        if let Some(p) = parent.filter(|p| *p != root) {
+            paths.push(path(p));
+        }
+        if let Some(mid) = via {
+            paths.push(path(*mid));
+        }
+        paths.push(path(lib));
+        Some(mvp_model::CallEvidence::SiblingRoots(paths))
     };
     let mut known: HashSet<_> = prior.iter().map(|h| (&h.src, h.line, &h.dst)).collect();
+    if sibling {
+        known.extend(deferred.iter().map(|h| (&h.src, h.line, &h.dst)));
+    }
     let mut answers = proven.to_vec();
     let mut blocked = Vec::new();
     let mut hints = Vec::new();
@@ -285,15 +349,14 @@ fn layout_hints(
         if let Some(dst) = *answer {
             let target = &world.symbols[dst];
             if matches!(target.kind, SymbolKind::Function | SymbolKind::Method)
+                && let Some(evidence) = evidence(root, &target.uid, true)
                 && known.insert((&edge.src, edge.line, &target.uid))
             {
                 hints.push(mvp_model::CallHint {
                     src: edge.src.clone(),
                     dst: target.uid.clone(),
                     line: edge.line,
-                    evidence: mvp_model::CallEvidence::CrateRoot(
-                        layout.files[root].path.to_owned(),
-                    ),
+                    evidence,
                 });
             }
         } else if matches!(probe, MethodProbe::Withheld) {
@@ -303,7 +366,11 @@ fn layout_hints(
 
     // Only the proposed root can explain a new link. Require it to
     // reach both endpoints before forwarding a method suggestion.
-    let mut methods = Vec::new();
+    let mut methods = if sibling {
+        glob_hints(&layout, &answers)
+    } else {
+        Vec::new()
+    };
     let chains = method_hints(&layout, &answers, blocked, &mut methods);
     // Keep an existing chain explanation even when the inferred root
     // provides another way to reach the same method.
@@ -312,12 +379,14 @@ fn layout_hints(
         let Some(root) = entry(&hint.src) else {
             continue;
         };
-        if entry(&hint.dst) == Some(root) && known.insert((&hint.src, hint.line, &hint.dst)) {
+        if let Some(evidence) = evidence(root, &hint.dst, false)
+            && known.insert((&hint.src, hint.line, &hint.dst))
+        {
             hints.push(mvp_model::CallHint {
                 src: hint.src.clone(),
                 dst: hint.dst.clone(),
                 line: hint.line,
-                evidence: mvp_model::CallEvidence::CrateRoot(layout.files[root].path.to_owned()),
+                evidence,
             });
         }
     }
@@ -672,6 +741,7 @@ pub struct Index<'w> {
     pub by_path: HashMap<&'w str, usize>,
     pub symbols: HashMap<&'w str, usize>,
     pub tree: Tree,
+    siblings: modules::siblings::Links,
     /// Type item → the impls of that type (by value, not `impl … for &T`).
     pub impls: HashMap<(usize, u32), Vec<Impl>>,
     /// Type item → its impls by the names of their associated items: a
@@ -829,19 +899,23 @@ impl Pick {
 
 impl<'w> Index<'w> {
     pub fn build(world: &'w World<'w>) -> Index<'w> {
-        let files = world
+        Self::from_files(world, Self::sources(world), &[], false)
+    }
+
+    fn sources(world: &'w World<'w>) -> Vec<SourceFile<'w>> {
+        world
             .files
             .iter()
             .filter(|(path, _)| path.ends_with(".rs"))
             .map(|(path, facts)| SourceFile::new(path, Facts::decode(facts)))
-            .collect();
-        Self::from_files(world, files, &[])
+            .collect()
     }
 
     fn from_files(
         world: &'w World<'w>,
         files: Vec<SourceFile<'w>>,
         possible: &[usize],
+        siblings: bool,
     ) -> Index<'w> {
         let mut manifests = Vec::new();
         let mut declared = Vec::new();
@@ -857,6 +931,7 @@ impl<'w> Index<'w> {
             Manifest::each_dependency(declared[m], each)
         });
         let mut index = Index {
+            siblings: HashMap::default(),
             world,
             by_path: files.iter().enumerate().map(|(i, f)| (f.path, i)).collect(),
             files,
@@ -896,6 +971,9 @@ impl<'w> Index<'w> {
                 })
             })
             .collect();
+        if siblings {
+            index.siblings = modules::siblings::wire(&mut index, possible);
+        }
         index.read_macros();
         index.attach_impls();
         index

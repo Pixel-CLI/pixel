@@ -1084,6 +1084,13 @@ envelope talks to the daemon socket directly.
   declared crates when a conventional root supplies a possible layout.
   Both caller and method must belong to that single root. The root
   explains new probable callers. Existing explanations take priority.
+  Rust rule 38 and graph extractor 90 also try a separate layout for
+  imports between loose siblings under the same `crates/` directory.
+  A unique `crates/name/src/lib.rs` can satisfy a matching Rust path,
+  including an explicit public crate re-export. Companion schema 15
+  records both roots and any literal module parent or re-export root.
+  Incoming queries check their freshness before showing the probable
+  caller. This layout supplies no direct calls or rename locations.
   The graph still uses its fallback when there is no `Cargo.toml` at
   the root, the root is not the top level of a Git worktree, or Git
   tracks `.pixel/`. It keeps this resolver's Rust edges

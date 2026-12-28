@@ -42,6 +42,8 @@ pub struct CallHint {
 pub enum CallEvidence {
     Macro,
     CrateRoot(String),
+    /// Inferred caller and library roots, optionally through a public re-export.
+    SiblingRoots(Vec<String>),
     SameLocal(String),
     /// The local name or its initializer agrees with the method owner.
     UniqueMethod(String),
