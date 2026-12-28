@@ -162,7 +162,7 @@ use crate::mvp_index::codec;
 use crate::mvp_index::lang::{Extraction, Rules, World};
 
 /// Bumped by any change to the grammar or these rules.
-pub const VERSION: u32 = 42;
+pub const VERSION: u32 = 43;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LocalBinding {
@@ -335,6 +335,9 @@ pub enum Argument {
     /// A value whose binding's type is a generic parameter of the code
     /// around it, behind references or not.
     Generic,
+    /// An explicit borrow or named pattern field on a conversion.
+    /// Only incoming hints can read this. Strict dispatch sees Unknown.
+    Conversion(String),
     /// None, or nothing states its type.
     Unknown,
 }
@@ -936,6 +939,7 @@ impl Argument {
                 receiver.encode(),
             ],
             Argument::Generic => vec!["generic".to_owned()],
+            Argument::Conversion(key) => vec!["conversion".to_owned(), key.clone()],
             Argument::Unknown => vec!["unknown".to_owned()],
         };
         codec::record(&fields)
@@ -950,6 +954,7 @@ impl Argument {
                 receiver: Receiver::decode(field(2)?)?,
             },
             "generic" => Argument::Generic,
+            "conversion" => Argument::Conversion(field(1)?.to_owned()),
             "unknown" => Argument::Unknown,
             _ => return None,
         })

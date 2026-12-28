@@ -1124,7 +1124,13 @@ impl<'a> Walker<'a> {
             for field in named_children(fields) {
                 if let Some(ty) = field.child_by_field_name("type")
                     && ty.kind() == "type_identifier"
-                    && attribute_items(field).is_empty()
+                    // A derive helper on a CLI field leaves the declared type
+                    // available as query evidence. Keep cfg and unknown attributes out.
+                    && attribute_items(field).into_iter().all(|attr| {
+                        applied(self.src, attr).is_some_and(|attrs| {
+                            attrs.iter().all(|a| a.path == ["arg"])
+                        })
+                    })
                     && let Some(key) = self.field(field, "name")
                     && let Some(layer) = outer_layer(self.src, ty, &generics)
                     && !layer.dynamic
@@ -1557,8 +1563,8 @@ impl<'a> Walker<'a> {
                         bindings::projected_bound(self, function).unwrap_or(Form::Opaque)
                     }
                     Form::Path(path) => Form::PathCall {
+                        first: self.path_argument(call, &path),
                         path,
-                        first: self.first_argument(call),
                     },
                     form => form,
                 };
@@ -1614,6 +1620,29 @@ impl<'a> Walker<'a> {
             }
             _ => {}
         }
+    }
+
+    fn path_argument(&self, call: Node, path: &[String]) -> Argument {
+        let first = self.first_argument(call);
+        if first != Argument::Unknown || path.last().is_none_or(|s| s != "from") {
+            return first;
+        }
+        let Some(arg) = call
+            .child_by_field_name("arguments")
+            .and_then(|a| a.named_child(0))
+        else {
+            return first;
+        };
+        if arg.kind() == "reference_expression" && !mutable_reference(arg) {
+            return Argument::Conversion("borrow".to_owned());
+        }
+        if arg.kind() == "identifier"
+            && let Some(key) = bindings::payload::witness(self, arg)
+            && key.starts_with("project field ")
+        {
+            return Argument::Conversion(key);
+        }
+        first
     }
 
     /// What the code states of a call's first argument: `x`, `&x`, `&mut

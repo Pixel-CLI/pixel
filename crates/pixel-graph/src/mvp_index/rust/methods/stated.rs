@@ -136,6 +136,18 @@ impl Index<'_> {
                 let owner = path.last()?;
                 let src = *self.symbols.get(edge.src.as_str())?;
                 let file = *self.by_path.get(self.world.symbols[src].file.as_str())?;
+                if name == "from"
+                    && let Form::PathCall { first, .. } = &context.form
+                    && let Some((index, label)) = self.conversion(file, &context, path, first)
+                {
+                    let dst = &self.world.symbols[index].uid;
+                    return (!known.contains(&(&edge.src, edge.line, dst))).then(|| CallHint {
+                        src: edge.src.clone(),
+                        line: edge.line,
+                        dst: dst.clone(),
+                        evidence: CallEvidence::UniqueMethod(label),
+                    });
+                }
                 // Resolve the constructor's type before choosing between
                 // homonyms. An import can rename a different type from
                 // the very same file, so a file match alone is insufficient.
@@ -231,6 +243,109 @@ impl Index<'_> {
             })
             .collect();
         (stated, chains)
+    }
+
+    // Rust std::convert::From also supplies From<T> for T. A path
+    // alone cannot choose the user-written impl over the identity.
+    fn conversion(
+        &self,
+        file: usize,
+        context: &Context,
+        path: &[String],
+        first: &super::Argument,
+    ) -> Option<(usize, String)> {
+        use super::{Argument, TraitOf};
+        let scope = context.scope;
+        let pos = Pos {
+            file,
+            scope,
+            module: self.sole_instance(file, scope)?,
+        };
+        let caller = cfg::union(&context.cfg, &self.tree.modules[pos.module].cfg);
+        if cfg::is_false(&caller) {
+            return None;
+        }
+        let Res::Found(Def::Item(f, i)) =
+            self.as_caller(caller.clone(), || self.path(pos, path, Ns::Type, 0))
+        else {
+            return None;
+        };
+        let ty = (f, i);
+        let owner = &self.files[f].facts.items[i as usize].name;
+        if !self.is_type(ty) || path.last()? != owner {
+            return None;
+        }
+        let [(slot, ids)] = self.impl_assocs.get(&ty)?.get("from")?.as_slice() else {
+            return None;
+        };
+        let [id] = ids.as_slice() else {
+            return None;
+        };
+        let imp = self.impls.get(&ty)?.get(*slot)?;
+        if imp.file != f || imp.trait_of != TraitOf::Prelude {
+            return None;
+        }
+        let block = &self.files[f].facts.scopes[imp.scope as usize];
+        let ScopeKind::Impl {
+            trait_path,
+            trait_args,
+            by_ref: false,
+            blanket: false,
+            ..
+        } = &block.kind
+        else {
+            return None;
+        };
+        let [arg] = trait_args.as_slice() else {
+            return None;
+        };
+        if trait_path.last()? != "From"
+            || block.parent != Some(0)
+            || !cfg::carried_by(&block.cfg, &caller)
+            || !cfg::carried_by(&self.files[f].facts.assocs[*id as usize].cfg, &caller)
+        {
+            return None;
+        }
+        let source = arg.strip_prefix('&').unwrap_or(arg);
+        let leaf = source.rsplit("::").next()?;
+        if !leaf.starts_with(char::is_uppercase)
+            || !leaf.chars().all(|c| c.is_alphanumeric() || c == '_')
+        {
+            return None;
+        }
+        let borrowed = source != arg;
+        let agrees = match first {
+            Argument::Conversion(key) if key == "borrow" => borrowed,
+            Argument::Conversion(key) if !borrowed => {
+                let mut words = key.strip_prefix("project field ")?.split(' ');
+                let scope = words.next()?.parse().ok()?;
+                let prefix: Vec<_> = words.next()?.split("::").map(str::to_string).collect();
+                let (decl, input) =
+                    self.variant_field(Pos { scope, ..pos }, &prefix, words.next()?)?;
+                decl == f && input == leaf && input != owner
+            }
+            Argument::Typed { refs, receiver } => {
+                let input = match receiver {
+                    Receiver::Type(t) => t.layers.first()?.path.last()?,
+                    Receiver::Literal { path, .. } | Receiver::Ctor { path, .. } => path.last()?,
+                    _ => return None,
+                };
+                if borrowed {
+                    refs.as_slice() == [false]
+                        && (input == leaf
+                            || matches!(receiver, Receiver::Ctor { .. })
+                                && input.starts_with(char::is_lowercase))
+                } else {
+                    refs.is_empty() && input == leaf && input != owner
+                }
+            }
+            _ => false,
+        };
+        if !agrees {
+            return None;
+        }
+        let id = self.symbol(Def::Assoc(f, *id))?;
+        Some((id, format!("From<{arg}> for {owner}")))
     }
 
     fn stated_owner(
