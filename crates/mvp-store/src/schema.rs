@@ -23,12 +23,13 @@ use crate::rows;
 ///    300 of the 336 MB of `antiwork/gumroad`'s index.
 /// 9: no `words`, `postings` or `documents`: nothing read them, and every
 ///    publish rebuilt all three.
-pub const SCHEMA_VERSION: i64 = 9;
+/// 10: possible call targets separate from resolved edges.
+pub const SCHEMA_VERSION: i64 = 10;
 
 /// The version of the full check of [`shape`], named in every stamp
 /// (`checked`): bumped whenever the check gets stricter, so that no build
 /// trusts a stamp a laxer check recorded.
-pub const CHECK_VERSION: u32 = 2;
+pub const CHECK_VERSION: u32 = 3;
 
 /// `PRAGMA application_id`: "PXMV". A SQLite file without it is not ours.
 pub const APPLICATION_ID: i64 = 0x5058_4d56;
@@ -77,6 +78,12 @@ CREATE TABLE edges (
 );
 CREATE INDEX edges_src ON edges(src);
 CREATE INDEX edges_dst ON edges(dst) WHERE dst IS NOT NULL;
+CREATE TABLE call_hints (
+  dst INTEGER NOT NULL,
+  src INTEGER NOT NULL,
+  line INTEGER NOT NULL,
+  PRIMARY KEY (dst, src, line)
+) WITHOUT ROWID;
 CREATE TABLE meta (
   key TEXT PRIMARY KEY,
   value TEXT NOT NULL

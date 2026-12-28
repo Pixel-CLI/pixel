@@ -1903,3 +1903,91 @@ impl Other for C { fn value(&self) -> u8 { 55 } }
     update_file(&root, &db, path).unwrap();
     assert_eq!(hits("B"), [default]);
 }
+
+#[test]
+fn an_item_macro_can_change_dispatch_so_the_visible_method_is_only_a_hint() {
+    const LIB: &str = "pub mod paths;
+use paths::Jar; pub mod store;
+macro_rules! add { () => {} }
+add!();
+pub fn pour(j: Jar) -> u8 { j.size() }
+";
+    const TARGET: &str = "pub struct Jar;
+impl Jar { pub fn size(&self) -> u8 { 11 } }
+";
+    let (_dir, root, db) = built(RustSource::Mvp);
+    let path = "src/paths.rs";
+    let lib = "src/lib.rs";
+    fs::write(root.join(lib), LIB).unwrap();
+    fs::write(root.join(path), TARGET).unwrap();
+    build_graph_from(&root, &db, RustSource::Mvp).unwrap();
+    let hits = || {
+        let store = GraphStore::open(&db).unwrap();
+        let jar = id(&store, path, "Jar::size");
+        let target = store.symbol_by_id(jar).unwrap().unwrap();
+        let pour = id(&store, lib, "pour");
+        let found =
+            pixel_graph::mvp_adapter::rust_via::indirect_callers(&root, &store, &target).unwrap();
+        for (edge, label) in &found {
+            assert_eq!((edge.src_id, edge.dst_id, edge.site_line), (pour, jar, 5));
+            assert_eq!(
+                (edge.tier, edge.kind, edge.site_byte),
+                (Tier::Probable, EdgeKind::Calls, None)
+            );
+            assert_eq!(label, "unexpanded macro");
+            assert!(
+                store
+                    .edges_to(jar, Some(EdgeKind::Calls))
+                    .unwrap()
+                    .is_empty()
+            );
+            let plan = pixel_graph::rename::plan(&store, &root, &target, "capacity").unwrap();
+            assert!(!plan.files.contains_key(lib));
+        }
+        found.len()
+    };
+    assert_eq!(hits(), 1);
+    // The source and target are unchanged, but only the companion index
+    // has advanced. Never mix decisions across two generations.
+    let third = "src/store.rs";
+    fs::write(root.join(third), "pub struct Other;").unwrap();
+    refresh(&root, &root.join(".pixel")).unwrap();
+    assert_eq!(hits(), 0);
+    update_file(&root, &db, third).unwrap();
+    assert_eq!(hits(), 1);
+    // A competing inherent impl in a third file affects a kept site.
+    fs::write(
+        root.join(third),
+        "impl crate::Jar { pub fn size(&self) -> u8 { 22 } }",
+    )
+    .unwrap();
+    update_file(&root, &db, third).unwrap();
+    assert_eq!(hits(), 0);
+    fs::write(root.join(third), "").unwrap();
+    update_file(&root, &db, third).unwrap();
+    assert_eq!(hits(), 1);
+    fs::write(root.join(lib), LIB.replace("j.size()", "0")).unwrap();
+    assert_eq!(hits(), 0);
+    update_file(&root, &db, lib).unwrap();
+    assert_eq!(hits(), 0);
+    fs::write(root.join(lib), LIB).unwrap();
+    update_file(&root, &db, lib).unwrap();
+    assert_eq!(hits(), 1);
+    fs::write(
+        root.join(path),
+        TARGET.replace("impl Jar", "pub struct Other; impl Other"),
+    )
+    .unwrap();
+    assert_eq!(hits(), 0);
+    update_file(&root, &db, path).unwrap();
+    let store = GraphStore::open(&db).unwrap();
+    let other = store
+        .symbol_by_id(id(&store, path, "Other::size"))
+        .unwrap()
+        .unwrap();
+    assert!(
+        pixel_graph::mvp_adapter::rust_via::indirect_callers(&root, &store, &other)
+            .unwrap()
+            .is_empty()
+    );
+}

@@ -162,7 +162,7 @@ use crate::mvp_index::codec;
 use crate::mvp_index::lang::{Extraction, Rules, World};
 
 /// Bumped by any change to the grammar or these rules.
-pub const VERSION: u32 = 15;
+pub const VERSION: u32 = 16;
 
 pub struct Rust;
 
@@ -192,7 +192,15 @@ impl Rules for Rust {
     }
 
     fn resolve(&self, world: &World<'_>) -> Vec<Option<usize>> {
-        resolve::resolve(world)
+        resolve::resolve(world, None)
+    }
+
+    fn resolve_with_hints(
+        &self,
+        world: &World<'_>,
+        hints: &mut Vec<mvp_model::CallHint>,
+    ) -> Vec<Option<usize>> {
+        resolve::resolve(world, Some(hints))
     }
 }
 

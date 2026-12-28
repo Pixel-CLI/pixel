@@ -153,12 +153,60 @@ use crate::mvp_index::lang::World;
 /// Every site of the generation, decided. A panic in the rules (a bug, as
 /// facts are read defensively) leaves every site unresolved rather than
 /// failing the run, as v1's extraction did for a file (G-4).
-pub fn resolve(world: &World<'_>) -> Vec<Option<usize>> {
+pub fn resolve(
+    world: &World<'_>,
+    hints: Option<&mut Vec<mvp_model::CallHint>>,
+) -> Vec<Option<usize>> {
     std::panic::catch_unwind(AssertUnwindSafe(|| {
         let index = Index::build(world);
-        world.edges.iter().map(|edge| index.decide(edge)).collect()
+        let proven: Vec<_> = world.edges.iter().map(|edge| index.decide(edge)).collect();
+        if let Some(out) = hints {
+            // An optional probe must never change a proven answer, even on panic.
+            if let Ok(found) =
+                std::panic::catch_unwind(AssertUnwindSafe(|| macro_hints(index, &proven)))
+            {
+                out.extend(found);
+            }
+        }
+        proven
     }))
     .unwrap_or_else(|_| vec![None; world.edges.len()])
+}
+
+/// Rust Reference, "Method-call expressions" and "Macro expansion". An
+/// unexpanded item macro can add an earlier method. Once all strict decisions
+/// are fixed, let the same lookup try visible impls without the crate-wide
+/// veto. Keep local macro marks, visibility, receiver and ambiguity checks.
+fn macro_hints(mut index: Index<'_>, proven: &[Option<usize>]) -> Vec<mvp_model::CallHint> {
+    if index.macro_crates.is_empty() {
+        return Vec::new();
+    }
+    index.macro_crates.clear();
+    let mut hints = Vec::new();
+    for (edge, answer) in index.world.edges.iter().zip(proven) {
+        if answer.is_some() || edge.kind != EdgeKind::Call {
+            continue;
+        }
+        // The self-specific projection handles borrow order, conditional
+        // definitions and trait overrides. Never bypass its exclusions.
+        if edge
+            .target
+            .rsplit_once('.')
+            .is_some_and(|(r, _)| r == "self")
+        {
+            continue;
+        }
+        if let Some(dst) = index.decide(edge)
+            && index.world.symbols[dst].kind == SymbolKind::Method
+        {
+            hints.push(mvp_model::CallHint {
+                src: edge.src.clone(),
+                dst: index.world.symbols[dst].uid.clone(),
+                line: edge.line,
+            });
+        }
+    }
+    hints
 }
 
 /// Past this many nested steps (a `use` resolved through another, a glob

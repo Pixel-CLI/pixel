@@ -27,6 +27,16 @@ pub struct Store {
 }
 
 impl Store {
+    /// Possible callers by target UID. Kept apart from every Graph edge query.
+    pub fn possible_callers(&self, dst: &str) -> Result<Vec<(String, u32)>, StoreError> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT s.uid, h.line FROM call_hints h JOIN symbols s ON s.id=h.src
+             WHERE h.dst=(SELECT id FROM symbols WHERE uid=?1) ORDER BY h.line, s.uid",
+        )?;
+        let rows = stmt.query_map([dst], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
     /// Opens the index of the repository at `root` for reading. The file is
     /// checked whole first (`schema::shape`), unless this version of it is
     /// stamped as checked (`checked`), so a damaged page or value is
@@ -234,6 +244,7 @@ mod tests {
                 drop: Vec::new(),
                 add,
                 redirect: Vec::new(),
+                call_hints: None,
                 stale: Vec::new(),
                 files: files.iter().map(|(path, _)| row(path)).collect(),
                 stats: Vec::new(),
