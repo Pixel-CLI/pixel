@@ -1,7 +1,7 @@
 # What reaches an agent that needs to know what a well-known large file
 # contains: the whole file, or `pixel list-signatures` on it (UTF-8 bytes
 # divided by four on both sides). Produced by scripts/bench/bench-read-savings.sh
-# with pixel 0.8.0, each file pinned to `commit`; raw output and method in
+# with pixel 0.12.9, each file pinned to `commit`; raw output and method in
 # docs/bench/read-savings.md. The row marked `wall` drives the landing
 # page's token wall; the `kept` rows give the range and median its caption
 # quotes. `excluded` rows are shown on /benchmarks/ with the reason.
@@ -26,9 +26,9 @@ path = "fastapi/routing.py"
 commit = "d623544"
 lines = 6447
 full = 63908
-pixel = 2237
-saved = 96.5
-signatures = 150
+pixel = 2419
+saved = 96.2
+signatures = 159
 status = "kept"
 
 [[row]]
@@ -50,9 +50,9 @@ path = "libs/core/langchain_core/language_models/chat_models.py"
 commit = "ed0ad74"
 lines = 2748
 full = 27493
-pixel = 876
-saved = 96.8
-signatures = 65
+pixel = 963
+saved = 96.5
+signatures = 74
 status = "kept"
 
 [[row]]
@@ -62,9 +62,9 @@ path = "django/db/models/query.py"
 commit = "6ade625"
 lines = 3137
 full = 30449
-pixel = 2453
+pixel = 2471
 saved = 91.9
-signatures = 186
+signatures = 188
 status = "kept"
 
 [[row]]
@@ -74,9 +74,9 @@ path = "Lib/typing.py"
 commit = "de2ea9a"
 lines = 3955
 full = 34829
-pixel = 3386
-saved = 90.3
-signatures = 251
+pixel = 3396
+saved = 90.2
+signatures = 252
 status = "kept"
 
 [[row]]
@@ -110,8 +110,8 @@ path = "packages/react-reconciler/src/ReactFiberWorkLoop.js"
 commit = "cbb046a"
 lines = 5683
 full = 50936
-pixel = 324
-saved = 99.4
-signatures = 20
+pixel = 403
+saved = 99.2
+signatures = 26
 status = "excluded"
-reason = "Written in Flow: the JavaScript grammar lists 20 of its 125 top-level functions, so the saving is overstated."
+reason = "Written in Flow: the JavaScript grammar returns only 26 signatures for 125 top-level functions, so the saving is overstated."
