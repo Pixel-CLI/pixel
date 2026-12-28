@@ -958,6 +958,10 @@ envelope talks to the daemon socket directly.
   with trait calls. Both name-only indexes exclude them because a name
   cannot establish a trait bound. Dead-code checks ignore them and
   rename refuses to change a signature independently of its impls.
+  Rust rule version 13 and graph extractor 65 link a trait impl to a
+  unique file-level inherent impl with identical generic parameters and
+  self type in the same file. Only a direct first-step receiver match
+  with the required guards can use this link across item macros.
   Where pixel-mvp cannot index (no
   `Cargo.toml` at the root, the root is not the top level of a git work
   tree, a tracked `.pixel/`), the graph keeps this resolver's Rust edges

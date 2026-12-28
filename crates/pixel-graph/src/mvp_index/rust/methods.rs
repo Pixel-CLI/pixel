@@ -1313,7 +1313,7 @@ impl Index<'_> {
         while matches!(scopes[owner as usize].kind, ScopeKind::Block) {
             owner = scopes[owner as usize].parent?;
         }
-        let plain_top_level = match &scopes[owner as usize].kind {
+        let (provider, plain_top_level) = match &scopes[owner as usize].kind {
             ScopeKind::Impl {
                 plain_top_level,
                 self_type: Some(layer),
@@ -1321,16 +1321,26 @@ impl Index<'_> {
                 blanket: false,
                 trait_path,
                 ..
-            } if trait_path.is_empty() && !layer.dynamic => *plain_top_level,
+            } if trait_path.is_empty() && !layer.dynamic => (owner, *plain_top_level),
+            // At the first receiver step an inherent method also
+            // precedes a trait method inside a trait implementation.
+            // A Self:: path uses different lookup rules.
+            ScopeKind::Impl {
+                inherent_scope: Some(id),
+                self_type: Some(layer),
+                by_ref: false,
+                blanket: false,
+                ..
+            } if first.is_some() && !layer.dynamic => (*id, true),
             ScopeKind::Trait { .. }
                 if matches!(first, Some(SelfKind::Ref | SelfKind::RefMut))
                     && !self.macro_made(pos.file, owner) =>
             {
-                false
+                (owner, false)
             }
             _ => return None,
         };
-        let &[target] = source.assocs_named(owner, name) else {
+        let &[target] = source.assocs_named(provider, name) else {
             return None;
         };
         let item = self.assoc(pos.file, target);
@@ -1350,12 +1360,9 @@ impl Index<'_> {
         // Derives on surrounding types can only add items.
         let mut scope = Some(owner);
         while let Some(id) = scope {
-            if source
-                .facts
-                .attributes
-                .iter()
-                .any(|a| a.scope == id && (id == owner || a.name != "derive"))
-            {
+            if source.facts.attributes.iter().any(|a| {
+                a.scope == provider || (a.scope == id && (id == owner || a.name != "derive"))
+            }) {
                 return None;
             }
             // We have checked the methods. For a known plain file-level
