@@ -330,21 +330,7 @@ pub fn pattern_binds(src: &[u8], pattern: Node, ident: &str) -> bool {
 pub fn receiver(w: &Walker, call: Node, value: Node) -> Receiver {
     match value.kind() {
         "self" => self_receiver(w, call),
-        "field_expression"
-            if value
-                .child_by_field_name("value")
-                .is_some_and(|v| v.kind() == "self")
-                && matches!(
-                    self_receiver(w, call),
-                    Receiver::SelfValue | Receiver::RefSelf | Receiver::MutSelf
-                ) =>
-        {
-            value
-                .child_by_field_name("field")
-                .map_or(Receiver::Unknown, |field| {
-                    Receiver::SelfField(text(w.src, field))
-                })
-        }
+        "field_expression" => self_fields(w, call, value).unwrap_or(Receiver::Unknown),
         "identifier" => match local(w, call, &text(w.src, value)) {
             Some(Bound::Typed(receiver, _)) => receiver,
             _ => Receiver::Unknown,
@@ -354,6 +340,30 @@ pub fn receiver(w: &Walker, call: Node, value: Node) -> Receiver {
         }
         _ => Receiver::Unknown,
     }
+}
+
+/// Rust Reference, "Field access expressions". Walk only named projections.
+/// A call, index, tuple field or typed self needs its own receiver rules.
+fn self_fields(w: &Walker, call: Node, mut value: Node) -> Option<Receiver> {
+    let mut path = Vec::new();
+    while value.kind() == "field_expression" {
+        let field = value.child_by_field_name("field")?;
+        if field.kind() != "field_identifier" || path.len() == super::resolve::DEPTH as usize {
+            return None;
+        }
+        path.push(text(w.src, field));
+        value = value.child_by_field_name("value")?;
+    }
+    if value.kind() != "self"
+        || !matches!(
+            self_receiver(w, call),
+            Receiver::SelfValue | Receiver::RefSelf | Receiver::MutSelf
+        )
+    {
+        return None;
+    }
+    path.reverse();
+    Some(Receiver::SelfField(path))
 }
 
 /// `self` in the function around `call`: the impl's type, or the type a

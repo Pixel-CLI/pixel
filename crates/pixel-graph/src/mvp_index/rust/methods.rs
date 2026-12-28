@@ -1451,26 +1451,22 @@ impl Index<'_> {
                     _ => None,
                 }
             }
-            Receiver::SelfField(name) => {
+            Receiver::SelfField(path) => {
                 let Res::Found(Def::Item(file, item)) = self.self_type(pos, 0) else {
                     return None;
                 };
-                let ItemKind::Struct { fields, .. } = self.files[file].item_kind(item)? else {
-                    return None;
-                };
-                let mut named = fields.iter().filter(|(field, _)| field == name);
-                let (_, ty) = named.next()?;
-                if named.next().is_some() {
-                    return None;
+                let (last, parents) = path.split_last()?;
+                let mut owner = (file, item);
+                for field in parents {
+                    let Recv::Type {
+                        ty, pointer: false, ..
+                    } = self.field_type(owner, field)?
+                    else {
+                        return None;
+                    };
+                    owner = ty;
                 }
-                // The field's imports belong to the declaration. Method
-                // candidates still use the traits in scope at the call.
-                let at = Pos {
-                    file,
-                    scope: ty.scope,
-                    module: self.sole_instance(file, ty.scope)?,
-                };
-                self.type_ref(at, ty)
+                self.field_type(owner, last)
             }
             Receiver::Type(ty) => self.type_ref(pos, ty),
             Receiver::Ctor {
@@ -1503,6 +1499,25 @@ impl Index<'_> {
             }
             Receiver::Unknown => None,
         }
+    }
+
+    /// Resolve each field type in the declaring module. A same-named
+    /// import at the method call must not redirect an intermediate step.
+    fn field_type(&self, (file, item): (usize, u32), name: &str) -> Option<Recv> {
+        let ItemKind::Struct { fields, .. } = self.files[file].item_kind(item)? else {
+            return None;
+        };
+        let mut named = fields.iter().filter(|(field, _)| field == name);
+        let (_, ty) = named.next()?;
+        if named.next().is_some() {
+            return None;
+        }
+        let at = Pos {
+            file,
+            scope: ty.scope,
+            module: self.sole_instance(file, ty.scope)?,
+        };
+        self.type_ref(at, ty)
     }
 
     /// A stated type: its outer path, or, when that is a std pointer, what

@@ -146,21 +146,49 @@ fn a_local_without_a_stated_type_is_unknown() {
 }
 
 #[test]
-fn only_a_direct_self_field_keeps_its_name_for_lookup_in_the_struct() {
+fn only_named_self_projections_keep_a_path_for_lookup_in_declaration_order() {
     let source = [
         "fn field(&self) { self.runner.current_branch(); }",
         "fn nested(&self) { self.other.runner.current_branch(); }",
         "fn other(&self, x: X) { x.runner.current_branch(); }",
         "fn boxed(self: Box<Self>) { self.runner.current_branch(); }",
+        "fn tuple(&self) { self.0.runner.current_branch(); }",
+        "fn method(&self) { self.other().runner.current_branch(); }",
+        "fn deep(&self) { self.one.two.three.current_branch(); }",
     ]
     .join("\n");
     assert_eq!(
         receivers(&source, "current_branch"),
         [
-            (1, Receiver::SelfField("runner".to_owned())),
-            (2, Receiver::Unknown),
+            (1, Receiver::SelfField(vec!["runner".to_owned()])),
+            (
+                2,
+                Receiver::SelfField(vec!["other".to_owned(), "runner".to_owned()])
+            ),
             (3, Receiver::Unknown),
             (4, Receiver::Unknown),
+            (5, Receiver::Unknown),
+            (6, Receiver::Unknown),
+            (
+                7,
+                Receiver::SelfField(vec!["one".to_owned(), "two".to_owned(), "three".to_owned()])
+            ),
+        ]
+    );
+}
+
+#[test]
+fn the_field_walk_abstains_instead_of_truncating_the_receiver() {
+    let limit = super::super::resolve::DEPTH as usize;
+    let fields = ".next".repeat(limit);
+    let source = format!(
+        "fn at(&self) {{ self{fields}.run(); }}\nfn over(&self) {{ self{fields}.next.run(); }}"
+    );
+    assert_eq!(
+        receivers(&source, "run"),
+        [
+            (1, Receiver::SelfField(vec!["next".to_owned(); limit])),
+            (2, Receiver::Unknown),
         ]
     );
 }
