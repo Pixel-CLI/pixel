@@ -28,6 +28,14 @@ pub enum Bound {
     /// An annotation naming a generic parameter of the code around it, or
     /// a reference to one.
     Generic,
+    /// An immutable local initialized with a qualified item path.
+    Item {
+        path: Vec<String>,
+        scope: u32,
+        declaration: usize,
+        line: u32,
+        byte: u32,
+    },
     /// A pattern, an unannotated parameter, a value of unknown type.
     Untyped,
 }
@@ -152,6 +160,9 @@ fn let_binding(w: &Walker, declaration: Node, ident: &str) -> Option<Bound> {
     if !pattern_binds(w.src, pattern, ident) {
         return None;
     }
+    if let Some(item) = item_binding(w, declaration, pattern, ident) {
+        return Some(item);
+    }
     if pattern.kind() != "identifier" {
         return Some(Bound::Untyped);
     }
@@ -166,6 +177,58 @@ fn let_binding(w: &Walker, declaration: Node, ident: &str) -> Option<Bound> {
                 Bound::Typed(receiver, Vec::new())
             }),
     )
+}
+
+/// A function item keeps its identity when assigned to an immutable local
+/// (Rust Reference, types/function-item and patterns/tuple). Capture the
+/// initializer's scope before a nested block can shadow its path. Require
+/// plain bindings and a positional match, with no rest or conditional item.
+fn item_binding(w: &Walker, decl: Node, pattern: Node, ident: &str) -> Option<Bound> {
+    let value = decl.child_by_field_name("value")?;
+    if !matches!(value.kind(), "scoped_identifier" | "tuple_expression")
+        || decl.has_error()
+        || decl.child_by_field_name("type").is_some()
+        || named_children(decl)
+            .iter()
+            .any(|n| n.kind() == "mutable_specifier")
+    {
+        return None;
+    }
+    let mut previous = decl.prev_named_sibling();
+    while let Some(node) = previous {
+        match node.kind() {
+            "attribute_item" => return None,
+            "line_comment" | "block_comment" => previous = node.prev_named_sibling(),
+            _ => break,
+        }
+    }
+    let item = match (pattern.kind(), value.kind()) {
+        ("identifier", "scoped_identifier") => value,
+        ("tuple_pattern", "tuple_expression") => {
+            let names = named_children(pattern);
+            let values = named_children(value);
+            if names.len() != values.len()
+                || names.iter().any(|n| n.kind() != "identifier")
+                || values.iter().any(|n| n.kind() != "scoped_identifier")
+            {
+                return None;
+            }
+            values[names.iter().position(|n| text(w.src, *n) == ident)?]
+        }
+        _ => return None,
+    };
+    let path = segments(w.src, item)?;
+    if rooted_at(&path, &generics_at(w.src, decl)) {
+        return None;
+    }
+    let token = item.child_by_field_name("name")?;
+    Some(Bound::Item {
+        path,
+        scope: w.scope_at(decl),
+        declaration: decl.id(),
+        line: types::line(token),
+        byte: u32::try_from(token.start_byte()).ok()?,
+    })
 }
 
 /// The binding a function's or a closure's parameters give `ident`.
@@ -287,7 +350,7 @@ fn self_receiver(w: &Walker, call: Node) -> Receiver {
     });
     match typed_self {
         Some(Bound::Typed(receiver, _)) => receiver,
-        Some(Bound::Untyped | Bound::Generic) => Receiver::Unknown,
+        Some(Bound::Untyped | Bound::Generic | Bound::Item { .. }) => Receiver::Unknown,
         None => match function.map(|f| w.self_kind(f)) {
             Some(SelfKind::RefMut) => Receiver::MutSelf,
             Some(SelfKind::Ref) => Receiver::RefSelf,

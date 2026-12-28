@@ -814,7 +814,10 @@ impl<'w> Index<'w> {
         let res = match (kind, form) {
             // A trait's method passed as a value takes `Self` from where it
             // is called, which the rules do not read.
-            (EdgeKind::Call | EdgeKind::Reference, Form::Path(path)) => self
+            (
+                EdgeKind::Call | EdgeKind::Reference,
+                Form::Path(path) | Form::Binding { path, .. },
+            ) => self
                 .trait_call(pos, path, &Argument::Unknown)
                 .unwrap_or_else(|| self.path(pos, path, Ns::Value, 0)),
             (EdgeKind::Call, Form::PathCall { path, first }) => self

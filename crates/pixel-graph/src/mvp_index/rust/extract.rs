@@ -83,6 +83,10 @@ pub struct Walker<'a> {
     /// How many definitions of each name and kind so far: the `~n` of uids.
     repeats: HashMap<(String, SymbolKind), u32>,
     sites: Vec<Site>,
+    /// Emit the reference once even when several calls read the binding.
+    initializers: HashSet<u32>,
+    /// A conditional call must not change the configuration of its initializer.
+    binding_cfg: HashMap<usize, Vec<String>>,
     facts: Facts,
     /// The scopes around the node being walked, innermost last.
     scopes: Vec<u32>,
@@ -110,6 +114,19 @@ pub struct Walker<'a> {
     cfg: Vec<String>,
 }
 
+/// A call spelling a local remains valid when the item it holds is renamed.
+/// Check each token, as a direct call can share the same source line.
+pub(crate) fn calls_local_item(src: &[u8], node: Node) -> bool {
+    node.parent().is_some_and(|p| {
+        p.kind() == "call_expression"
+            && p.child_by_field_name("function") == Some(node)
+            && matches!(
+                bindings::local(&Walker::new(src), p, &text(src, node)),
+                Some(Bound::Item { .. })
+            )
+    })
+}
+
 impl<'a> Walker<'a> {
     fn new(src: &'a [u8]) -> Walker<'a> {
         Walker {
@@ -117,6 +134,8 @@ impl<'a> Walker<'a> {
             defs: Vec::new(),
             repeats: HashMap::default(),
             sites: Vec::new(),
+            initializers: HashSet::default(),
+            binding_cfg: HashMap::default(),
             facts: Facts::default(),
             scopes: Vec::new(),
             scope_of: HashMap::default(),
@@ -202,6 +221,10 @@ impl<'a> Walker<'a> {
             "extern_crate_declaration" => self.extern_crate(node),
             "foreign_mod_item" => self.foreign(node),
             "use_declaration" => self.use_declaration(node),
+            "let_declaration" if !self.cfg.is_empty() => {
+                self.binding_cfg.insert(node.id(), self.cfg_now());
+                self.children(node, depth);
+            }
             "call_expression" => {
                 self.call(node);
                 self.children(node, depth);
@@ -395,17 +418,25 @@ impl<'a> Walker<'a> {
     }
 
     fn site(&mut self, kind: EdgeKind, line: u32, target: String, form: Form) {
+        self.site_in(
+            kind,
+            line,
+            target,
+            Context {
+                scope: self.scope(),
+                form,
+                cfg: self.cfg_now(),
+            },
+        );
+    }
+
+    fn site_in(&mut self, kind: EdgeKind, line: u32, target: String, context: Context) {
         self.sites.push(Site {
             kind,
             line,
             owner: self.owners.last().copied(),
             target,
-            context: Context {
-                scope: self.scope(),
-                form,
-                cfg: self.cfg_now(),
-            }
-            .encode(),
+            context: context.encode(),
         });
     }
 
@@ -1132,10 +1163,45 @@ impl<'a> Walker<'a> {
         match function.kind() {
             "identifier" => {
                 let name = text(self.src, function);
-                let form = if bindings::local(self, call, &name).is_some() {
-                    Form::Opaque
-                } else {
-                    Form::Path(vec![name.clone()])
+                let form = match bindings::local(self, call, &name) {
+                    Some(Bound::Item {
+                        path,
+                        scope,
+                        declaration,
+                        line: at,
+                        byte,
+                    }) => {
+                        let binding = |byte, cfg| Context {
+                            scope,
+                            form: Form::Binding {
+                                path: path.clone(),
+                                byte,
+                            },
+                            cfg,
+                        };
+                        if self.initializers.insert(byte) {
+                            let cfg = self
+                                .binding_cfg
+                                .get(&declaration)
+                                .cloned()
+                                .unwrap_or_default();
+                            self.site_in(
+                                EdgeKind::Reference,
+                                at,
+                                path.join("::"),
+                                binding(byte, cfg),
+                            );
+                        }
+                        self.site_in(
+                            EdgeKind::Call,
+                            line(function),
+                            name,
+                            binding(function.start_byte() as u32, self.cfg_now()),
+                        );
+                        return;
+                    }
+                    Some(_) => Form::Opaque,
+                    None => Form::Path(vec![name.clone()]),
                 };
                 self.site(EdgeKind::Call, line(function), name, form);
             }

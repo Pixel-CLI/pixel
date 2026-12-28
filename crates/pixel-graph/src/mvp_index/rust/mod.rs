@@ -42,6 +42,8 @@
 //!   | `Call` | `PathCall`: `a::b::f()`, `T::new()`, `Self::f()`, `Tr::m(&mut x)`, with what the code states of the first argument ([`Argument`]) | as above |
 //!   | `Call` | `Qualified`: `<T as Tr>::m()` | the path on one line (`<T as Tr>::m`) |
 //!   | `Call` | `Method`: `x.f()`, with what the code states of `x` ([`Receiver`]) | `x.f`, the receiver cut to its last 47 characters past 48 |
+//!   | `Call` | `Binding`: a local bound to an item, resolved in the initializer scope | the local name |
+//!   | `Reference` | `Binding`: the path that supplies a called local | the path, with the last identifier offset stored in context |
 //!   | `Call` | `Opaque`: a local or a parameter called by name (a closure), a path rooted at a generic parameter | as above |
 //!   | `Reference` | `Path`: a function, constant or constructor passed as an argument (`run(helper)`, `map(Self::wrap)`) | as above |
 //!   | `Import` | `Use`: one per `use` leaf | the leaf path without whitespace (`crate::a::b`, `crate::a::self`, `a::*`) |
@@ -146,13 +148,14 @@ mod uses;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use extract::calls_local_item;
 use mvp_model::Lang;
 
 use crate::mvp_index::codec;
 use crate::mvp_index::lang::{Extraction, Rules, World};
 
 /// Bumped by any change to the grammar or these rules.
-pub const VERSION: u32 = 6;
+pub const VERSION: u32 = 7;
 
 pub struct Rust;
 
@@ -205,6 +208,9 @@ pub enum Form {
     /// A path, generic arguments dropped: `["a", "b", "f"]`; `[""]` first
     /// for a leading `::`.
     Path(Vec<String>),
+    /// A called local or its initializer. The byte locates the local at a call,
+    /// the item identifier at a reference. Only the latter is renamed.
+    Binding { path: Vec<String>, byte: u32 },
     /// `<T as Tr>::rest` (`trait_path` empty for `<T>::rest`).
     Qualified {
         /// `T`, or `U` of `&U` and `&mut U` (`by_ref`): its outer path as a
@@ -885,9 +891,20 @@ impl Leaf {
 }
 
 impl Context {
+    /// Avoid decoding every unrelated edge in the adapter.
+    pub(crate) fn binding_byte(encoded: &str) -> Option<u32> {
+        if encoded.starts_with("binding")
+            && let Form::Binding { byte, .. } = Self::decode(encoded)?.form
+        {
+            return Some(byte);
+        }
+        None
+    }
+
     pub fn encode(&self) -> String {
         let (tag, form): (&str, Vec<String>) = match &self.form {
             Form::Path(path) => ("path", vec![join(path)]),
+            Form::Binding { path, byte } => ("binding", vec![join(path), byte.to_string()]),
             Form::Qualified {
                 ty,
                 by_ref,
@@ -927,6 +944,10 @@ impl Context {
         let cfg = decode_conjuncts(field(2)?);
         let form = match field(0)? {
             "path" => Form::Path(split(field(3)?)),
+            "binding" => Form::Binding {
+                path: split(field(3)?),
+                byte: number(field(4)?)?,
+            },
             "qualified" => Form::Qualified {
                 ty: match field(3)? {
                     "" => None,

@@ -774,3 +774,76 @@ add!();
     assert_eq!(calls[0].site_line, 5);
     assert!(unresolved_named(&db, "view").is_empty());
 }
+
+#[test]
+fn rust_local_function_calls_survive_saves_but_only_the_initializer_is_renamed() {
+    const CALLER: &str = "pub mod paths;
+pub mod util;
+pub fn caller() {
+    let (run, alt) = (paths::run, util::run);
+    run(); paths::run(); alt();
+    run(); util::run();
+}
+";
+    const TARGET: &str = "pub fn run() {}\n";
+    let (_dir, root, db) = built(RustSource::Mvp);
+    let shifted = format!("\n{TARGET}");
+    let swapped = CALLER.replace("paths::run, util::run", "util::run, paths::run");
+    saves_store_what_a_full_build_stores(
+        &root,
+        &db,
+        &[
+            ("src/lib.rs", Some(CALLER)),
+            ("src/paths.rs", Some(TARGET)),
+            ("src/util.rs", Some(TARGET)),
+            ("src/lib.rs", Some(&swapped)),
+            ("src/paths.rs", Some(&shifted)),
+            ("src/lib.rs", Some(CALLER)),
+        ],
+    );
+    let store = GraphStore::open(&db).unwrap();
+    let target = id(&store, "src/paths.rs", "run");
+    let caller = id(&store, "src/lib.rs", "caller");
+    let other = id(&store, "src/util.rs", "run");
+    let mut calls: Vec<_> = store
+        .edges_from(caller, Some(EdgeKind::Calls))
+        .unwrap()
+        .into_iter()
+        .map(|edge| {
+            assert_eq!(edge.tier, Tier::Exact);
+            (edge.site_line, edge.dst_id)
+        })
+        .collect();
+    calls.sort_unstable();
+    let mut expected = [
+        (5, target),
+        (5, target),
+        (5, other),
+        (6, target),
+        (6, other),
+    ];
+    expected.sort_unstable();
+    assert_eq!(calls, expected);
+    for (id, path) in [(target, "paths"), (other, "util")] {
+        let sym = store.symbol_by_id(id).unwrap().unwrap();
+        let plan = pixel_graph::rename::plan(&store, &root, &sym, "renamed").unwrap();
+        let mut edited = CALLER.to_owned();
+        for edit in plan.files["src/lib.rs"].iter().rev() {
+            edited.replace_range(edit.start_byte..edit.end_byte, "renamed");
+        }
+        assert_eq!(
+            edited,
+            CALLER.replace(&format!("{path}::run"), &format!("{path}::renamed"))
+        );
+        assert!(plan.skipped.is_empty(), "{:?}", plan.skipped);
+    }
+
+    let stale = CALLER.replace("paths::run", "other::run");
+    fs::write(root.join("src/lib.rs"), stale).unwrap();
+    let sym = store.symbol_by_id(target).unwrap().unwrap();
+    let error = pixel_graph::rename::plan(&store, &root, &sym, "renamed").unwrap_err();
+    assert!(
+        error.contains("src/lib.rs changed since indexing"),
+        "{error}"
+    );
+}
