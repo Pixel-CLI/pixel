@@ -106,7 +106,20 @@ fn add_index_hints(
         .map(|(edge, _)| (edge.src_id, edge.site_line))
         .collect();
     let mut fresh = HashSet::default();
-    for mvp_model::CallHint {
+    let mut current = |path: &str| -> Result<bool, StoreError> {
+        if fresh.contains(path) {
+            return Ok(true);
+        }
+        let Some(file) = store.file_by_path(path)? else {
+            return Ok(false);
+        };
+        if super::indexed_source(root, &file).is_none() {
+            return Ok(false);
+        }
+        fresh.insert(path.to_owned());
+        Ok(true)
+    };
+    'hint: for mvp_model::CallHint {
         src,
         line: site_line,
         evidence,
@@ -125,16 +138,25 @@ fn add_index_hints(
                 format!("extern prelude {} (glob may shadow)", name.escape_debug())
             }
             mvp_model::CallEvidence::CrateRoot(entry) => {
-                if !fresh.contains(&entry) {
-                    let Some(file) = store.file_by_path(&entry)? else {
-                        continue;
-                    };
-                    if super::indexed_source(root, &file).is_none() {
-                        continue;
-                    }
-                    fresh.insert(entry.clone());
+                if !current(&entry)? {
+                    continue;
                 }
                 format!("crate root {}", entry.escape_debug())
+            }
+            mvp_model::CallEvidence::SiblingRoots(roots) => {
+                for path in &roots {
+                    if !current(path)? {
+                        continue 'hint;
+                    }
+                }
+                format!(
+                    "crate root {}",
+                    roots
+                        .iter()
+                        .map(|p| p.escape_debug().to_string())
+                        .collect::<Vec<_>>()
+                        .join(" -> ")
+                )
             }
         };
         let path = super::uid_file(&src);

@@ -3863,3 +3863,133 @@ impl Other { pub fn change(self) -> Self { self } }
     assert_eq!((edge.src_id, edge.site_line), (id(&store, path, "run"), 7));
     assert!(label.contains("Plan::new() -> Plan::send"), "{label}");
 }
+
+#[test]
+fn loose_sibling_imports_need_distinct_live_roots_and_never_license_rename() {
+    const EXPORT: &str = "pub extern crate work_jobs as jobs;";
+    const LIB: &str = "mod task; pub use task::Job;";
+    // The dependency manifest is missing. Both imports have a plausible
+    // destination under crates/, including one through a public re-export.
+    let (_dir, root, db) = built(RustSource::Mvp);
+    let entry = "crates/app/src/main.rs";
+    let caller = "crates/app/src/run.rs";
+    let facade = "crates/work/src/lib.rs";
+    let dest = "crates/job-api/src/lib.rs";
+    let worker = "crates/job-api/src/task.rs";
+    let remote = "crates/jobs/src/lib.rs";
+    let competing = "crates/job_api/src/lib.rs";
+    for (path, code) in [
+        ("Cargo.toml", "[workspace]\n"),
+        (
+            entry,
+            "mod run; fn main() {}\nmacro_rules! add { () => {} }\nadd!();",
+        ),
+        (
+            caller,
+            "use job_api::Job;\npub fn start(j: Job) { j.execute(); }\npub fn run() { work::jobs::launch(); }\n",
+        ),
+        (facade, EXPORT),
+        (dest, LIB),
+        (
+            worker,
+            "pub struct Job;\nimpl Job { pub fn execute(&self) {} }",
+        ),
+        (remote, "pub fn launch() {}"),
+    ] {
+        fs::create_dir_all(root.join(path).parent().unwrap()).unwrap();
+        fs::write(root.join(path), code).unwrap();
+    }
+    crate::mvp_adapter::git(&root, &["add", "crates", "Cargo.toml"]);
+    build_graph_from(&root, &db, RustSource::Mvp).unwrap();
+    let check = |direct: bool, indirect: bool| {
+        let store = GraphStore::open(&db).unwrap();
+        for (file, name, from, line, expected) in [
+            (worker, "Job::execute", "start", 2, direct),
+            (remote, "launch", "run", 3, indirect),
+        ] {
+            let symbol = store.symbol_by_id(id(&store, file, name)).unwrap().unwrap();
+            let hits = pixel_graph::mvp_adapter::rust_via::indirect_callers(&root, &store, &symbol)
+                .unwrap();
+            assert_eq!(hits.len(), usize::from(expected), "{name}");
+            if expected {
+                let (edge, label) = &hits[0];
+                assert_eq!(
+                    (edge.src_id, edge.site_line, edge.dst_id),
+                    (id(&store, caller, from), line, symbol.id)
+                );
+                assert_eq!((edge.tier, edge.site_byte), (Tier::Probable, None));
+                assert!(
+                    label.contains(entry) && label.contains(if line == 2 { dest } else { facade }),
+                    "{label}"
+                );
+            }
+            assert!(
+                store
+                    .edges_to(symbol.id, Some(EdgeKind::Calls))
+                    .unwrap()
+                    .is_empty()
+            );
+            let plan = pixel_graph::rename::plan(&store, &root, &symbol, "begin").unwrap();
+            assert!(!plan.files.contains_key(caller));
+        }
+    };
+    check(true, true);
+    // Each root can change without either endpoint changing.
+    fs::write(root.join(facade), "").unwrap();
+    check(true, false);
+    update_file(&root, &db, facade).unwrap();
+    check(true, false);
+    fs::write(root.join(facade), EXPORT).unwrap();
+    update_file(&root, &db, facade).unwrap();
+    fs::write(root.join(dest), "mod task;").unwrap();
+    check(false, true);
+    fs::write(root.join(dest), LIB).unwrap();
+    fs::create_dir_all(root.join(competing).parent().unwrap()).unwrap();
+    fs::write(root.join(competing), "pub struct Job;").unwrap();
+    crate::mvp_adapter::git(&root, &["add", competing]);
+    update_file(&root, &db, competing).unwrap();
+    check(false, true);
+    fs::write(root.join(entry), "fn main() {}").unwrap();
+    check(false, false);
+}
+
+#[test]
+fn loose_sibling_leaf_crates_do_not_need_a_macro_or_a_module_declaration() {
+    // Removing a manifest should not hide a qualified call between two
+    // single-file libraries. A declared package owns its dependency list.
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    crate::mvp_adapter::git(&root, &["init", "-q"]);
+    let db = root.join(".pixel/graph.db");
+    fs::create_dir_all(db.parent().unwrap()).unwrap();
+    let src = "crates/client/src/lib.rs";
+    let dst = "crates/jobs/src/lib.rs";
+    for (path, code) in [
+        ("Cargo.toml", "[workspace]"),
+        (src, "pub fn start() { jobs::launch(); }"),
+        (dst, "pub fn launch() {}"),
+    ] {
+        fs::create_dir_all(root.join(path).parent().unwrap()).unwrap();
+        fs::write(root.join(path), code).unwrap();
+    }
+    crate::mvp_adapter::git(&root, &["add", "crates", "Cargo.toml"]);
+    let count = || {
+        build_graph_from(&root, &db, RustSource::Mvp).unwrap();
+        let store = GraphStore::open(&db).unwrap();
+        let target = store
+            .symbol_by_id(id(&store, dst, "launch"))
+            .unwrap()
+            .unwrap();
+        pixel_graph::mvp_adapter::rust_via::indirect_callers(&root, &store, &target)
+            .unwrap()
+            .len()
+    };
+    assert_eq!(count(), 1);
+    fs::write(
+        root.join("crates/client/Cargo.toml"),
+        "[package]\nname='client'\nversion='0.1.0'",
+    )
+    .unwrap();
+    crate::mvp_adapter::git(&root, &["add", "crates/client/Cargo.toml"]);
+    assert_eq!(count(), 0);
+}

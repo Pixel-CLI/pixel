@@ -670,6 +670,9 @@ fn c19_a_row_the_store_cannot_read_back_is_refused_then_rebuilt() {
         "INSERT INTO call_hints VALUES (1,0,1,'macro','')",
         "INSERT INTO call_hints VALUES (1,2,-1,'macro','')",
         "INSERT INTO call_hints VALUES (1,2,1,'root','missing.rs')",
+        "INSERT INTO call_hints VALUES (1,2,1,'siblings','a.rs')",
+        "INSERT INTO call_hints VALUES (1,2,1,'siblings','a.rs'||char(0)||'missing.rs')",
+        "INSERT INTO call_hints VALUES (1,2,1,'siblings','a.rs'||char(0)||'b.rs'||char(0)||'a.rs'||char(0)||'b.rs'||char(0)||'a.rs')",
         "INSERT INTO call_hints VALUES (1,2,1,x'FF','')",
         "INSERT INTO call_hints VALUES (1,2,1,'peer',x'FF')",
         "INSERT INTO call_hints VALUES (1,2,1,'unknown','read')",
@@ -1730,11 +1733,16 @@ fn hints_follow_relinks_even_when_no_proven_edge_moves() {
         evidence: mvp_model::CallEvidence::ExternPrelude("read".to_owned()),
         ..hint.clone()
     };
+    let siblings = mvp_model::CallHint {
+        evidence: mvp_model::CallEvidence::SiblingRoots(vec!["a.rs".into(), "b.rs".into()]),
+        ..hint.clone()
+    };
     let expected = [
         hint.clone(),
         local.clone(),
         rooted("a.rs"),
         rooted("b.rs"),
+        siblings.clone(),
         unique.clone(),
         wildcard.clone(),
     ];
@@ -1749,6 +1757,7 @@ fn hints_follow_relinks_even_when_no_proven_edge_moves() {
         files,
     );
     first.call_hints = Some(vec![
+        siblings,
         rooted("b.rs"),
         hint.clone(),
         rooted("a.rs"),
