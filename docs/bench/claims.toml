@@ -35,7 +35,7 @@ commit = ""
 measured = "2026-09"
 command = "a recorded Codex session on psf/requests, with and without the prompt-submit brief (docs/motion/prompt-submit/README.md)"
 live = true
-tracking = "#1093"
+tracking = "#1770"
 
 [[claim]]
 id = "readme-requests-models-outline"
@@ -96,7 +96,7 @@ commit = ""
 measured = "2026-09"
 command = "XDG_CACHE_HOME=\"$(mktemp -d)\" pixel prepare-repo --no-daemon --metrics off --json (on a private 18,782-file Rails clone; see the protocol)"
 live = true
-tracking = "#1093"
+tracking = "#1770"
 
 [[claim]]
 id = "vs-gitnexus"
@@ -109,7 +109,7 @@ commit = "5c9b4ad"
 measured = "2026-09-21"
 command = "python3 scripts/bench/bench-vs/bench-impact.py (with GitNexus 1.6.12 built from source; see the protocol)"
 live = true
-tracking = "#1093"
+tracking = "#1770"
 
 [[claim]]
 id = "benchmarks-vs-gitnexus-table"
@@ -122,7 +122,7 @@ commit = "5c9b4ad"
 measured = "2026-09-21"
 command = "python3 scripts/bench/bench-vs/bench-impact.py (with GitNexus 1.6.12 built from source; see the protocol)"
 live = true
-tracking = "#1093"
+tracking = "#1770"
 
 [[claim]]
 id = "benchmarks-opus-hook-trial"
@@ -135,7 +135,7 @@ commit = ""
 measured = "2026-09"
 command = "REF=v0.5.0 EFFORT=medium docs/motion/scripts/record-demo.sh <out-dir> 11 claude-opus-5-5"
 live = true
-tracking = "#1093"
+tracking = "#1770"
 
 [[claim]]
 id = "benchmarks-nl-search-semble-warpgrep"
@@ -148,7 +148,7 @@ commit = "3ff58da"
 measured = "2026-09-27"
 command = "python3 scripts/bench/bench-vs/bench-retrieval.py (semble installed; WarpGrep needs a Morph API key)"
 live = true
-tracking = "#1093"
+tracking = "#1770"
 
 [[claim]]
 id = "benchmarks-context-cost-0.4.0-prompt"
@@ -161,4 +161,4 @@ commit = "5c9b4ad"
 measured = "2026-09-21"
 command = "python3 scripts/bench/bench-vs/mcp-schema-size.py (the 0.4.0 prompt; later releases ship a skill instead)"
 live = true
-tracking = "#1093"
+tracking = "#1770"
