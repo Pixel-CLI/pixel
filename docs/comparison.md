@@ -5,10 +5,9 @@ pixel wins, and — with the same amount of space — where it loses. Every numb
 links to the measurement that produced it, and the harnesses are committed so
 you can re-run them on your own repository.
 
-Measured 2026-09-21 on an Apple M2 / 16 GiB: pixel 0.4.0, **GitNexus 1.6.12**
-(`737634705`), **semble 0.6.0**, **stacklit** (`6aa0176`); natural-language
-search re-measured on 2026-09-27 on pixel 0.6.0, beside WarpGrep's run of the
-same day. Newer versions may differ. Method and raw data:
+Graph comparison refreshed 2026-12-28 on an M5 Pro with Pixel 0.12.9 and
+GitNexus 1.6.12. Earlier work measured 2026-09-21 on an Apple M2 / 16 GiB: pixel 0.4.0, **GitNexus 1.6.12**
+(`737634705`), **semble 0.6.0**, **stacklit** (`6aa0176`); local search repeated on December 28 with Pixel 0.12.9 and semble 0.6.0. Newer versions may differ. Method and raw data:
 [`bench/vs-gitnexus.md`](bench/vs-gitnexus.md) (graph capabilities) and
 [`bench/vs-landscape.md`](bench/vs-landscape.md) (search, map, context cost).
 
@@ -41,14 +40,14 @@ before any benchmark on this page.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="bench/charts/impact-recall-dark.svg">
-  <img alt="Blast radius recall at depth 1 by corpus: pixel 1.00 on Rust and TypeScript, 0.90 and 0.56 on the two Ruby repos; GitNexus 0.87, 0.88, 1.00, 0.68." src="bench/charts/impact-recall-light.svg">
+  <img alt="Blast radius recall at depth 1 by corpus: pixel 1.00 on Rust and TypeScript, 1.00 and 0.68 on the two Ruby repos; GitNexus 0.87, 0.88, 1.00, 0.68." src="bench/charts/impact-recall-light.svg">
 </picture>
 
 **Blast radius on Rust and TypeScript.** Across 29 hand-verifiable cases, pixel
 returned every true caller on both languages (recall 1.00 / 1.00) against
 GitNexus' 0.87 / 0.88 — including on GitNexus' own TypeScript codebase.
-Answers arrive ~2.8× faster (153 ms vs 432 ms p50) and 2.4× smaller (4.5 KB vs
-11.0 KB). ([measurement](bench/vs-gitnexus.md#blast-radius-impact--impact--29-cases-4-repos-3-languages))
+Average case medians were 23 ms and 299 ms. Mean response sizes were
+4.8 KB and 10.8 KB. [Method and cases](bench/vs-gitnexus.md)
 
 **Git history as a first-class surface.** `search-history`, `dig-history`,
 `file-history`, `plan-rollback` — "when did this break", "what was the last
@@ -60,15 +59,11 @@ other three implements this.
 idempotent, so an agent that dies mid-operation does not leave a half-committed
 tree. None of the other three implements this.
 
-**The first answer to a plain-English search.** pixel 0.6.0's `search-meaning`
-ranks the right file first for 87 % of 45 doc-comment queries, against 64 % for
-semble and 69 % for WarpGrep, in 0.7 s against 1.6 s and 6.8 s. The queries are
-the code's own doc comments, which favours pixel's symbol-with-comment chunks;
-semble still has more files in its top 10 (below).
-([measurement](bench/vs-landscape.md#natural-language-retrieval--pixel-060-four-arms-45-queries))
-
-**Compact answers.** 3.3× fewer bytes per search result than semble, 2.4× fewer
-than GitNexus on impact. pixel's answers are consistently the cheapest to read.
+**The first answer to a plain-English search.** Pixel 0.12.9 ranked the
+expected file first for 38 of 45 doc-comment queries against 29 for
+semble 0.6.0. Their case medians averaged 447 ms and 2,119 ms.
+The queries favor Pixel's chunks, which include comments alongside
+symbols. [Rows and method](bench/vs-landscape.md#local-retrieval-on-pixel-0129)
 
 **Stated uncertainty.** Every graph answer carries `epistemics`: `closed_world`
 is always `false`, `lower_bound` flags unresolved call sites. This is not
@@ -81,16 +76,11 @@ These are measured, on the same corpora, with the same harnesses.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="bench/charts/retrieval-recall-dark.svg">
-  <img alt="Recall@10 on doc-comment queries, Rust, TypeScript and Ruby: semble 1.00, 1.00, 1.00; pixel search-meaning 1.00, 0.93, 0.93; pixel find-code 0.07, 0.00, 0.07; WarpGrep 0.73, 0.60, 0.80." src="bench/charts/retrieval-recall-light.svg">
+  <img alt="Top ten recall. Only semble found the expected file in all 45 cases." src="bench/charts/retrieval-recall-light.svg">
 </picture>
 
-**Semantic search, the top 10: semble still leads.** Over 45 doc-comment-derived
-queries across Rust, TypeScript and Ruby, semble had the right file in its top
-10 in 100 % of cases against pixel 0.6.0's 96 %: pixel misses one TypeScript
-and one Ruby file that semble ranks first. On pixel 0.4.0 and 0.5.2 the gap was
-100 % against 69 %; #326 to #330 closed most of it. If a candidate list that
-never misses matters more to you than the first answer, semble is the one.
-([measurement](bench/vs-landscape.md#natural-language-retrieval--pixel-060-four-arms-45-queries))
+**Top ten coverage.** On the same queries, semble found all 45 target files.
+Pixel missed one TypeScript and one Ruby file that semble ranked first.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="bench/charts/map-cost-coverage-dark.svg">
@@ -102,20 +92,10 @@ pixel's own directories, against `pixel list-areas` at 2 392 tokens for 24 %. It
 wins 3 of 4 repos. (Its "~250 tokens" headline holds on small repos only — 2.5–3.1k
 on the larger two.) ([measurement](bench/vs-landscape.md#repo-map--stacklit-vs-pixel-4-repos))
 
-**Ruby.** GitNexus finds callers pixel misses (recall 1.00 vs 0.90, 0.68 vs
-0.56). pixel's graph does not model call sites at the **top level of Ruby script
-files** (`appraisal/*.rb`, `db/seeds/*.rb`) — no enclosing symbol to attach the
-edge to. Its text index has those lines and `find-symbol` prints
-`lower bound — N same-name call site(s) unresolved`, but `impact` returns nothing.
-Ruby-heavy codebase with significant top-level script code: this will bite you.
-
-**Noisy answers on dynamic Ruby.** Asked about `application` in dd-trace-rb,
-pixel returns 8 files at depth 1 and not one is a caller; GitNexus returns none.
-Eight confident wrong answers cost an agent more than silence. (An earlier
-revision reported a corpus-level precision loss, 0.85 against 0.89. That figure
-averaged in the two Ruby corpora, whose truth sets are incomplete by
-construction, and is withdrawn — over the 16 cases where precision is scorable,
-pixel leads 0.98 to 0.94.)
+**Ruby output size.** Both tools matched on caller recall (1.00 on alonetone,
+0.68 on dd-trace-rb). GitNexus sent fewer bytes on each sample. Both missed
+`application` and `development`. The matcher excludes calls without
+parentheses, so these rows cannot establish precision on Ruby.
 
 **Ignored files can leak into search results.** A file created after the last
 full `build-index` is picked up by the live overlay refresh with no git ignore
@@ -127,7 +107,7 @@ queryable until the next rebuild. Found while building this benchmark; run
 persisted PDG with taint findings, API route/shape/impact maps, multi-repo
 contract groups, a web UI, generated wikis — all GitNexus, no pixel equivalent.
 
-**Disk, with history.** pixel's comparable index is 8.6 MB against GitNexus'
+**Disk, with history (September only).** Pixel's comparable index was 8.6 MB against GitNexus'
 184 MB on the same repo, but the history database added ~849 MB in that run
 (225 MB db + 624 MB WAL). That was before the history index moved to FTS5
 trigram indexes and gained a default ceiling of 256 MiB and 365 days of diffs.

@@ -1,0 +1,8 @@
+[
+  {"from": "branch", "to": "acquire_with_state_root", "verified_at": "crates/pixel-ops/src/branch.rs:49", "pixel_verdict": "ambiguous", "pixel_ms_p50": 18.6, "pixel_bytes": 180, "gitnexus_verdict": "ambiguous", "gitnexus_ms_p50": 160.4, "gitnexus_bytes": 1641},
+  {"from": "push_with_state", "to": "acquire_with_state_root", "verified_at": "crates/pixel-ops/src/push.rs:159", "pixel_verdict": "yes", "pixel_ms_p50": 16.6, "pixel_bytes": 1317, "gitnexus_verdict": "yes", "gitnexus_ms_p50": 181.9, "gitnexus_bytes": 618},
+  {"from": "reconcile_with_hooks", "to": "acquire_with_state_root", "verified_at": "crates/pixel-ops/src/reconcile.rs:355", "pixel_verdict": "yes", "pixel_ms_p50": 17.3, "pixel_bytes": 1342, "gitnexus_verdict": "yes", "gitnexus_ms_p50": 210.5, "gitnexus_bytes": 638},
+  {"from": "update", "to": "acquire_with_state_root", "verified_at": "crates/pixel-ops/src/update.rs:42", "pixel_verdict": "ambiguous", "pixel_ms_p50": 16.6, "pixel_bytes": 180, "gitnexus_verdict": "ambiguous", "gitnexus_ms_p50": 234.5, "gitnexus_bytes": 639},
+  {"from": "rewrite_agent_config", "to": "apply_managed_markers", "verified_at": "crates/pixel-install/src/config.rs:345", "pixel_verdict": "yes", "pixel_ms_p50": 23.7, "pixel_bytes": 1337, "gitnexus_verdict": "yes", "gitnexus_ms_p50": 221.4, "gitnexus_bytes": 651},
+  {"from": "doctor", "to": "apply_managed_markers", "verified_at": "crates/pixel-install/src/doctor.rs:221", "pixel_verdict": "ambiguous", "pixel_ms_p50": 22.3, "pixel_bytes": 197, "gitnexus_verdict": "ambiguous", "gitnexus_ms_p50": 191.4, "gitnexus_bytes": 655}
+]

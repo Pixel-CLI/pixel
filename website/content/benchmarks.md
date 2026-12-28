@@ -82,20 +82,19 @@ The total includes preparation outside the two phases. Later commands reuse the 
 
 ## Against GitNexus
 
-The jobs both tools do: 29 blast-radius cases on four repositories in Rust, TypeScript and Ruby, with callers found by grep as the ground truth. GitNexus 1.6.12 and Pixel 0.4.0, same machine, September 2026.
+GitNexus 1.6.12 and Pixel 0.12.9 ran on the same M5 Pro on December 28, 2026. We checked direct callers against source matches on four repositories in Rust, TypeScript and Ruby.
 
 | | Pixel | GitNexus |
 | --- | --- | --- |
-| Callers found (recall, 29 cases) | 0.86 | 0.84 |
-| Median time per answer | **153 ms** | 432 ms |
-| Mean answer size | **4.5 KB** | 11.0 KB |
-| Cold index of Pixel's repository | **9.3 s, 8.6 MB** | 28.7 s, 184 MB |
+| Caller file recall, 29 cases | 0.91 | 0.84 |
+| Mean of case medians | **23 ms** | 299 ms |
+| Mean answer size | **4.8 KB** | 10.8 KB |
 | Git history and Git operations | **Yes** | No |
 | Cypher queries, taint analysis, API route maps | No | **Yes** |
-| Callers in Ruby (two repositories) | 0.90 and 0.56 | **1.00 and 0.68** |
+| Caller file recall in Ruby (two repositories) | 1.00 and 0.68 | 1.00 and 0.68 |
 | Licence | **MIT** | PolyForm Noncommercial |
 
-Recall is a tie at this sample size: Pixel finds every caller in Rust and TypeScript, GitNexus does better on Ruby. The index comparison covers one repository only. [Full method and raw rows](https://github.com/Pixel-CLI/pixel/blob/main/docs/bench/vs-gitnexus.md)
+Pixel found more caller files in four cases and tied on the other 25. GitNexus returned smaller answers on both Ruby samples. The matcher misses Ruby calls without parentheses. Each case had a warm-up and five timed CLI runs. [Method, limitations and rows](https://github.com/Pixel-CLI/pixel/blob/main/docs/bench/vs-gitnexus.md)
 
 ## On whole agent tasks
 
@@ -124,7 +123,7 @@ Read volume, estimated tokens, elapsed duration and provider-reported cost are d
 
 ## Where a specialist wins
 
-- **Natural-language search, the top 10:** on 45 plain-English queries, semble has the right file in its top 10 for 100%, Pixel 0.6.0 for 96%. Pixel puts it first more often: 87%, against 64% for semble and 69% for WarpGrep, Morph's search subagent, whose top 10 reaches 71%. Average answer time 0.7 s for Pixel, 1.6 s for semble, 6.8 s for WarpGrep. The queries are each repository's own doc comments, which favours Pixel's chunks, cut along symbols with their comments. WarpGrep's figures are from its one run on the same queries, with Pixel 0.5.2; it is paid per search and sends the lines it reads to Morph's API. [Method and every row](https://github.com/Pixel-CLI/pixel/blob/main/docs/bench/vs-landscape.md#natural-language-retrieval--pixel-060-four-arms-45-queries)
+- **Natural-language search.** On December 28, 2026, semble found the right file in its top 10 on all 45 queries, against 43 for Pixel (96%). Pixel 0.12.9 ranked it first 38 times (84%), against 29 for semble 0.6.0 (64%). Case medians averaged 447 ms for Pixel and 2,119 ms for semble. The queries come from doc comments, which favors Pixel's grouping of symbols with their comments. WarpGrep was excluded because API access was unavailable. [Method and rows](https://github.com/Pixel-CLI/pixel/blob/main/docs/bench/vs-landscape.md#local-retrieval-on-pixel-0129)
 - **Compact repository map:** stacklit covers more directories for fewer tokens on 3 of 4 repositories.
 
 ## Context per turn

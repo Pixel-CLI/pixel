@@ -74,6 +74,6 @@ question = "Pixel or semble?"
 audience = "team"
 comparison = true
 answer = [
-  '''Both, if you search in plain English a lot. On 45 natural-language queries, semble has the right file in its top 10 for 100%, Pixel for 96%; Pixel puts it first more often, 87% against 64%, and adds the call graph, blast radius, Git history and guarded Git writes.''',
+  '''On 45 doc-comment queries, semble returned the target in its top 10 every time. Pixel missed two but ranked the target first more often, 38 times against 29. Pixel adds the call graph and Git history.''',
 ]
 check = '''<a class="link" href="{bench}#where-a-specialist-wins">Where a specialist wins</a> the queries and both tools' results'''
