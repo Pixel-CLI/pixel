@@ -275,7 +275,8 @@ pub const EXTRACTOR_VERSION_KEY: &str = "extractor_version";
 /// 90: refresh hints for Rust imports between loose packages (#1349).
 /// 91: refresh Rust generic trait call hints (#1349).
 /// 92: share Rust module lookup with incoming function hints (#1349).
-pub const EXTRACTOR_VERSION: &str = "92";
+/// 93: refresh Rust caller hints for literal path modules (#1349).
+pub const EXTRACTOR_VERSION: &str = "93";
 
 /// A full build alone chooses the Rust resolver. The unavailable marker
 /// cannot distinguish a missing Cargo.toml from a failed index refresh

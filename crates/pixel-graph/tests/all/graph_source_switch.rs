@@ -4187,3 +4187,82 @@ fn rust_module_paths_need_an_unambiguous_library_and_live_imports() {
     build_graph_from(&root, &db, RustSource::Mvp).unwrap();
     check(false, false);
 }
+
+#[test]
+fn literal_module_callers_need_one_live_parent_and_keep_rename_strict() {
+    let (_dir, root, db) = built(RustSource::Mvp);
+    let lib = "src/lib.rs";
+    let parent = "src/dispatch/choice.rs";
+    let entry = "src/dispatch/mod.rs";
+    let child = "src/dispatch/selected.rs";
+    let declaration = "#[cfg(feature=\"fast\")]\n#[path=\"selected.rs\"] mod imp;";
+    let body = "use crate::args::Options as Args;\nuse super::submit;\npub fn run(opt: &Args) {\n opt.check();\n submit();\n crate::finish();\n}";
+    fs::create_dir_all(root.join("src/dispatch")).unwrap();
+    fs::write(root.join(entry), "mod choice;").unwrap();
+    fs::write(root.join(lib), "mod args; mod dispatch; fn finish() {}").unwrap();
+    fs::write(
+        root.join("src/args.rs"),
+        "pub struct Options; impl Options { pub fn check(&self) {} }",
+    )
+    .unwrap();
+    let write =
+        |decl: &str| fs::write(root.join(parent), format!("fn submit() {{}}\n{decl}")).unwrap();
+    write(declaration);
+    fs::write(root.join(child), body).unwrap();
+    crate::mvp_adapter::git(&root, &["add", "src"]);
+    build_graph_from(&root, &db, RustSource::Mvp).unwrap();
+    let check = |expected: bool| {
+        let store = GraphStore::open(&db).unwrap();
+        let caller = id(&store, child, "run");
+        for (path, name, line) in [
+            ("src/args.rs", "Options::check", 4),
+            (parent, "submit", 5),
+            (lib, "finish", 6),
+        ] {
+            let target = store.symbol_by_id(id(&store, path, name)).unwrap().unwrap();
+            let hits = pixel_graph::mvp_adapter::rust_via::indirect_callers(&root, &store, &target)
+                .unwrap();
+            assert_eq!(hits.len(), usize::from(expected), "{name} {hits:?}");
+            if expected {
+                let (edge, label) = &hits[0];
+                assert_eq!(
+                    (edge.src_id, edge.site_line, edge.tier, edge.site_byte),
+                    (caller, line, Tier::Probable, None)
+                );
+                assert!(
+                    label.contains(parent) && label.contains(entry) && label.contains(lib),
+                    "{label}"
+                );
+            }
+            assert!(
+                store
+                    .edges_to(target.id, Some(EdgeKind::Calls))
+                    .unwrap()
+                    .is_empty()
+            );
+            let plan = pixel_graph::rename::plan(&store, &root, &target, "changed").unwrap();
+            assert!(!plan.files.contains_key(child));
+        }
+    };
+    check(true);
+    // Two declarations of one file could compile it with different bindings.
+    write(&format!(
+        "{declaration}\n#[path=\"./selected.rs\"] mod other;"
+    ));
+    check(false);
+    update_file(&root, &db, parent).unwrap();
+    check(false);
+    write("#[cfg(any())] #[path=\"selected.rs\"] mod imp;");
+    update_file(&root, &db, parent).unwrap();
+    check(false);
+    write(declaration);
+    update_file(&root, &db, parent).unwrap();
+    check(true);
+    // The parent itself has to be reachable from the crate root.
+    fs::write(root.join(entry), "// detached").unwrap();
+    check(false);
+    update_file(&root, &db, entry).unwrap();
+    check(false);
+    build_graph_from(&root, &db, RustSource::Mvp).unwrap();
+    check(false);
+}
