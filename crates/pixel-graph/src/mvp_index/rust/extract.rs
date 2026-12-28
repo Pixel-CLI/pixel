@@ -705,9 +705,18 @@ impl<'a> Walker<'a> {
             None => display,
         };
         self.qualifiers.insert(node.id(), qualifier);
+        // Rust Reference, "Attribute macros": the macro receives the
+        // annotated item. At file level there is no enclosing item that
+        // an outer attribute might rewrite. An unreadable attribute on
+        // this impl itself still blocks the proof.
+        let plain_top_level = node.parent().is_some_and(|p| p.kind() == "source_file")
+            && attribute_items(node).into_iter().all(|item| {
+                applied(self.src, item).is_some_and(|attrs| attrs.iter().all(|a| inert(&a.path)))
+            });
         self.open(
             node,
             ScopeKind::Impl {
+                plain_top_level,
                 self_type,
                 by_ref,
                 mutable,

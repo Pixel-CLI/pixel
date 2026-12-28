@@ -899,3 +899,50 @@ add!();
     }
     assert_eq!(edited, SOURCE.replace("view", "render"));
 }
+
+#[test]
+fn moving_an_attribute_onto_an_impl_invalidates_only_its_proven_self_call() {
+    const SOURCE: &str = "pub mod util;
+pub struct Parser;
+#[rewrite]
+fn sibling() {}
+impl Parser {
+    fn view(&self) {}
+    fn inspect(&self) { self.view(); }
+}
+";
+    const COMPETITOR: &str = "macro_rules! add { () => { pub struct Extra; } }
+add!();
+";
+    let (_dir, root, db) = built(RustSource::Mvp);
+    let attached = SOURCE.replace("#[rewrite]\nfn sibling() {}", "fn sibling() {}\n#[rewrite]");
+    // Only the attribute's owner changes. A file-wide set of attributes
+    // has the same value after either save.
+    saves_store_what_a_full_build_stores(
+        &root,
+        &db,
+        &[
+            ("src/lib.rs", Some(SOURCE)),
+            ("src/util.rs", Some(COMPETITOR)),
+            ("src/lib.rs", Some(&attached)),
+        ],
+    );
+    assert_eq!(unresolved_named(&db, "view"), ["src/lib.rs view 7 .self"]);
+    saves_store_what_a_full_build_stores(&root, &db, &[("src/lib.rs", Some(SOURCE))]);
+    let store = GraphStore::open(&db).unwrap();
+    let caller = id(&store, "src/lib.rs", "Parser::inspect");
+    let target = id(&store, "src/lib.rs", "Parser::view");
+    let calls = store.edges_from(caller, Some(EdgeKind::Calls)).unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].dst_id, target);
+    assert_eq!(calls[0].tier, Tier::Exact);
+    assert_eq!(calls[0].site_line, 7);
+    assert!(unresolved_named(&db, "view").is_empty());
+    let sym = store.symbol_by_id(target).unwrap().unwrap();
+    let plan = pixel_graph::rename::plan(&store, &root, &sym, "render").unwrap();
+    let mut edited = SOURCE.to_owned();
+    for edit in plan.files["src/lib.rs"].iter().rev() {
+        edited.replace_range(edit.start_byte..edit.end_byte, "render");
+    }
+    assert_eq!(edited, SOURCE.replace("view", "render"));
+}

@@ -155,7 +155,7 @@ use crate::mvp_index::codec;
 use crate::mvp_index::lang::{Extraction, Rules, World};
 
 /// Bumped by any change to the grammar or these rules.
-pub const VERSION: u32 = 8;
+pub const VERSION: u32 = 9;
 
 pub struct Rust;
 
@@ -405,6 +405,9 @@ pub enum ScopeKind {
     Block,
     /// An impl block; its associated items are [`Assoc`]s of this scope.
     Impl {
+        /// A file-level impl with no attribute that could rewrite it.
+        /// Attributes recorded on other items in the file cannot replace it.
+        plain_top_level: bool,
         /// The self type's path, `None` when it is not a path, or a generic
         /// parameter of the impl (`blanket`).
         self_type: Option<Layer>,
@@ -1066,6 +1069,7 @@ impl Facts {
                 }
                 ScopeKind::Block => record.push("block".to_owned()),
                 ScopeKind::Impl {
+                    plain_top_level,
                     self_type,
                     by_ref,
                     mutable,
@@ -1082,6 +1086,7 @@ impl Facts {
                     flag(*blanket),
                     join(trait_path),
                     codec::record(trait_args),
+                    flag(*plain_top_level),
                 ]),
                 ScopeKind::Trait { item } => {
                     record.extend(["trait".to_owned(), item.to_string()]);
@@ -1295,6 +1300,8 @@ fn decode_scope(record: &[String]) -> Option<Scope> {
         },
         "block" => ScopeKind::Block,
         "impl" => ScopeKind::Impl {
+            // Older rows cannot distinguish a sibling from this impl.
+            plain_top_level: field(9) == Some("1"),
             self_type: Layer::decode(field(4)?),
             by_ref: !field(5)?.is_empty(),
             mutable: field(5)? == "mut",
@@ -1810,6 +1817,7 @@ mod contract_tests {
                     parent: Some(0),
                     cfg: Vec::new(),
                     kind: ScopeKind::Impl {
+                        plain_top_level: true,
                         mutable: true,
                         self_type: Some(Layer {
                             path: vec!["B".to_owned()],
