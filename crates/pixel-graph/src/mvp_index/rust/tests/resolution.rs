@@ -1563,3 +1563,70 @@ fn an_attribute_on_a_sibling_cannot_rewrite_the_impl_containing_the_call() {
         );
     }
 }
+
+#[test]
+fn self_paths_in_the_same_inherent_impl_beat_a_generated_trait() {
+    // The impl's bounds and test guard hold for both functions. The
+    // generated blanket trait cannot intercept even the local binding.
+    let src = "macro_rules! add { () => {
+    trait Extra { fn target() -> u32; }
+    impl<T> Extra for T { fn target() -> u32 { 22 } }
+} }
+add!();
+struct Parser<T>(T);
+#[cfg(test)]
+impl<T: Copy> Parser<T> {
+    fn target() -> u32 { 11 }
+    fn run() {
+        Self::target();
+        let local = Self::target;
+        local();
+    }
+}";
+    let files = [("Cargo.toml", APP), ("src/lib.rs", src)];
+    let target = Some("src/lib.rs#Parser::target#method");
+    assert_eq!(
+        calls(&files),
+        [
+            edge("Parser::run", "Self::target", target),
+            edge("Parser::run", "local", target),
+        ]
+    );
+    assert_eq!(
+        references(&files),
+        [edge("Parser::run", "Self::target", target)]
+    );
+}
+
+#[test]
+fn self_paths_keep_enum_constructors_and_unproven_targets_separate() {
+    // A variant can share its name with an inherent function. Constructing
+    // the variant must not cause rename to edit the function's callers.
+    let src = "generate!();
+enum Choice { Pick(u32) }
+impl Choice {
+    fn Pick(_: u32) -> Self { Self::Pick(22) }
+    fn run() -> Self { Self::Pick(11) }
+}";
+    let variant = Some("src/lib.rs#Choice::Pick#variant");
+    assert_eq!(
+        calls(&[("Cargo.toml", APP), ("src/lib.rs", src)]),
+        [
+            edge("Choice::Pick", "Self::Pick", variant),
+            edge("Choice::run", "Self::Pick", variant),
+        ]
+    );
+    for items in [
+        "impl Parser { #[cfg(test)] fn target() {} fn run() { Self::target(); } }",
+        "impl Parser { #[replace] fn target() {} fn run() { Self::target(); } }",
+        "impl Parser { fn target() {} } impl Parser { fn run() { Self::target(); } }",
+        "impl Parser { fn target() {} fn run() { Self::target(); } #[cfg(test)] fn target() {} }",
+    ] {
+        let src = format!("generate!(); struct Parser; {items}");
+        assert_eq!(
+            calls(&[("Cargo.toml", APP), ("src/lib.rs", &src)]),
+            [edge("Parser::run", "Self::target", None)],
+            "{items}"
+        );
+    }
+}

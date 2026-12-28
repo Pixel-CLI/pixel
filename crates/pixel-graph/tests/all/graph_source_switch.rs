@@ -946,3 +946,80 @@ add!();
     }
     assert_eq!(edited, SOURCE.replace("view", "render"));
 }
+
+#[test]
+fn self_function_paths_recover_after_a_guard_edit_without_renaming_the_alias() {
+    const SOURCE: &str = "pub mod util;
+use util::Extra;
+pub struct Parser;
+impl Parser {
+    fn target() {}
+    fn run() {
+        Self::target();
+        let local = Self::target;
+        local();
+    }
+}
+";
+    const COMPETITOR: &str = "macro_rules! add { () => {
+    pub trait Extra { fn target(); }
+    impl<T> Extra for T { fn target() {} }
+} }
+add!();
+";
+    let (_dir, root, db) = built(RustSource::Mvp);
+    let guarded = SOURCE.replace("fn target", "#[cfg(test)] fn target");
+    saves_store_what_a_full_build_stores(
+        &root,
+        &db,
+        &[
+            ("src/lib.rs", Some(SOURCE)),
+            ("src/util.rs", Some(COMPETITOR)),
+            ("src/lib.rs", Some(&guarded)),
+        ],
+    );
+    // Outside tests both sites can call the trait. No call should be
+    // retained from the previous, unconditional version of the impl.
+    let store = GraphStore::open(&db).unwrap();
+    let caller = id(&store, "src/lib.rs", "Parser::run");
+    assert!(
+        store
+            .edges_from(caller, Some(EdgeKind::Calls))
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        store
+            .edges_from(caller, Some(EdgeKind::References))
+            .unwrap()
+            .is_empty()
+    );
+    drop(store);
+    saves_store_what_a_full_build_stores(&root, &db, &[("src/lib.rs", Some(SOURCE))]);
+    let store = GraphStore::open(&db).unwrap();
+    let caller = id(&store, "src/lib.rs", "Parser::run");
+    let target = id(&store, "src/lib.rs", "Parser::target");
+    let mut calls = store.edges_from(caller, Some(EdgeKind::Calls)).unwrap();
+    calls.sort_by_key(|edge| edge.site_line);
+    assert_eq!(calls.len(), 2);
+    for (call, line) in calls.iter().zip([7, 9]) {
+        assert_eq!(call.dst_id, target);
+        assert_eq!(call.site_line, line);
+        assert_eq!(call.tier, Tier::Exact);
+    }
+    let refs = store
+        .edges_from(caller, Some(EdgeKind::References))
+        .unwrap();
+    assert_eq!(refs.len(), 1);
+    assert_eq!(refs[0].dst_id, target);
+    assert_eq!(refs[0].site_line, 8);
+    assert_eq!(refs[0].tier, Tier::Probable);
+    let sym = store.symbol_by_id(target).unwrap().unwrap();
+    let plan = pixel_graph::rename::plan(&store, &root, &sym, "renamed").unwrap();
+    assert_eq!(plan.files.len(), 1);
+    let mut edited = SOURCE.to_owned();
+    for edit in plan.files["src/lib.rs"].iter().rev() {
+        edited.replace_range(edit.start_byte..edit.end_byte, "renamed");
+    }
+    assert_eq!(edited, SOURCE.replace("target", "renamed"));
+}

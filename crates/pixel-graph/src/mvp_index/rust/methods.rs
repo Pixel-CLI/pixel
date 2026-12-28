@@ -1280,8 +1280,6 @@ impl Index<'_> {
 
     /// Rust Reference, "Method-call expressions": even a blanket impl
     /// cannot beat an inherent method at the very first receiver step.
-    /// Require the same impl block, so
-    /// its type arguments and bounds necessarily apply at the call site.
     /// No dereference or reborrow is safe here: a generated trait method
     /// could then take an earlier step.
     fn first_in_impl(&self, pos: Pos, receiver: &Receiver, name: &str) -> Option<Def> {
@@ -1291,6 +1289,19 @@ impl Index<'_> {
             Receiver::RefSelf => SelfKind::Ref,
             _ => return None,
         };
+        self.function_in_impl(pos, name, Some(first))
+    }
+
+    /// The same impl guarantees that its bounds and type arguments apply
+    /// at this site. A method needs the first receiver step. A value path
+    /// such as `Self::read` names the function directly (Rust Reference,
+    /// "Associated items") and can pass the receiver explicitly.
+    pub(super) fn function_in_impl(
+        &self,
+        pos: Pos,
+        name: &str,
+        first: Option<SelfKind>,
+    ) -> Option<Def> {
         let source = &self.files[pos.file];
         let scopes = &source.facts.scopes;
         let mut owner = pos.scope;
@@ -1316,11 +1327,12 @@ impl Index<'_> {
         };
         // The impl's guards necessarily apply to the caller too. An
         // additional guard on the method could leave only a trait method.
-        if self.self_kind(pos.file, target) != first
-            || !cfg::carried_by(
-                &self.assoc(pos.file, target).cfg,
-                &scopes[owner as usize].cfg,
-            )
+        let item = self.assoc(pos.file, target);
+        let AssocKind::Fn { receiver, .. } = item.kind else {
+            return None;
+        };
+        if first.is_some_and(|kind| receiver != kind)
+            || !cfg::carried_by(&item.cfg, &scopes[owner as usize].cfg)
         {
             return None;
         }
