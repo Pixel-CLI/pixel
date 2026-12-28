@@ -229,11 +229,11 @@
       </ol>
       {{/* The three tiers restate crates/pixel-graph/src/extract.rs: extract_inner gives the first eight languages of partials/languages.html their own walker and sends the last five to walk_generic ("coarse but better than absent"); any other file is in the text index only. */}}
       <p class="langs" data-reveal><span><strong>Code graph</strong> {{ delimit (first 8 $langs) ", " }}</span> <span><strong>Coarser graph</strong> {{ delimit (after 8 $langs) ", " }}</span> <span><strong>Text search</strong> every other file Git does not ignore</span></p>
-      {{/* Cold start: the first command on a large repository, from nothing. The figures are the "Cold start on a large repository" table of content/benchmarks.md (median of three runs, docs/bench/cold-index.md): change them there first. The track draws that median run at one cell per 0.2 s, 60 cells for 12 s: the text index's 2 s in bright green, the code graph and the rest in the dim green. One row: the value, one caption line with the median and its method link, the track under it. */}}
-      {{ $coldCells := 60 }}{{ $indexCells := 10 }}
+      {{/* docs/bench/cold-index.md gives the medians. The index takes 1.341 / 6.752 of the total, rounded to 12 of 60 cells. */}}
+      {{ $coldCells := 60 }}{{ $indexCells := 12 }}
       <figure class="coldstart" data-reveal data-coldstart>
-        <strong class="coldstart__value">12 s</strong>
-        <figcaption><span class="numbers__tag">Cold start</span> <b>18,782 files</b> of a private Rails app, from scratch: text index in 2&nbsp;s, code graph in about 10&nbsp;s, median of three runs. <a class="link" href="{{ $bench }}#cold-start-on-a-large-repository">Method</a></figcaption>
+        <strong class="coldstart__value">6.75 s</strong>
+        <figcaption><span class="numbers__tag">Cold start</span> <b>18,782 files</b> in a private Rails app. Median of three runs on Apple M5 Pro with Pixel 0.12.9, including 1.34&nbsp;s for the text index and 4.52&nbsp;s for the graph. <a class="link" href="{{ $bench }}#cold-start-on-a-large-repository">Method</a></figcaption>
         <span class="coldstart__track" aria-hidden="true">{{ range seq $coldCells }}<b class="{{ if le . $indexCells }}is-text{{ else }}is-graph{{ end }}"></b>{{ end }}</span>
       </figure>
       <p class="numbers__more"><a class="link" href="{{ "docs/" | relURL }}#jobs">See the workflow and Git examples</a> · <a class="link" href="{{ "classify/" | relURL }}">Optional classification</a></p>
@@ -681,7 +681,7 @@
 
 
     /* Cold start: once the figure is on screen, the value counts up to its
-       12 s while the track lights cell by cell, the text index's cells
+       measured duration while the track lights cell by cell, the text index's cells
        first. Same rules as the results panel: without JavaScript or with
        reduced motion the final state renders, and a figure below the fold
        stays final until the first scroll. */
@@ -695,7 +695,7 @@
       var to = +m[2], cells = fig.querySelectorAll('.coldstart__track b');
       var prime = function () {
         fig.classList.add('is-waiting');
-        el.textContent = m[1] + '0' + m[3];
+        el.textContent = m[1] + '0.00' + m[3];
       };
       var go = function () {
         var dur = 1800, t0 = null;
@@ -706,7 +706,7 @@
         var tick = function (now) {
           if (t0 === null) t0 = now;
           var p = Math.min(1, (now - t0) / dur);
-          el.textContent = m[1] + Math.round(to * p) + m[3];
+          el.textContent = m[1] + (to * p).toFixed(2) + m[3];
           if (p < 1) requestAnimationFrame(tick);
         };
         requestAnimationFrame(tick);

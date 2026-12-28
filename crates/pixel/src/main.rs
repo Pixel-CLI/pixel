@@ -494,7 +494,7 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Direct callers or callees of a symbol.
+    /// Callers or direct callees of a symbol. Ruby callers marked via may reach it through super.
     WhoCalls {
         uid_or_name: String,
         #[arg(default_value = ".")]
@@ -5226,7 +5226,7 @@ fn run_command(
             json,
         } => {
             let role_s = match role {
-                RoleArg::Callers => "callers",
+                RoleArg::Callers => pixel_proto::op::CALLERS_WITH_VIA,
                 RoleArg::Callees => "callees",
             };
             if workspace {
@@ -5267,12 +5267,17 @@ fn run_command(
                 for e in edges {
                     let tier = e.get("tier").and_then(Value::as_str).unwrap_or("?");
                     let line = e.get("site_line").and_then(Value::as_u64).unwrap_or(0);
+                    let via = e
+                        .get("via")
+                        .and_then(Value::as_str)
+                        .map_or_else(String::new, |wrapper| format!(" via {wrapper}"));
                     match e.get("symbol").filter(|s| !s.is_null()) {
-                        Some(s) => output
-                            .push_str(&format!("  [{tier}] line {line}  {}\n", symbol_line(s))),
-                        None => {
-                            output.push_str(&format!("  [{tier}] line {line}  <unknown symbol>\n"))
-                        }
+                        Some(s) => output.push_str(&format!(
+                            "  [{tier}{via}] line {line}  {}\n",
+                            symbol_line(s)
+                        )),
+                        None => output
+                            .push_str(&format!("  [{tier}{via}] line {line}  <unknown symbol>\n")),
                     }
                 }
                 if let Some(note) = d.get("callers_not_indexed").and_then(Value::as_str) {

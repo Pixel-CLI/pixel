@@ -75,15 +75,14 @@ live = false
 [[claim]]
 id = "benchmarks-cold-start-rails"
 doc = "website/content/benchmarks.md"
-anchor = "| Text index and code graph (59,609 symbols) | **12 s** |"
-version_text = "Apple M2, September 2026"
+anchor = "| Text index and code graph (93,697 symbols) | **6.75 s** |"
+version_text = "Pixel 0.12.9 on Apple M5 Pro"
 protocol = "docs/bench/cold-index.md"
-binary_version = "unknown"
-commit = ""
-measured = "2026-09"
+binary_version = "0.12.9"
+commit = "fc9992768c20407a26822aaf9cf305910b1e6422"
+measured = "2026-12-28"
 command = "XDG_CACHE_HOME=\"$(mktemp -d)\" pixel prepare-repo --no-daemon --metrics off --json (on a private 18,782-file Rails clone; see the protocol)"
 live = true
-tracking = "#1770"
 
 [[claim]]
 id = "vs-gitnexus"
