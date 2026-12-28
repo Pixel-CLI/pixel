@@ -6,6 +6,10 @@ Every rule below was written after a claim that was wrong while looking
 right. None of them is about being careful; each names a check that takes
 seconds and would have caught the case beside it.
 
+- **Verify fixture paths at the corpus commit.** A bulk rename in #926
+  changed frozen benchmark paths to `pixel-setup`. The old corpus still
+  uses `pixel-install`, so both tools lost credit for correct answers
+  (verified 2026-12).
 - **Read a run's identity before citing it.** `gh run view <id> --json
   headSha,displayTitle,event` — the job names are identical across pull
   requests, so a green run proves nothing until its head is yours. A run was
