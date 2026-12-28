@@ -1,17 +1,24 @@
 # Cold index of a large repository
 
-Measured 2026-09-27 on an Apple M2 (8 cores), macOS, on a private Rails
-application of 18,782 tracked files.
+On 2026-12-28, Pixel 0.12.9 (`fc999276`) prepared a private Rails
+application with 18,782 tracked files on an Apple M5 Pro running macOS
+27.3. The [aggregate receipt](receipts/benchmarks-cold-start-rails-0.12.9.json)
+identifies the tree by the SHA-256 digest of its Git tree ID (hexadecimal
+text without the trailing newline). It omits application names, source
+paths and repository access details.
+
+The September 2026 run used an Apple M2 and recorded neither a source
+revision nor a Pixel version. The file count matches, but the earlier
+tree cannot be verified. Treat this as a new baseline.
 
 ## What is measured
 
-The first Pixel command on a repository builds everything from nothing: the
-text index from the blobs of HEAD's tree, then the code graph. Each run below
-starts from a fresh local clone with no `.pixel/` and an empty shard cache
-(`XDG_CACHE_HOME` pointed at a new directory), so nothing is reused:
+Start each run in a separate clean local clone of the same revision,
+with an empty home and shard cache. Exclude cloning and checkout time.
+The operating system may cache file reads between runs.
 
 ```bash
-rm -rf .pixel
+test ! -e .pixel || exit 1
 XDG_CACHE_HOME="$(mktemp -d)" pixel prepare-repo --no-daemon --metrics off --json \
   | jq -c '{total: .timings.total_ms, index: .timings.index.base_ms, graph: .timings.graph.elapsed_ms, symbols: .graph.symbols}'
 ```
@@ -23,11 +30,12 @@ XDG_CACHE_HOME="$(mktemp -d)" pixel prepare-repo --no-daemon --metrics off --jso
 
 | Cold, from nothing | Run 1 | Run 2 | Run 3 | Median |
 | --- | --- | --- | --- | --- |
-| Text index | 2,013 ms | 2,097 ms | 1,676 ms | 2,013 ms |
-| Code graph | 10,684 ms | 9,403 ms | 9,526 ms | 9,526 ms |
-| Whole command | 13,386 ms | 12,021 ms | 11,765 ms | 12,021 ms |
+| Text index | 1,341 ms | 1,340 ms | 1,396 ms | 1,341 ms |
+| Code graph | 4,903 ms | 4,515 ms | 4,135 ms | 4,515 ms |
+| Whole command | 7,121 ms | 6,752 ms | 6,747 ms | 6,752 ms |
 
-The graph holds 59,609 symbols on every run.
+The graph held 93,697 symbols on every run. Total time includes work
+outside the two phases. Each row has its own median.
 
 ## Weekly CI tripwire
 
