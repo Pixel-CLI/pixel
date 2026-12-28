@@ -385,6 +385,16 @@ fn mise_latest_alias(path: &Path) -> Option<PathBuf> {
     Some(alias)
 }
 
+/// A failed sync must leave the last working settings or shell profile in place.
+fn publish_synced(file: &fs::File, tmp: &Path, target: &Path) -> io::Result<()> {
+    file.sync_all()?;
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the staged file was synced above"
+    )]
+    fs::rename(tmp, target)
+}
+
 /// Replace `path` with `content` in one step: the bytes already there are
 /// backed up first, the new bytes go to a sibling temp file, and that file is
 /// synced before being renamed over the target. A crash mid-write leaves
@@ -409,8 +419,7 @@ pub(crate) fn write_atomically(path: &Path, content: &str) -> Result<()> {
     if let Ok(metadata) = fs::metadata(target) {
         file.set_permissions(metadata.permissions())?;
     }
-    file.sync_all()?;
-    fs::rename(&tmp, target)?;
+    publish_synced(&file, &tmp, target)?;
     Ok(())
 }
 
@@ -588,8 +597,7 @@ pub(crate) fn write_settings(
     if let Ok(meta) = fs::metadata(target) {
         fs::set_permissions(&tmp, meta.permissions())?;
     }
-    file.sync_all()?;
-    fs::rename(&tmp, target)?;
+    publish_synced(&file, &tmp, target)?;
     Ok(backup_path)
 }
 
@@ -840,6 +848,27 @@ mod shell_resolution_tests;
 
 #[cfg(test)]
 mod settings_write_tests {
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_sync_must_not_replace_the_working_settings() {
+        use std::fs;
+        use std::os::fd::OwnedFd;
+        use std::os::unix::net::UnixStream;
+
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("settings.json");
+        let staged = dir.path().join("settings.tmp");
+        fs::write(&target, "working").unwrap();
+        fs::write(&staged, "candidate").unwrap();
+        // A socket makes sync_all fail deterministically. Keep both paths
+        // valid so that a premature rename would actually succeed.
+        let (socket, _peer) = UnixStream::pair().unwrap();
+        let file = fs::File::from(OwnedFd::from(socket));
+        assert!(super::publish_synced(&file, &staged, &target).is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"working");
+        assert_eq!(fs::read(&staged).unwrap(), b"candidate");
+    }
 
     /// A settings path that is a symlink into a dotfiles manager must stay a
     /// symlink: the write updates the managed target, never replaces the link

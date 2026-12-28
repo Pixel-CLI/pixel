@@ -264,6 +264,7 @@ fn save(home: &Path, receipt: &Receipt) -> Result<()> {
         .mode(0o600)
         .open(&temporary)?;
     file.write_all(&bytes)?;
+    #[expect(clippy::disallowed_methods, reason = "publishes the uninstall receipt")]
     fs::rename(temporary, path)?;
     Ok(())
 }
@@ -371,6 +372,10 @@ pub(crate) fn remove(
                     .open(&temporary)?;
                 output.write_all(bytes)?;
                 fs::set_permissions(&temporary, fs::Permissions::from_mode(*mode))?;
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "restores a saved original during uninstall"
+                )]
                 fs::rename(temporary, target)?;
             } else {
                 fs::remove_file(file)?;

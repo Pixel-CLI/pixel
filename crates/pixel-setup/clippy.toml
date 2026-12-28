@@ -1,0 +1,6 @@
+# SPDX-FileCopyrightText: The Pixel contributors
+# SPDX-License-Identifier: MIT
+
+disallowed-methods = [
+    { path = "std::fs::rename", reason = "Publish settings and shell profiles through install::publish_synced so a sync failure preserves the previous file" },
+]

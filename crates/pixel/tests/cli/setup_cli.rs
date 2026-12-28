@@ -23,8 +23,9 @@ use std::fs;
 use std::path::Path;
 use std::process::Output;
 
-fn run(home: &Path, cwd: &Path, args: &[&str]) -> Output {
-    pixel_command()
+fn setup_command(home: &Path, cwd: &Path) -> std::process::Command {
+    let mut command = pixel_command();
+    command
         .env("HOME", home)
         // Every variable that moves an agent's configuration directory points
         // at the scratch home or is gone: a developer's own would send the
@@ -33,10 +34,12 @@ fn run(home: &Path, cwd: &Path, args: &[&str]) -> Output {
         .env_remove("PI_CODING_AGENT_DIR")
         .env_remove("XDG_CONFIG_HOME")
         .env_remove("PIXEL_METRICS")
-        .current_dir(cwd)
-        .args(args)
-        .output()
-        .unwrap()
+        .current_dir(cwd);
+    command
+}
+
+fn run(home: &Path, cwd: &Path, args: &[&str]) -> Output {
+    setup_command(home, cwd).args(args).output().unwrap()
 }
 
 fn stdout_of(out: &Output) -> String {
@@ -63,6 +66,35 @@ fn print_prints_the_pixel_skill_and_writes_nothing() {
         "--print is a render, not a run"
     );
     assert!(!home.join(".pixel").exists(), "--print creates no config");
+}
+
+#[test]
+fn installed_hooks_should_follow_the_path_symlink_across_upgrades() {
+    let home = Scratch::for_test("setup", "stable-home");
+    let repo = Scratch::for_test("setup", "stable-repo");
+    let bin = home.join("bin");
+    fs::create_dir(&bin).unwrap();
+    let link = bin.join("pixel");
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_pixel"), &link).unwrap();
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let paths = std::iter::once(bin).chain(std::env::split_paths(&path));
+    let out = setup_command(&home, &repo)
+        .env("PATH", std::env::join_paths(paths).unwrap())
+        .args(["setup", "--agent", "claude", "--yes", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let settings: serde_json::Value =
+        serde_json::from_slice(&fs::read(home.join(".claude/settings.json")).unwrap()).unwrap();
+    let command = &settings["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"];
+    let quoted = format!("'{}'", link.to_string_lossy().replace('\'', "'\\''"));
+    assert!(
+        command
+            .as_str()
+            .unwrap()
+            .starts_with(&format!("{quoted} run-hook ")),
+        "{command}"
+    );
 }
 
 #[test]

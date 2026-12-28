@@ -213,6 +213,10 @@ fn rename_as_backup(dir: &Path) -> Result<()> {
         .file_name()
         .map_or_else(|| "dir".into(), |n| n.to_string_lossy().into_owned());
     let root = dir.parent().and_then(Path::parent).unwrap_or(dir);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "moves an existing directory to a backup"
+    )]
     fs::rename(dir, root.join(format!("{name}.pixel-bak.{nanos}-0")))?;
     Ok(())
 }
