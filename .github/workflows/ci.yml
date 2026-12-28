@@ -199,7 +199,9 @@ jobs:
             printf 'cargo=true\nrust-source=true\nscripts=true\ninstaller=true\ndeps=true\n' >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          git diff --name-only "origin/$BASE_REF...HEAD" > changed.txt
+          # A rename can remove a build input even when its destination
+          # matches no filter. Classify both the deletion and the addition.
+          git diff --no-renames --name-only "origin/$BASE_REF...HEAD" > changed.txt
 
           # Everything that compiles Rust or that a compiled test asserts
           # on: crates, the workspace manifest and cargo config, the files
@@ -235,6 +237,7 @@ jobs:
           # The model-pin script sets the bytes the Ranking lane embeds with.
           cat > rust-source.re <<'EOF'
           ^crates/.*\.rs$
+          (^|/)\.?clippy\.toml$
           ^scripts/ci/fetch-embedding-model\.sh$
           ^probes/
           ^crates/.*/Cargo\.(toml|lock)$
@@ -271,7 +274,7 @@ jobs:
           ^Cargo\.lock$
           ^deny\.toml$
           ^osv-scanner\.toml$
-          ^scripts/check-advisory-ignores\.py$
+          ^scripts/ci/check-advisory-ignores\.py$
           EOF
 
           # This smoke runs the branch installer against the latest published
