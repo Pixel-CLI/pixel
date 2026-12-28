@@ -162,7 +162,7 @@ use crate::mvp_index::codec;
 use crate::mvp_index::lang::{Extraction, Rules, World};
 
 /// Bumped by any change to the grammar or these rules.
-pub const VERSION: u32 = 21;
+pub const VERSION: u32 = 22;
 
 pub struct Rust;
 
@@ -279,8 +279,8 @@ pub enum Receiver {
     MutSelf,
     /// A direct method call on the shorthand receiver `&self`.
     RefSelf,
-    /// A named field directly on an ordinary self receiver.
-    SelfField(String),
+    /// Named fields in access order, starting at an ordinary self receiver.
+    SelfField(Vec<String>),
     /// A local or parameter whose binding states its type.
     Type(TypeRef),
     /// `T::f(…)`, as the receiver or the value of the local's `let`: the
@@ -830,7 +830,7 @@ impl Receiver {
             Receiver::SelfValue => vec!["self".to_owned()],
             Receiver::RefSelf => vec!["ref_self".to_owned()],
             Receiver::MutSelf => vec!["mut_self".to_owned()],
-            Receiver::SelfField(name) => vec!["field".to_owned(), name.clone()],
+            Receiver::SelfField(path) => vec!["field".to_owned(), join(path)],
             Receiver::Type(ty) => vec!["type".to_owned(), ty.encode()],
             Receiver::Ctor {
                 scope,
@@ -864,7 +864,7 @@ impl Receiver {
             "self" => Receiver::SelfValue,
             "ref_self" => Receiver::RefSelf,
             "mut_self" => Receiver::MutSelf,
-            "field" => Receiver::SelfField(field(1)?.to_owned()),
+            "field" => Receiver::SelfField(split(field(1)?)),
             "type" => Receiver::Type(TypeRef::decode(field(1)?)?),
             "ctor" => Receiver::Ctor {
                 scope: number(field(1)?)?,

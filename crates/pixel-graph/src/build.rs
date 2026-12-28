@@ -258,7 +258,8 @@ pub const EXTRACTOR_VERSION_KEY: &str = "extractor_version";
 /// 71: preserve declared Rust field types for method lookup on self.field (#1349).
 /// 72: follow explicit module declarations in a manifestless Rust index (#1349).
 /// 73: label probable Rust callers by the crate root that selects the target (#1349).
-pub const EXTRACTOR_VERSION: &str = "73";
+/// 74: retain ordered Rust self field paths for nested method receivers (#1349).
+pub const EXTRACTOR_VERSION: &str = "74";
 
 /// A full build alone chooses the Rust resolver. The unavailable marker
 /// cannot distinguish a missing Cargo.toml from a failed index refresh

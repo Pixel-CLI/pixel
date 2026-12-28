@@ -2198,6 +2198,86 @@ impl Jar {
 }
 
 #[test]
+fn nested_fields_follow_each_declarations_imports_across_incremental_updates() {
+    const LIB: &str = "pub mod storage; pub mod settings;
+pub struct Jar;
+impl Jar { pub fn size(&self) -> u8 { 11 } }
+pub struct Shelf<'a> { pub config: &'a settings::Config }
+impl Shelf<'_> {
+    pub fn read(&self) -> u8 { self.config.jar.size() }
+}
+";
+    const SETTINGS: &str = "use crate::storage::Jar;
+pub struct Config { pub jar: Jar }";
+    const STORAGE: &str = "pub struct Jar;
+impl Jar { pub fn size(&self) -> u8 { 22 } }";
+    let (_dir, root, db) = built(RustSource::Mvp);
+    let lib = "src/lib.rs";
+    let settings = "src/settings.rs";
+    let storage = "src/storage.rs";
+    fs::write(root.join(lib), LIB).unwrap();
+    fs::write(root.join(settings), SETTINGS).unwrap();
+    fs::write(root.join(storage), STORAGE).unwrap();
+    build_graph_from(&root, &db, RustSource::Mvp).unwrap();
+    let check = |expected| {
+        let store = GraphStore::open(&db).unwrap();
+        let caller = id(&store, lib, "Shelf::read");
+        for file in [storage, lib] {
+            let jar = store
+                .symbol_by_id(id(&store, file, "Jar::size"))
+                .unwrap()
+                .unwrap();
+            let hits = store.edges_to(jar.id, Some(EdgeKind::Calls)).unwrap();
+            let plan = pixel_graph::rename::plan(&store, &root, &jar, "capacity").unwrap();
+            let edits = plan
+                .files
+                .get(lib)
+                .into_iter()
+                .flatten()
+                .filter(|e| e.line == 6)
+                .count();
+            if expected == Some(file) {
+                assert_eq!(hits.len(), 1, "{file}");
+                assert_eq!(
+                    (hits[0].src_id, hits[0].site_line, hits[0].tier),
+                    (caller, 6, Tier::Exact)
+                );
+                assert_eq!(edits, 1);
+            } else {
+                assert!(hits.is_empty(), "{file}");
+                assert_eq!(edits, 0);
+            }
+        }
+    };
+    check(Some(storage));
+    let change = |file, content: &str, expected| {
+        fs::write(root.join(file), content).unwrap();
+        update_file(&root, &db, file).unwrap();
+        check(expected);
+    };
+    change(
+        settings,
+        &SETTINGS.replace("storage::Jar", "Jar"),
+        Some(lib),
+    );
+    change(
+        settings,
+        &SETTINGS.replace("pub jar:", "#[cfg(one)] pub jar:"),
+        None,
+    );
+    change(settings, SETTINGS, Some(storage));
+    change(storage, &STORAGE.replace("pub fn size", "fn size"), None);
+    change(storage, STORAGE, Some(storage));
+    change(
+        lib,
+        &LIB.replace("&'a settings::Config", "&'a Box<settings::Config>"),
+        None,
+    );
+    change(lib, &LIB.replace("self.config.jar.size()", "0"), None);
+    change(lib, LIB, Some(storage));
+}
+
+#[test]
 fn rust_field_lookup_uses_the_declaration_scope_and_rechecks_edits_to_other_files() {
     const LIB: &str = "pub mod paths; pub mod store;
 use paths::Jar;

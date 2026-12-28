@@ -992,6 +992,11 @@ envelope talks to the daemon socket directly.
   root path with each hint. For each target and caller line, `who-calls`
   reports one probable result with a matching up-to-date root, for
   example `via: crate root src/main.rs`. These hints never enter rename.
+  Rust rule version 22 and graph extractor 74 extend field lookup to
+  `self.config.jar.size()` and other chains of named fields. Each step
+  resolves the next type in its declaring module. An unknown field,
+  intermediate smart pointer or non-field operation ends the lookup.
+  Above 32 fields the receiver is unknown.
   The graph still uses its fallback when there is no `Cargo.toml` at
   the root, the root is not the top level of a Git worktree, or Git
   tracks `.pixel/`. It keeps this resolver's Rust edges
