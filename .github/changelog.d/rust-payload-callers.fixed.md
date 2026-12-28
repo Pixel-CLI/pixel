@@ -1,0 +1,1 @@
+**graph:** Rust `who-calls` now shows probable callers that use a value inside a container or returned through a type alias. The result names the source and the inferred type. Rename ignores these suggestions.

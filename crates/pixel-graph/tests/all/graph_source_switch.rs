@@ -3406,3 +3406,68 @@ fn loose_workspace_calls_keep_their_entry_witness_out_of_rename() {
     update_file(&root, &db, main).unwrap();
     check(true);
 }
+
+#[test]
+fn rust_payload_callers_need_the_declared_container_and_the_right_binding() {
+    const LIB: &str = "mod work;
+use work::*;
+fn run(source: &Source) {
+    if let Some(entry) = source.pending.as_ref() { entry.resume(); }
+    for entry in source.queue() { entry.resume(); }
+    source.current.borrow_mut().resume();
+    source.queue().iter().any(|entry| entry.resume());
+    source.response().resume();
+    if let Some(entry) = source.pending { let entry = unknown(); entry.resume(); }
+    source.queue().iter().map(convert).any(|entry| entry.resume());
+    source.queue().iter().enumerate().any(|(entry, _)| entry.resume());
+    source.pending.map(convert).unwrap().resume();
+}
+";
+    const WORK: &str = "pub struct Task;
+impl Task { pub fn resume(&self) -> bool { true } }
+pub struct Other;
+pub type Response = Task;
+pub struct Source { pub pending: Option<Task>, pub current: RefCell<Task> }
+impl Source {
+    pub fn queue(&self) -> Vec<Task> { todo!() }
+    pub fn response(&self) -> Response { todo!() }
+}
+";
+    let (_dir, root, db) = built(RustSource::Mvp);
+    let work = "src/work.rs";
+    fs::write(root.join("src/lib.rs"), LIB).unwrap();
+    fs::write(root.join(work), WORK).unwrap();
+    build_graph_from(&root, &db, RustSource::Mvp).unwrap();
+    let check = |expected: &[u32]| {
+        let store = GraphStore::open(&db).unwrap();
+        let target = store
+            .symbol_by_id(id(&store, work, "Task::resume"))
+            .unwrap()
+            .unwrap();
+        let mut lines = Vec::new();
+        for (edge, label) in
+            pixel_graph::mvp_adapter::rust_via::indirect_callers(&root, &store, &target).unwrap()
+        {
+            assert_eq!((edge.tier, edge.site_byte), (Tier::Probable, None));
+            assert!(label.contains("Task"), "{label}");
+            lines.push(edge.site_line);
+        }
+        lines.sort_unstable();
+        assert_eq!(lines, expected);
+        assert!(
+            store
+                .edges_to(target.id, Some(EdgeKind::Calls))
+                .unwrap()
+                .is_empty()
+        );
+    };
+    check(&[4, 5, 6, 7, 8]);
+    // The calling file is unchanged. An incompatible declaration alone
+    // must retire the suggestion even if the method name is still unique.
+    let changed = WORK
+        .replace("<Task>", "<Other>")
+        .replace("= Task;", "= Other;");
+    fs::write(root.join(work), changed).unwrap();
+    update_file(&root, &db, work).unwrap();
+    check(&[]);
+}

@@ -701,6 +701,12 @@ impl<'a> Walker<'a> {
         let Some(outer) = layer.path.last() else {
             return;
         };
+        let prefix = if method { "." } else { "" };
+        if let Some(output) =
+            bindings::payload::declared(self.src, ty, &generics, &format!("{prefix}{name}()"))
+        {
+            self.facts.outputs.push(output);
+        }
         // A shared reference may also lead to a method of a local trait
         // implemented on an external type. Keep it separate so a competing
         // accessor cannot invalidate an existing named-result hint.
@@ -724,7 +730,6 @@ impl<'a> Walker<'a> {
         {
             return;
         }
-        let prefix = if method { "." } else { "" };
         let mut key = format!("{prefix}{name}()");
         let output = if matches!(outer.as_str(), "Result" | "Option") {
             let Some(inner) =
@@ -961,7 +966,7 @@ impl<'a> Walker<'a> {
     /// Rust Reference, "Field access expressions" and "Attribute macros".
     /// A top-level struct has no enclosing item that can rewrite it.
     /// A derive may add items but cannot replace the input struct.
-    fn declared_fields(&self, node: Node) -> Vec<(String, TypeRef)> {
+    fn declared_fields(&mut self, node: Node) -> Vec<(String, TypeRef)> {
         let Some(body) = node.child_by_field_name("body") else {
             return Vec::new();
         };
@@ -983,7 +988,13 @@ impl<'a> Walker<'a> {
             .filter(|f| f.kind() == "field_declaration" && attribute_items(*f).is_empty())
             .filter_map(|f| {
                 let name = self.field(f, "name")?;
-                let layers = types::layers(self.src, f.child_by_field_name("type")?, &generics);
+                let ty = f.child_by_field_name("type")?;
+                if let Some(output) =
+                    bindings::payload::declared(self.src, ty, &generics, &format!(".{name}"))
+                {
+                    self.facts.outputs.push(output);
+                }
+                let layers = types::layers(self.src, ty, &generics);
                 (!layers.is_empty()).then_some((name, TypeRef { scope: 0, layers }))
             })
             .collect()
@@ -1489,6 +1500,12 @@ impl<'a> Walker<'a> {
                     line(field),
                     format!("{shown}.{name}"),
                     Form::Method {
+                        payload: value
+                            .filter(|_| {
+                                matches!(receiver, Receiver::Unknown | Receiver::Ctor { .. })
+                            })
+                            .and_then(|v| bindings::payload::witness(self, v))
+                            .unwrap_or_default(),
                         producer,
                         local,
                         name,
