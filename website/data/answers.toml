@@ -61,32 +61,24 @@ checked = 2026-09-30
 
 [[answer]]
 slug = "mcp-or-cli-context-cost"
-gist = "an MCP server costs its tool schemas on every turn, a CLI the prompt that teaches it; the size decides, not the protocol."
-short = '''An MCP server puts its tool schemas into the context of every turn; a CLI puts in the prompt that teaches the agent its commands. Measured on one machine, GitNexus's MCP tools cost about 19,700 tokens per turn and Pixel's CLI prompt, as 0.4.0 installed it, about 4,160, 4.7× less. The protocol is not the lever, the size is: semble's and stacklit's MCP servers cost less than that prompt.'''
-bench = ["against-gitnexus", "where-a-specialist-wins"]
-limits = '''Pixel is the lighter one only against GitNexus: semble costs about 980 tokens per turn and stacklit about 420, both less than Pixel. Pixel's figure is the prompt of release 0.4.0; later releases ship a skill instead, and that cost was not re-measured. None of these figures counts what an answer costs once the agent asks. A user can switch off individual MCP tools, which shrinks a server's share.'''
+gist = "inspect the tool definitions, guidance and source excerpts the host actually sends."
+short = "Check what your agent received for the same question with the tool enabled and disabled. A server may supply schemas, a CLI integration may load a skill, and either can add source excerpts. The host and the question determine the total."
+bench = ["context-per-turn"]
+limits = "An installed file can stay on disk. A short skill description can also lead to a much longer brief. The size of either file alone cannot predict a session bill."
 related = ["vs/gitnexus/", "vs/semble/"]
-checked = 2026-09-25
+checked = 2026-12-28
 
   [[answer.row]]
-  label = "GitNexus, MCP tool schemas and its <code>CLAUDE.md</code> block"
-  value = "~19,700&nbsp;tok"
+  label = "Before a tool call"
+  value = "Loaded schemas, instructions and hook output"
 
   [[answer.row]]
-  label = "Pixel 0.4.0, the agent prompt it installed"
-  value = "~4,160&nbsp;tok"
+  label = "After a tool call"
+  value = "Returned text and any follow-up reads"
 
   [[answer.row]]
-  label = "semble, MCP"
-  value = "~980&nbsp;tok"
-
-  [[answer.row]]
-  label = "stacklit, MCP"
-  value = "~420&nbsp;tok"
-
-  [[answer.row]]
-  label = "semble and Pixel together"
-  value = "~5,100&nbsp;tok"
+  label = "At the end of the session"
+  value = "Provider usage, including cache reads and writes"
 
 [[answer]]
 slug = "reduce-claude-code-tokens"

@@ -1,19 +1,15 @@
 ---
 title: "MCP server or CLI: what does an agent tool cost per turn?"
-description: "What an MCP server and a command-line tool each put into a coding agent's context on every turn, measured on GitNexus, Pixel, semble and stacklit."
+description: "Check what an agent loads from MCP schemas, CLI skills and prompt hooks, then compare usage on the same task."
 answer: "mcp-or-cli-context-cost"
 ---
 
-<!-- Figures: data/answers.toml. Every number here must be in the /benchmarks/ sections the entry names; the build fails otherwise. -->
+## What reaches the model
 
-## Two ways to pay before the first answer
+An MCP server can describe each tool with a name, purpose and argument schema. The host can load those definitions up front or defer them. A CLI integration can load guidance from a skill. Pixel can also send a brief with source excerpts when you submit a question.
 
-An MCP server announces its tools to the agent with a schema per tool: a name, a description and the shape of every argument. The agent carries those schemas in its context on every turn, whether it calls the tool or not. A command-line tool has no schema; the agent needs a prompt instead, the text that tells it which command answers which question, and that prompt is carried on every turn too.
+## Compare the same task
 
-Either way the cost is fixed and paid before anything is asked, so it is worth measuring on its own, apart from what each answer costs.
+Use fresh sessions on the same revision with the same model, effort and question. Change only the integration. Inspect the initial context and hook output where the host exposes them. Then compare tool results, follow-up reads and the accuracy of the answers.
 
-## What the measurement shows
-
-GitNexus serves its graph as MCP tools and adds a block to `CLAUDE.md`; Pixel is a CLI, and the figure is the agent prompt that Pixel 0.4.0 installed in each session. Later releases ship that guidance as a `pixel` skill instead, and its per-turn cost was not re-measured. The first costs several times the second. But semble and stacklit, both MCP servers with a handful of small tools, cost less than Pixel's prompt: the number of tools and the length of what each one says decide the bill, not the protocol that carries them.
-
-So the question to ask of any agent tool is how many tokens it keeps in the context, and what it returns for them.
+For Pixel, run `pixel brief` with the question to preview possible evidence. Check the actual session to see what arrived. Use the provider's usage record for billing and keep cached input separate. If the host hides an input, report it as unknown.

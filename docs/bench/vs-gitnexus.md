@@ -160,26 +160,20 @@ but latency.
 
 ## Context tax
 
-What each tool costs in the model's context window on **every turn**, before it
-has answered anything. Measured from the live MCP handshake (`tools/list`) and
-from the installed files; token figures are bytes/4, pixel's own accounting
-convention.
+On 2026-12-28, Pixel 0.12.9 (`fc999276`) installed a skill in an empty
+Codex home. The old prompt used for the September comparison is absent.
 
-| | Always-on bytes | ≈ tokens |
-|---|---|---|
-| GitNexus: 17 MCP tool schemas | 75 202 | ~18 800 |
-| GitNexus: injected `CLAUDE.md` block | 3 727 | ~930 |
-| **GitNexus total** | **78 929** | **~19 700** |
-| pixel: installed agent prompt | 16 631 | ~4 160 |
-| **pixel total** | **16 631** | **~4 160** |
+```sh
+home=$(mktemp -d)
+HOME="$home" XDG_CACHE_HOME="$home/cache" pixel setup --agent codex --yes --json
+test -s "$home/.codex/skills/pixel/SKILL.md"
+test ! -e "$home/.local/share/pixel/agent-prompt.md"
+```
 
-pixel's permanent context cost is **4.7× smaller**. The largest single GitNexus
-schema, `impact`, is 21 946 bytes on its own — more than pixel's entire doctrine.
-
-Caveats that belong with this number: a user can disable individual MCP tools;
-GitNexus also writes six skill files (45 679 bytes total) whose *descriptions*
-are always-on for both tools' skill systems; and neither figure includes the
-tokens an actual answer costs (measured in the impact table above).
+The previous estimate divided the size of the Pixel 0.4.0 prompt and
+GitNexus schema and instruction files by four. We retired that comparison.
+A host may load skills and schemas on demand. A brief also varies with the
+question. Measuring a session requires observing what reached the model.
 
 ## Index build and footprint — pixel's own repo only
 

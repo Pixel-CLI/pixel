@@ -18,7 +18,7 @@ Same house rule as the rest of `docs/bench/`: losses in the same voice as wins.
 (r@1 0.87, against WarpGrep 0.69 and semble 0.64) and answers in 0.7 s on average against
 semble's 1.6 s and WarpGrep's 6.8 s. semble still leads the top-10 list
 (r@10 1.00 against 0.96: one TypeScript and one Ruby file it finds and pixel does
-not) and costs about a quarter of pixel's context per turn. The queries are the
+not). The queries are the
 code's own doc comments, which favours a tool that keeps a comment and its
 symbol in one chunk, as pixel 0.6.0 does (see the caveat under the table).
 stacklit still produces a far cheaper orientation map than `pixel list-areas`:
@@ -42,31 +42,9 @@ only its search is. Scoring either on the other's ground would measure nothing.
 
 ## Context tax — what each costs before answering anything
 
-Measured by driving a real stdio MCP handshake and serialising the `tools/list`
-result ([`mcp-schema-size.py`](../../scripts/bench/bench-vs/mcp-schema-size.py)), plus
-the installed/injected files. Tokens are bytes/4.
-
-| Tool | MCP tools | Schema bytes | Injected always-on | ≈ total tokens |
-|---|---|---|---|---|
-| GitNexus | 17 | 75 202 | 3 727 (`CLAUDE.md` block) | **~19 700** |
-| pixel | — (CLI) | — | 16 631 (agent prompt) | **~4 160** |
-| semble | 2 | 3 928 | sub-agent file, description only | **~980** |
-| stacklit | 7 | 1 687 | derived map, see below | **~420** + map |
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="charts/context-tax-dark.svg">
-  <img alt="Always-on context cost across the four tools." src="charts/context-tax-light.svg">
-</picture>
-
-**This is a loss for pixel and it invalidates a claim.** Against GitNexus,
-pixel's 4.7× lighter context is a real advantage; against semble and stacklit it
-is 4× and 10× *heavier*. Any statement that pixel is "the light one" is only
-true relative to GitNexus, and the user-facing page says so.
-
-The shape of the cost differs and matters: semble's and stacklit's budgets are
-MCP tool schemas, which a user can drop by unregistering the server. pixel's is
-doctrine text, which is what makes its CLI usable without any schemas at all.
-Neither figure includes what an answer costs — measured below.
+The September estimate has been retired. It treated the installed Pixel
+prompt and the output of MCP `tools/list` as fixed input on every turn.
+[The current setup](vs-gitnexus.md#context-tax) no longer supports that assumption.
 
 ## Natural-language retrieval — pixel 0.6.0, four arms, 45 queries
 

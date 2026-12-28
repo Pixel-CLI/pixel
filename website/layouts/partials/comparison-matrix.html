@@ -3,7 +3,7 @@
       {{ $cols := where $alts "matrix" true }}
       {{ $pixel := hugo.Data.alternatives.pixel }}
       {{/* A figure row: the first matrix tool's row carrying that `matrix` key gives Pixel's cell; a tool without the row was not measured on it. */}}
-      {{ $figures := slice "callers" "context" }}
+      {{ $figures := slice "callers" }}
       {{ $traits := slice (dict "key" "how" "label" "How it answers") (dict "key" "needs" "label" "What it needs") (dict "key" "reach" "label" "How the agent reaches it") (dict "key" "history" "label" "Git history") (dict "key" "licence" "label" "Licence") }}
       <div class="mx">
         <div class="mx__scroll" tabindex="0" role="region" aria-labelledby="alternatives">

@@ -107,7 +107,7 @@ touched (Hugo 0.166; a plain `hugo` build is right).
   Context, graphify) are the columns of the Alternatives matrix, beside
   Pixel's own `[pixel.traits]`: each fills the same `traits` (how, needs,
   reach, history, licence), or the build fails, and a row with
-  `matrix = "callers"` or `"context"` puts its figure in the matrix, where a
+  `matrix = "callers"` puts its figure in the matrix, where a
   tool without one shows how it was compared instead. A phone scrolls the
   matrix sideways under its pinned criterion column. A tool marked `home`
   gets an "Other ways to spend fewer tokens" card under it; none is marked
