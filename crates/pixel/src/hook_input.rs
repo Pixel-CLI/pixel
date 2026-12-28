@@ -192,7 +192,10 @@ mod tests {
         drop(writer);
         // Rejecting after draining the host's whole payload would still
         // return None, but could allocate without bound before answering.
-        assert_eq!(read_within(reader.try_clone().unwrap(), 4, STDIN_WAIT), None);
+        assert_eq!(
+            read_within(reader.try_clone().unwrap(), 4, STDIN_WAIT),
+            None
+        );
         let mut tail = Vec::new();
         reader.read_to_end(&mut tail).unwrap();
         assert_eq!(tail, b"unread");
