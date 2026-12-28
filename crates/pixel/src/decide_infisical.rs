@@ -216,6 +216,7 @@ fn encode(component: &str) -> String {
 mod tests {
     use super::*;
     use crate::decide_remote::Preset;
+    use crate::test_http::http_once;
     use serde_json::json;
     use std::collections::BTreeMap;
     use std::sync::{Arc, Mutex};
@@ -472,52 +473,22 @@ mod tests {
         assert!(error.contains("PIXEL_INFISICAL_PROJECT_ID"), "{error}");
     }
 
-    /// One loopback response server with a deadline, so a missing
-    /// connection fails the assertion instead of hanging.
-    fn http_once(status: &str, reply: String) -> (String, std::thread::JoinHandle<()>) {
-        use std::io::{Read, Write};
-
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
-        let status = status.to_string();
-        let server = std::thread::spawn(move || {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-            while std::time::Instant::now() < deadline {
-                let Ok((mut stream, _)) = listener.accept() else {
-                    std::thread::sleep(std::time::Duration::from_millis(10));
-                    continue;
-                };
-                // macOS hands the accepted socket the listener's O_NONBLOCK (Linux
-                // does not): without this the read below can fail with WouldBlock.
-                stream.set_nonblocking(false).unwrap();
-                stream
-                    .set_read_timeout(Some(std::time::Duration::from_secs(5)))
-                    .unwrap();
-                let mut request = [0; 1024];
-                let _received = stream.read(&mut request).unwrap();
-                write!(
-                    stream,
-                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
-                    reply.len()
-                )
-                .unwrap();
-                return;
-            }
-        });
-        (base, server)
-    }
-
     #[test]
     fn http_get_returns_the_body_and_maps_statuses_for_the_seam() {
         let (base, server) = http_once("200 OK", r#"{"secret":{"secretValue":"v"}}"#.to_string());
         let body = http_get(&format!("{base}/api/v4/secrets/TYPESAFE_API_KEY"), "st-t").unwrap();
         assert_eq!(body, r#"{"secret":{"secretValue":"v"}}"#);
-        server.join().unwrap();
+        let request = server.join().unwrap().expect("HTTP test server failed");
+        assert!(request.starts_with("GET /api/v4/secrets/TYPESAFE_API_KEY HTTP/1.1\r\n"));
+        assert!(
+            request
+                .to_ascii_lowercase()
+                .contains("\r\nauthorization: bearer st-t\r\n")
+        );
 
         let (base, server) = http_once("404 Not Found", "{}".to_string());
         let error = http_get(&format!("{base}/api/v4/secrets/NOPE"), "st-t").unwrap_err();
         assert_eq!(error, HttpError::Status(404));
-        server.join().unwrap();
+        server.join().unwrap().expect("HTTP test server failed");
     }
 }
