@@ -111,7 +111,7 @@ pub(super) fn callers(
     Ok(hits)
 }
 
-fn function<'a>(src: &[u8], root: Node<'a>, sym: &SymbolRow) -> Option<Node<'a>> {
+pub(super) fn function<'a>(src: &[u8], root: Node<'a>, sym: &SymbolRow) -> Option<Node<'a>> {
     let mut pending = vec![root];
     let mut found = None;
     while let Some(node) = pending.pop() {
@@ -200,7 +200,14 @@ fn in_scope(scope: Node, caller: Node, method: bool) -> bool {
     }
 }
 
-fn shared(src: &[u8], scope: Node, caller: Node, name: &str, site: u32, method: bool) -> bool {
+pub(super) fn shared(
+    src: &[u8],
+    scope: Node,
+    caller: Node,
+    name: &str,
+    site: u32,
+    method: bool,
+) -> bool {
     let Some(body) = caller.child_by_field_name("body") else {
         return false;
     };

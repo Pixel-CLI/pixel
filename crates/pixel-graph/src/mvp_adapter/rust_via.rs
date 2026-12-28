@@ -15,10 +15,11 @@ use tree_sitter::Node;
 
 mod conditional;
 mod destructor;
+mod dispatch;
 
 const MAX_CALLBACK_HOPS: usize = 2;
 
-/// Only callers_with_via asks for inferred paths. No inferred path
+/// Only callers_with_via asks for inferred paths, including trait dispatch. No inferred path
 /// contributes an editable occurrence.
 pub fn indirect_callers(
     root: &Path,
@@ -36,6 +37,8 @@ pub fn indirect_callers(
     let mut hits = conditional::callers(root, store, target)?;
     if target.kind == SymbolKind::Function {
         hits.extend(via_callback(root, store, target)?);
+    } else {
+        hits.extend(dispatch::callers(root, store, target)?);
     }
     Ok(hits)
 }

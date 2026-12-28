@@ -1798,3 +1798,108 @@ impl Worker {
         "a second visible method can win at the first receiver step"
     );
 }
+
+#[test]
+fn trait_dispatch_explains_possible_implementations_but_skips_overridden_defaults() {
+    const SOURCE: &str = "trait Report {
+    fn value(&self) -> u8;
+    fn required(&self) -> u8;
+    fn via_default(&self) -> u8 { self.value() }
+}
+struct A;
+struct B;
+impl Report for A {
+    fn value(&self) -> u8 { 11 }
+    fn required(&self) -> u8 { self.value() }
+}
+impl Report for B {
+    fn value(&self) -> u8 { 22 }
+    fn required(&self) -> u8 { 33 }
+    fn via_default(&self) -> u8 { 44 }
+}
+trait Reader { fn read(&self) -> u8; }
+impl Reader for Box<dyn Report> {
+    fn read(&self) -> u8 { self.value() }
+}
+#[cfg(test)]
+macro_rules! add { () => {} }
+#[cfg(test)]
+add!();
+trait Other { fn value(&self) -> u8; }
+struct C;
+impl Other for C { fn value(&self) -> u8 { 55 } }
+";
+    let (_dir, root, db) = built(RustSource::Mvp);
+    let path = "src/lib.rs";
+    let changed = SOURCE.replace("fn via_default(&self) -> u8 { 44 }", "");
+    saves_store_what_a_full_build_stores(
+        &root,
+        &db,
+        &[
+            (path, Some(SOURCE)),
+            (path, Some(&changed)),
+            (path, Some(SOURCE)),
+        ],
+    );
+    let hits = |name: &str| {
+        let store = GraphStore::open(&db).unwrap();
+        let target = id(&store, path, &format!("{name}::value"));
+        let sym = store.symbol_by_id(target).unwrap().unwrap();
+        let direct = store.edges_to(target, Some(EdgeKind::Calls)).unwrap();
+        if name == "Report" {
+            assert_eq!(direct.len(), 1);
+            assert_eq!((direct[0].site_line, direct[0].tier), (4, Tier::Exact));
+        } else {
+            assert!(direct.is_empty());
+            let plan = pixel_graph::rename::plan(&store, &root, &sym, "renamed").unwrap();
+            assert_eq!(
+                plan.files[path].iter().map(|e| e.line).collect::<Vec<_>>(),
+                [sym.start_line]
+            );
+        }
+        let mut found: Vec<_> =
+            pixel_graph::mvp_adapter::rust_via::indirect_callers(&root, &store, &sym)
+                .unwrap()
+                .into_iter()
+                .map(|(edge, label)| {
+                    assert_eq!(edge.tier, Tier::Probable);
+                    assert_eq!(edge.dst_id, target);
+                    assert_eq!(edge.site_byte, None);
+                    let src = store.symbol_by_id(edge.src_id).unwrap().unwrap();
+                    (edge.site_line, src.qualified, label)
+                })
+                .collect();
+        found.sort();
+        found
+    };
+    let default = (
+        4,
+        "Report::via_default".to_owned(),
+        "Report::value".to_owned(),
+    );
+    let own = (10, "A::required".to_owned(), "Report for A".to_owned());
+    let dynamic = (19, "Box::read".to_owned(), "dyn Report".to_owned());
+    assert_eq!(hits("Report"), [own.clone(), dynamic.clone()]);
+    assert_eq!(hits("A"), [default.clone(), own, dynamic.clone()]);
+    assert_eq!(hits("B"), std::slice::from_ref(&dynamic));
+    assert!(hits("C").is_empty());
+    fs::write(root.join(path), &changed).unwrap();
+    // Query the old target directly. A rename on stale input is separate.
+    let store = GraphStore::open(&db).unwrap();
+    let target = id(&store, path, "B::value");
+    let sym = store.symbol_by_id(target).unwrap().unwrap();
+    assert!(
+        pixel_graph::mvp_adapter::rust_via::indirect_callers(&root, &store, &sym)
+            .unwrap()
+            .is_empty()
+    );
+    update_file(&root, &db, path).unwrap();
+    assert_eq!(hits("B"), [default.clone(), dynamic]);
+    fs::write(
+        root.join(path),
+        format!("{changed}\nuse custom::Wrapper as Box;"),
+    )
+    .unwrap();
+    update_file(&root, &db, path).unwrap();
+    assert_eq!(hits("B"), [default]);
+}

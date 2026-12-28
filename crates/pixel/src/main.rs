@@ -494,7 +494,7 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Callers or direct callees of a symbol. A via label explains Ruby super, Rust callbacks and drops, conditional builds or a possible borrow of self.
+    /// Callers or direct callees of a symbol. A via label explains Ruby super, Rust callbacks and drops, conditional builds, receiver borrows or possible trait dispatch.
     WhoCalls {
         uid_or_name: String,
         #[arg(default_value = ".")]
