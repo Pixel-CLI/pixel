@@ -1075,6 +1075,11 @@ envelope talks to the daemon socket directly.
   that type by value or reference, inside a Result only for a matching
   `?`. Rechecking declarations on each generation retires stale chains
   without promoting them to direct edges or replacing existing hints.
+  Rust rule 36 and graph extractor 88 also follow borrowed constructors,
+  clones, read guards and nested success values for probable callers.
+  They check the operation against the declared type and re-evaluate
+  the witness on incremental updates. Fields with serde helper attributes
+  can supply these hints without affecting direct method resolution.
   The graph still uses its fallback when there is no `Cargo.toml` at
   the root, the root is not the top level of a Git worktree, or Git
   tracks `.pixel/`. It keeps this resolver's Rust edges

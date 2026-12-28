@@ -33,8 +33,26 @@ impl<'a> Pairs<'a> {
     }
 
     fn component(&self, src: &str, key: &str, name: &str) -> Option<(usize, String)> {
+        if let Some(field) = key.strip_prefix("clone .") {
+            let types = self.outputs.get(&format!(".{field}"))?;
+            let owner = *types.iter().next()?;
+            if types.len() != 1 || !field.replace('_', "").eq_ignore_ascii_case(owner) {
+                return None;
+            }
+            return Some((
+                (*self.methods.get(&(owner, name))?)?,
+                format!("cloned .{field} -> {owner}"),
+            ));
+        }
         let owner = (*self.unique.get(name)?)?;
         let index = (*self.methods.get(&(owner, name))?)?;
+        if let Some(call) = key.strip_prefix("accessor .") {
+            let field = call.strip_suffix("()")?;
+            if !field.replace('_', "").eq_ignore_ascii_case(owner) {
+                return None;
+            }
+            return self.destination(&format!(".{call}"), name);
+        }
         if let Some(typed) = key.strip_prefix("typed ") {
             let (kind, ty) = typed.split_once(' ')?;
             return (owner == ty).then(|| (index, format!("{kind} element -> {owner}")));
@@ -56,7 +74,8 @@ impl<'a> Pairs<'a> {
         } else {
             (
                 self.outputs.get(key)?,
-                key.replace("optional-items .", "optional sequence ."),
+                key.replace("optional-items .", "optional sequence .")
+                    .replace("ArcRwLock .", "read guard on ."),
             )
         };
         if types.len() != 1 || !types.contains(owner) {
@@ -272,6 +291,98 @@ impl Index<'_> {
             .then_some(())
     }
 
+    // Resolve a qualified producer at its binding, including the module
+    // path. An unrelated local constructor can have the same leaf name.
+    fn projected(
+        &self,
+        pairs: &Pairs<'_>,
+        src: &str,
+        key: &str,
+        name: &str,
+    ) -> Option<(usize, String)> {
+        use super::{Ns, Pos, Res};
+        let mut words = key.strip_prefix("project ")?.split(' ');
+        let shape = words.next()?;
+        let scope = words.next()?.parse().ok()?;
+        let written = words.next()?;
+        let path: Vec<_> = written.split("::").map(str::to_owned).collect();
+        let owner = (*pairs.unique.get(name)?)?;
+        let target = (*pairs.methods.get(&(owner, name))?)?;
+        let file = *self
+            .by_path
+            .get(self.world.symbols[*self.symbols.get(src)?].file.as_str())?;
+        let pos = Pos {
+            file,
+            scope,
+            module: self.sole_instance(file, scope)?,
+        };
+        if shape == "clone" {
+            let Res::Found(Def::Item(f, i)) = self.path(pos, &path, Ns::Type, 0) else {
+                return None;
+            };
+            let item = &self.files[f].facts.items[i as usize];
+            return (self.is_type((f, i))
+                && item.scope == 0
+                && item.name == owner
+                && self.files[f].path == self.world.symbols[target].file)
+                .then(|| (target, format!("cloned {owner}")));
+        }
+        let (file, uid, associated) = match self.path(pos, &path, Ns::Value, 0) {
+            Res::Found(Def::Item(f, i)) => {
+                let item = &self.files[f].facts.items[i as usize];
+                if !matches!(item.kind, ItemKind::Fn) {
+                    return None;
+                }
+                (f, &item.uid, false)
+            }
+            Res::Found(Def::Assoc(f, i)) => {
+                let facts = &self.files[f].facts;
+                let a = &facts.assocs[i as usize];
+                let ScopeKind::Impl {
+                    self_type: Some(layer),
+                    trait_path,
+                    ..
+                } = &facts.scopes[a.owner as usize].kind
+                else {
+                    return None;
+                };
+                if layer.path != [owner]
+                    || !trait_path.is_empty()
+                    || self.files[f].path != self.world.symbols[target].file
+                {
+                    return None;
+                }
+                let AssocKind::Fn {
+                    receiver: SelfKind::None,
+                    returns,
+                    body: true,
+                } = &a.kind
+                else {
+                    return None;
+                };
+                if shape == "Option" {
+                    let ty = returns.as_ref()?;
+                    if ty.path.last()? != "Option"
+                        || !ty.args.first().is_some_and(|t| t == "Self" || t == owner)
+                    {
+                        return None;
+                    }
+                    return Some((target, format!("{written}() -> Option<{owner}>")));
+                }
+                (f, &a.uid, true)
+            }
+            _ => return None,
+        };
+        let key = format!("nested {uid}");
+        (shape == "ResultOption"
+            && self.files[file]
+                .facts
+                .outputs
+                .iter()
+                .any(|(k, t)| k == &key && (t == owner || associated && t == "Self")))
+        .then(|| (target, format!("{written}() -> Result<Option<{owner}>>")))
+    }
+
     pub(in crate::mvp_index::rust) fn pair_hints(
         &self,
         proven: &[Option<usize>],
@@ -328,7 +439,8 @@ impl Index<'_> {
                         }
                         Some(dest)
                     })
-                    .or_else(|| pairs.component(&edge.src, &payload, &name))?;
+                    .or_else(|| pairs.component(&edge.src, &payload, &name))
+                    .or_else(|| self.projected(&pairs, &edge.src, &payload, &name))?;
                 let dst = &self.world.symbols[index].uid;
                 if known.contains(&(&edge.src, edge.line, dst)) {
                     return None;
