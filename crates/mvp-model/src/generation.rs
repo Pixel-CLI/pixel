@@ -28,6 +28,14 @@ pub struct Kept {
     pub edges: Vec<Edge>,
 }
 
+/// One possible call outside the proven graph. Both endpoints are symbol UIDs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CallHint {
+    pub src: String,
+    pub dst: String,
+    pub line: u32,
+}
+
 /// The next generation, as changes to the current one. The store applies
 /// it in one transaction.
 #[derive(Clone, Debug)]
@@ -39,6 +47,8 @@ pub struct Delta {
     pub add: Vec<FileRows>,
     /// Kept sites whose decision changed: the edge as stored, its new `dst`.
     pub redirect: Vec<(Edge, Option<String>)>,
+    /// Entire replacement set after relinking. An unchanged scan keeps the previous set.
+    pub call_hints: Option<Vec<CallHint>>,
     /// Files the deadline did not reach, counted, sorted: one whose content
     /// changed keeps its previous rows; any other, new or whose rows
     /// another extractor version read, is absent from the generation, and

@@ -109,7 +109,7 @@ fn hex(text: &str, len: usize) -> bool {
 fn empty(conn: &Connection) -> rusqlite::Result<bool> {
     conn.query_row(
         "SELECT NOT EXISTS (SELECT 1 FROM files) AND NOT EXISTS (SELECT 1 FROM symbols)
-           AND NOT EXISTS (SELECT 1 FROM edges)",
+           AND NOT EXISTS (SELECT 1 FROM edges) AND NOT EXISTS (SELECT 1 FROM call_hints)",
         [],
         |r| r.get(0),
     )
@@ -270,6 +270,16 @@ pub(crate) fn unreadable(conn: &Connection) -> rusqlite::Result<Option<String>> 
             (Some(_), ValueRef::Integer(id)) if readable => ids.insert(id),
             _ => return Ok(Some(format!("symbols row {}", shown(row.get_ref(0)?)))),
         };
+    }
+    let mut stmt = conn.prepare("SELECT dst, src, line FROM call_hints")?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        if !matches!(row.get_ref(0)?, ValueRef::Integer(id) if ids.contains(&id))
+            || !matches!(row.get_ref(1)?, ValueRef::Integer(id) if ids.contains(&id))
+            || !line(row, 2)?
+        {
+            return Ok(Some("call_hints row".to_owned()));
+        }
     }
     let mut stmt =
         conn.prepare("SELECT src, dst, kind, line, resolved, target, context FROM edges")?;

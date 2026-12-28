@@ -52,6 +52,15 @@ pub trait Rules: Sync {
     /// `world.edges[i]`, the index in `world.symbols` of its target, or
     /// `None` when the rules cannot prove one. Never a guess (C-10).
     fn resolve(&self, world: &World<'_>) -> Vec<Option<usize>>;
+
+    /// As in resolve, with optional evidence for queries that accept uncertainty.
+    fn resolve_with_hints(
+        &self,
+        world: &World<'_>,
+        _hints: &mut Vec<mvp_model::CallHint>,
+    ) -> Vec<Option<usize>> {
+        self.resolve(world)
+    }
 }
 
 /// The rule files, one per language.

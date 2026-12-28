@@ -39,8 +39,92 @@ pub fn indirect_callers(
         hits.extend(via_callback(root, store, target)?);
     } else {
         hits.extend(dispatch::callers(root, store, target)?);
+        add_macro_hints(root, store, target, &mut hits)?;
     }
     Ok(hits)
+}
+
+/// The companion index is optional. Only join a snapshot of the generation
+/// used by this graph. A concurrent refresh may already have published another.
+fn add_macro_hints(
+    root: &Path,
+    store: &GraphStore,
+    target: &SymbolRow,
+    hits: &mut Vec<(EdgeRow, String)>,
+) -> Result<(), StoreError> {
+    use mvp_model::Graph;
+    let Some(file) = store
+        .file_by_id(target.file_id)?
+        .filter(|file| file.lang == "rust")
+    else {
+        return Ok(());
+    };
+    let Some(generation) = store.meta_get(super::RUST_GENERATION_KEY)? else {
+        return Ok(());
+    };
+    if pixel_git::sidecar::check(root).is_err() {
+        return Ok(());
+    }
+    let Ok(index) = mvp_store::Store::open(&pixel_git::sidecar::dir(root)) else {
+        return Ok(());
+    };
+    if !index.provenance().is_ok_and(|p| p.generation == generation) {
+        return Ok(());
+    }
+    let pairs = |path: &str| -> Result<HashMap<String, i64>, StoreError> {
+        let ours = super::rust_symbols(store, Some(path))?;
+        let Ok(theirs) = super::mvp_symbols(&index, path) else {
+            return Ok(HashMap::default());
+        };
+        Ok(super::pair(&ours, &theirs))
+    };
+    let targets = pairs(&file.path)?;
+    let Some((uid, _)) = targets.iter().find(|&(_, &id)| id == target.id) else {
+        return Ok(());
+    };
+    let Ok(callers) = index.possible_callers(uid) else {
+        return Ok(());
+    };
+    if callers.is_empty() || super::indexed_source(root, &file).is_none() {
+        return Ok(());
+    }
+    let mut mapped = HashMap::from_iter([(file.path, targets)]);
+    let mut seen: HashSet<_> = hits
+        .iter()
+        .map(|(edge, _)| (edge.src_id, edge.site_line))
+        .collect();
+    for (src, site_line) in callers {
+        let path = super::uid_file(&src);
+        if !mapped.contains_key(&path) {
+            let Some(file) = store.file_by_path(&path)? else {
+                continue;
+            };
+            if super::indexed_source(root, &file).is_none() {
+                continue;
+            }
+            mapped.insert(path.clone(), pairs(&path)?);
+        }
+        let Some(&src_id) = mapped[&path].get(&src) else {
+            continue;
+        };
+        if !seen.insert((src_id, site_line)) {
+            continue;
+        }
+        hits.push((
+            EdgeRow {
+                site_byte: None,
+                src_id,
+                dst_id: target.id,
+                kind: EdgeKind::Calls,
+                tier: Tier::Probable,
+                site_line,
+                receiver: None,
+                callee: Some(target.name.clone()),
+            },
+            "unexpanded macro".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 /// Follow a supplied callback through a direct call and at most one

@@ -307,6 +307,26 @@ fn apply(conn: &mut Connection, delta: &Delta) -> Result<(), StoreError> {
                 edge.dst,
             ])?;
         }
+        // An unchanged scan keeps the previous set. Never let a partial
+        // publisher recycle a symbol id under a hint to the old symbol.
+        if delta.call_hints.is_some()
+            || !delta.drop.is_empty()
+            || !delta.add.is_empty()
+            || !delta.redirect.is_empty()
+        {
+            tx.execute("DELETE FROM call_hints", [])?;
+        }
+        if let Some(hints) = &delta.call_hints {
+            let mut add = tx.prepare(
+                "INSERT INTO call_hints (dst, src, line)
+                 VALUES ((SELECT id FROM symbols WHERE uid=?1),
+                         (SELECT id FROM symbols WHERE uid=?2), ?3)
+                 ON CONFLICT(dst,src,line) DO NOTHING",
+            )?;
+            for hint in hints {
+                add.execute(params![hint.dst, hint.src, hint.line])?;
+            }
+        }
         let mut meta = tx.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)")?;
         let provenance = &delta.provenance;
         meta.execute(["generation", &provenance.generation])?;

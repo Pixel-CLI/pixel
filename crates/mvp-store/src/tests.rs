@@ -80,6 +80,7 @@ fn delta(generation: &str, add: Vec<FileRows>, drop: &[&str], files: &[&str]) ->
             .collect(),
         add,
         redirect: Vec::new(),
+        call_hints: None,
         stale: Vec::new(),
         stats: Vec::new(),
     }
@@ -665,6 +666,9 @@ fn every_publish_keeps_each_files_latest_stat() {
 #[test]
 fn c19_a_row_the_store_cannot_read_back_is_refused_then_rebuilt() {
     for damage in [
+        "INSERT INTO call_hints VALUES (0,1,1)",
+        "INSERT INTO call_hints VALUES (1,0,1)",
+        "INSERT INTO call_hints VALUES (1,2,-1)",
         "UPDATE files SET lang = 'python' WHERE path = 'b.rs'",
         // ADR-0022 §2: a stat is whole or absent; half of one is damage.
         "UPDATE files SET stat_len = 3 WHERE path = 'a.rs'",
@@ -1689,4 +1693,61 @@ fn audited_git_index_should_not_create_a_missing_state_directory() {
         .unwrap()
     );
     assert!(!crate::dir(root.path()).exists());
+}
+
+#[test]
+fn hints_follow_relinks_even_when_no_proven_edge_moves() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = symbol("a.rs", "a", 1);
+    let b = symbol("b.rs", "b", 1);
+    let hint = mvp_model::CallHint {
+        src: a.uid.clone(),
+        dst: b.uid.clone(),
+        line: 7,
+    };
+    let files = &["a.rs", "b.rs"];
+    let mut first = delta(
+        "first",
+        vec![
+            file("a.rs", vec![a.clone()], vec![]),
+            file("b.rs", vec![b.clone()], vec![]),
+        ],
+        &[],
+        files,
+    );
+    first.call_hints = Some(vec![hint.clone(), hint]);
+    let mut writer = Writer::open(dir.path(), None).unwrap();
+    writer.publish(&first).unwrap();
+    let mut same = delta("first", vec![], &[], files);
+    writer.publish(&same).unwrap();
+    let reader = Store::open(dir.path()).unwrap();
+    assert_eq!(
+        reader.possible_callers(&b.uid).unwrap(),
+        [(a.uid.clone(), 7)]
+    );
+    assert!(reader.possible_callers(&a.uid).unwrap().is_empty());
+    assert!(reader.all_edges().unwrap().is_empty());
+    same.call_hints = Some(vec![]);
+    writer.publish(&same).unwrap();
+    assert!(
+        Store::open(dir.path())
+            .unwrap()
+            .possible_callers(&b.uid)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(reader.possible_callers(&b.uid).unwrap(), [(a.uid, 7)]);
+    let mut again = delta("first", vec![], &[], files);
+    again.call_hints = first.call_hints;
+    writer.publish(&again).unwrap();
+    writer
+        .publish(&delta("only-b", vec![], &["a.rs"], &["b.rs"]))
+        .unwrap();
+    assert!(
+        Store::open(dir.path())
+            .unwrap()
+            .possible_callers(&b.uid)
+            .unwrap()
+            .is_empty()
+    );
 }
