@@ -658,6 +658,14 @@ impl<'a> Walker<'a> {
                         .proc_macros
                         .extend(proc_macros(self.src, item, &name));
                 }
+                bindings::payload::callbacks(self.src, node, &uid, &mut self.facts.outputs);
+                if !is_async_function(self.src, node)
+                    && let Some(ty) = node.child_by_field_name("return_type")
+                    && let Some((key, owner)) =
+                        bindings::payload::declared(self.src, ty, &generics_at(self.src, ty), &uid)
+                {
+                    self.facts.outputs.push((format!("returned {key}"), owner));
+                }
                 self.record_output(node, &name, false);
                 self.push_item(name, uid, vis, ItemKind::Fn);
                 def
@@ -991,6 +999,10 @@ impl<'a> Walker<'a> {
                 let ty = f.child_by_field_name("type")?;
                 if let Some(output) =
                     bindings::payload::declared(self.src, ty, &generics, &format!(".{name}"))
+                {
+                    self.facts.outputs.push(output);
+                }
+                if let Some(output) = bindings::payload::field_items(self.src, ty, &generics, &name)
                 {
                     self.facts.outputs.push(output);
                 }

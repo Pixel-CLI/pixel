@@ -1064,6 +1064,11 @@ envelope talks to the daemon socket directly.
   follows local bindings and recognized operations to a declared source.
   A method result can also name a single concrete type alias. Both paths
   require a unique method body and supply probable callers only.
+  Rust rule 34 and graph extractor 86 also follow explicit parameter
+  and local types through let chains, match guards and slice iteration.
+  A callback parameter or a returned value can supply the type only when
+  its function call resolves unambiguously. Callback position and arity
+  must agree. These witnesses never supply a rename location.
   The graph still uses its fallback when there is no `Cargo.toml` at
   the root, the root is not the top level of a Git worktree, or Git
   tracks `.pixel/`. It keeps this resolver's Rust edges

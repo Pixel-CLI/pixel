@@ -3471,3 +3471,76 @@ impl Source {
     update_file(&root, &db, work).unwrap();
     check(&[]);
 }
+
+#[test]
+fn rust_typed_patterns_keep_each_caller_with_the_binding_that_reaches_it() {
+    const SOURCE: &str = "struct Job;
+struct Other;
+impl Job {
+    fn retry(&self) -> bool { true }
+    fn next() -> Result<Self, ()> { todo!() }
+}
+fn apply(cb: impl FnOnce(&Job)) { todo!() }
+fn run(opt: Option<&Job>, items: &[Job], other: Option<Other>) {
+    if let Some(x) = opt && x.retry() { x.retry(); }
+    if let Ok(x) = Job::next() && x.retry() {}
+    match opt { Some(x) if x.retry() => (), _ => () }
+    items.iter().any(|x| x.retry());
+    apply(|x| x.retry());
+    if let Some(x) = opt && let Some(x) = other && x.retry() {}
+    if let Some(x) = opt {} else { x.retry(); }
+    match opt { Some(x) => { let x = unknown(); x.retry(); }, _ => () }
+    items.iter().map(convert).any(|x| x.retry());
+    other_apply(|x| x.retry());
+    let apply = unknown(); apply(|x| x.retry());
+    both(|x| x.retry(), |y| y.skip());
+    both(|x| x.skip(), |y| y.retry());
+    if let Some(x) = obtain() { x.retry(); }
+}
+struct Queue { pending: Option<Vec<Job>> }
+fn drain(queue: Queue, selected: Option<&[Job]>) {
+    let pending = queue.pending.as_deref()?;
+    pending.iter().find(|x| x.retry());
+    selected.unwrap_or_default().iter().any(|x| x.retry());
+}
+fn both(a: impl FnOnce(&Job), b: impl FnOnce(&Other)) { todo!() }
+fn obtain() -> Option<&'static Job> { todo!() }
+";
+    let (_dir, root, db) = built(RustSource::Mvp);
+    let path = "src/lib.rs";
+    let check = |expected: &[u32]| {
+        let store = GraphStore::open(&db).unwrap();
+        let target = store
+            .symbol_by_id(id(&store, path, "Job::retry"))
+            .unwrap()
+            .unwrap();
+        let mut lines = Vec::new();
+        for (edge, label) in
+            pixel_graph::mvp_adapter::rust_via::indirect_callers(&root, &store, &target).unwrap()
+        {
+            assert_eq!((edge.tier, edge.site_byte), (Tier::Probable, None));
+            assert!(label.contains("Job"), "{label}");
+            lines.push(edge.site_line);
+        }
+        lines.sort_unstable();
+        assert_eq!(lines, expected);
+        assert!(
+            store
+                .edges_to(target.id, Some(EdgeKind::Calls))
+                .unwrap()
+                .is_empty()
+        );
+    };
+    fs::write(root.join(path), SOURCE).unwrap();
+    build_graph_from(&root, &db, RustSource::Mvp).unwrap();
+    check(&[9, 10, 11, 12, 13, 20, 22, 27, 28]);
+    let changed = SOURCE
+        .replace("&Job", "&Other")
+        .replace("[Job]", "[Other]")
+        .replace("Result<Self", "Result<Other")
+        .replace("&'static Job", "&'static Other")
+        .replace("Vec<Job>", "Vec<Other>");
+    fs::write(root.join(path), changed).unwrap();
+    update_file(&root, &db, path).unwrap();
+    check(&[]);
+}
