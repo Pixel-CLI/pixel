@@ -5,7 +5,7 @@
 //! prompt in an indexed repository gets `[PIXEL:BRIEF]` as additional context,
 //! every other case gets nothing extra, and no case builds or refreshes an index.
 
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::Path;
 use std::process::Command;
 use std::process::Stdio;
@@ -1189,8 +1189,8 @@ fn engine_saying(label: &'static str, asked: Arc<AtomicUsize>) -> String {
             stream
                 .set_read_timeout(Some(Duration::from_secs(2)))
                 .unwrap();
-            if !drained(&mut stream) {
-                continue; // the reachability probe connects, then closes
+            if super::classifier_http::decision_body(&stream, &stream).is_none() {
+                continue;
             }
             asked.fetch_add(1, Ordering::SeqCst);
             let response = format!(
@@ -1201,36 +1201,6 @@ fn engine_saying(label: &'static str, asked: Arc<AtomicUsize>) -> String {
         }
     });
     base
-}
-
-/// Read one HTTP request to its last body byte; `false` when the peer sent
-/// nothing (a reachability probe).
-fn drained(stream: &mut std::net::TcpStream) -> bool {
-    let mut request = Vec::new();
-    let mut chunk = [0u8; 4096];
-    loop {
-        let read = stream.read(&mut chunk).unwrap_or(0);
-        if read == 0 {
-            return !request.is_empty();
-        }
-        request.extend_from_slice(&chunk[..read]);
-        let text = String::from_utf8_lossy(&request);
-        let Some((head, body)) = text.split_once("\r\n\r\n") else {
-            continue;
-        };
-        let wanted = head
-            .lines()
-            .find_map(|line| {
-                line.to_ascii_lowercase()
-                    .strip_prefix("content-length:")
-                    .map(|n| n.trim().parse::<usize>().unwrap_or(0))
-            })
-            .unwrap_or(0);
-        // A request without a body (a GET liveness probe) is not a classification ask.
-        if body.len() >= wanted && wanted > 0 {
-            return true;
-        }
-    }
 }
 
 /// A port nothing listens on: bound, then released.

@@ -3,7 +3,7 @@
 
 //! Real CLI routing against a bounded fake classifier; no global environment mutation.
 
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::Write;
 use std::net::TcpListener;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
@@ -54,40 +54,10 @@ impl Classifier {
                 stream
                     .set_read_timeout(Some(Duration::from_secs(2)))
                     .unwrap();
-                let mut reader = BufReader::new(stream.try_clone().unwrap());
-                let mut first = String::new();
-                if reader.read_line(&mut first).unwrap_or(0) == 0 {
-                    continue; // The warm probe opens a connection without an HTTP request.
-                }
-                if first.starts_with("GET ") {
-                    // A liveness probe, not a decision: answer it and count nothing.
-                    // It can arrive under load, so it must not fail the fixture.
-                    let _ = stream.write_all(
-                        b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                    );
+                let Some(body) = super::classifier_http::decision_body(&stream, &stream) else {
                     continue;
-                }
-                assert!(first.starts_with("POST /v1/systemone HTTP/1.1"), "{first}");
-                let mut length = None;
-                loop {
-                    let mut line = String::new();
-                    assert_ne!(
-                        reader.read_line(&mut line).unwrap(),
-                        0,
-                        "classifier request ended before the headers were complete"
-                    );
-                    if line == "\r\n" {
-                        break;
-                    }
-                    if let Some((name, value)) = line.split_once(':')
-                        && name.eq_ignore_ascii_case("content-length")
-                    {
-                        length = Some(value.trim().parse::<usize>().unwrap());
-                    }
-                }
-                let mut body = vec![0; length.expect("JSON request has content length")];
-                reader.read_exact(&mut body).unwrap();
-                let request: Value = serde_json::from_slice(&body).unwrap();
+                };
+                let request: Value = serde_json::from_str(&body).unwrap();
                 server_count.fetch_add(1, Ordering::SeqCst);
                 sender.send(request.clone()).unwrap();
                 let probabilities: serde_json::Map<String, Value> = if illegal {

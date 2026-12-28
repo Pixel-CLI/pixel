@@ -3,7 +3,7 @@
 
 //! `pixel classify` outer-routing errors exercised without opening the model.
 
-use std::io::{Read, Write};
+use std::io::Write;
 
 use crate::support::{Scratch, pixel_command};
 
@@ -145,9 +145,8 @@ fn stalled_daemon(delay: std::time::Duration) -> String {
             stream
                 .set_read_timeout(Some(std::time::Duration::from_secs(5)))
                 .unwrap();
-            let mut request = [0u8; 4096];
-            if stream.read(&mut request).unwrap_or(0) == 0 {
-                continue; // the reachability probe connects, then closes
+            if super::classifier_http::decision_body(&stream, &stream).is_none() {
+                continue;
             }
             std::thread::sleep(delay);
             let response = format!(
