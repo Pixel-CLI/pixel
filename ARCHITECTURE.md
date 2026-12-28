@@ -94,7 +94,7 @@ ARCHITECTURE, CONTRIBUTING, `docs/manual-setup.md`, the site's `website/content/
 | `pixel repo-map` | Structural repo map: every indexed file with its symbols. |
 | `pixel pack-context` | Budget-fitted context for a symbol uid |
 | `pixel impact` | Blast radius of a symbol (callers upstream / callees downstream); `--no-refresh` bounds a query against an existing fresh graph without index maintenance |
-| `pixel who-calls` | Callers or direct callees of a symbol. The CLI requests the `uses` role `callers_with_via` for incoming calls. On a hybrid Ruby graph it includes probable indirect callers labelled `via` when an exact call on `X.new` reaches a module wrapper containing `super`. On an MVP Rust graph a supplied function can reach an unresolved parameter call through one or two exact calls between free functions in the same file. These probable results show the parameter path in `via`. Both queries require matching indexed source hashes and share sorting and pagination with direct calls. The stored graph, rename, and the `callers` role used by briefs retain only direct calls. |
+| `pixel who-calls` | Callers or direct callees of a symbol. The CLI requests the `uses` role `callers_with_via` for incoming calls. On a hybrid Ruby graph it includes probable indirect callers labelled `via` when an exact call on `X.new` reaches a module wrapper containing `super`. On an MVP Rust graph a supplied function can reach an unresolved parameter call through one or two exact calls between free functions in the same file. These probable results show the parameter path in `via`. A Rust destructor can also be reached through an explicit `drop(value)` of an owned parameter or a guard from a same-file constructor. The `via` field identifies the binding and any enclosing Option. A shared Rust call can appear under each conditional definition in the same scope as a probable caller labelled with the corresponding `cfg` predicate. A Rust call that borrows self may also appear with its receiver adjustment in `via`. An earlier trait method can win, so this path remains probable and outside rename. A required Rust trait method can point to possible implementations through an inherited default, another method in that impl or a boxed trait object. Overriding a default removes its callers from the implementation view. A Rust item macro or a type’s derive can introduce a method that takes precedence. After fixing all direct decisions, the same resolver retries just the calls withheld for these macros, considering visible methods only. The companion index replaces these hints on each relink, separately from edges. Only an index matching the graph generation contributes an `unexpanded macro` path. These queries require matching indexed source hashes and share sorting and pagination with direct calls. The stored graph, rename, and the `callers` role used by briefs retain only direct calls. |
 | `pixel rename` | IDE-style symbol rename: graph-resolved definition, call, reference, and import sites, each verified against a fresh tree-sitter parse before writing; unresolved same-name sites are reported, never guessed. `--dry-run` prints the edit set without touching files |
 | `pixel call-path` | Call path between two symbols; its `successor` field names the `pixel evaluate path` command that asks the same question with a bounded answer |
 | `pixel evaluate` | Bounded predicate evaluation with a witness: does a path exist between two symbols in the indexed call graph, with the snapshot the answer is about, an exhaustive-traversal absence, or a typed reason for not answering |
@@ -966,9 +966,67 @@ envelope talks to the daemon socket directly.
   as a borrowed argument (`pass(&fetch)`) as a reference. Rename checks
   the file hash and the identifier at its stored byte, leaving local
   parameters and other names on the same line intact.
-  Where pixel-mvp cannot index (no
-  `Cargo.toml` at the root, the root is not the top level of a git work
-  tree, a tracked `.pixel/`), the graph keeps this resolver's Rust edges
+  Rust rule version 15 and graph extractor 67 distinguish two same-impl
+  inherent methods gated by a bare option and its negation. A first-step
+  self call must carry exactly one side. Shared callers stay unresolved.
+  Guarded self calls carry the method byte offset. Rename checks the
+  source hash and edits only that token even on a shared line.
+  Rust rule version 18 and graph extractor 70 preserve the success type
+  through `T::f(…).map_err(…)?` only when the return type resolves to
+  the standard `Result` of `Self` or `T`, including a proven local alias.
+  A trait on `Option` can give `map_err` a different success type.
+  Rust rule version 19 and graph extractor 71 retain named field types
+  on file-level structs. For `self.field.method()` the struct's module
+  resolves the field type and the caller's scope supplies the traits.
+  Fields with attributes, fields typed by a generic parameter and
+  nested accesses stay outside this rule.
+  Rust rule version 20 and graph extractor 72 let `graph-shadow` follow
+  explicit file modules without a Cargo manifest. Each file declaring an
+  external module is a possible entry point. Leaves also keep their
+  standalone interpretation. All interpretations of a site must agree.
+  Path overrides, item macros, possible attribute macros or more than 32
+  entry files leave the index with file-local resolution only.
+  Rust rule version 21 and graph extractor 73 preserve a call with
+  different proven destinations in different crate roots as a set of
+  hints. Every instance must resolve. Companion schema 11 keeps the
+  root path with each hint. For each target and caller line, `who-calls`
+  reports one probable result with a matching up-to-date root, for
+  example `via: crate root src/main.rs`. These hints never enter rename.
+  Rust rule version 22 and graph extractor 74 extend field lookup to
+  `self.config.jar.size()` and other chains of named fields. Each step
+  resolves the next type in its declaring module. An unknown field,
+  intermediate smart pointer or non-field operation ends the lookup.
+  Above 32 fields the receiver is unknown.
+  Rust rule version 23 and graph extractor 75 distinguish tuple variants
+  from unit and record variants. A direct tuple constructor supplies the
+  enum type for method lookup. A conditional variant must be present
+  whenever the caller is compiled. Unwrapping its result can change the
+  type, so the constructor rule stops there.
+  Rust rule version 24 and graph extractor 76 record the binding offset
+  of an untyped local receiver. Two distinct methods on the same binding
+  in one caller and cfg can suggest a type if each method name is unique
+  among indexed Rust methods and both resolve on the same visible type.
+  A dependency may implement both too. The companion index (schema 12)
+  records the other method as evidence for a probable `who-calls` result.
+  This hint never becomes a resolved edge or a rename edit.
+  Rust rule version 25 and graph extractor 77 also follow explicit modules
+  outside Cargo packages in mixed trees. A virtual workspace supplies no
+  crate of its own. Each standalone entry has an identity separate from
+  all Cargo packages and cannot inherit their libraries or dependencies.
+  The guards for macros and path overrides still cover the whole tree.
+  Rust rule version 26 and graph extractor 78 also follow named fields
+  on explicitly typed function parameters. The parameter type resolves
+  in the signature, each field in its declaring module and the method
+  at the call. A shadowing binding, an attributed parameter list or an
+  earlier statement macro in an enclosing block prevents this lookup.
+  Rust rule version 27 and graph extractor 79 add a probable caller
+  for a qualified free function when a single external wildcard import
+  could shadow its crate name. Import lookup must reach the same crate
+  as the extern prelude. Companion schema 13 tags each hint with its
+  evidence kind and witness. Only `who-calls` reads these possibilities.
+  The graph still uses its fallback when there is no `Cargo.toml` at
+  the root, the root is not the top level of a Git worktree, or Git
+  tracks `.pixel/`. It keeps this resolver's Rust edges
   and records `rust=v1, pixel-mvp unavailable`, which counts as current
   while the switch is on and root manifest presence is unchanged.
   Graph extractor 63 hashes Cargo manifests as walked files. Editing a

@@ -180,6 +180,7 @@ pub fn link<E>(
         .map(|s| (s.uid.as_str(), s.file.as_str()))
         .collect();
     let mut redirect = Vec::new();
+    let mut hints = Vec::new();
     for rules in lang::RULES {
         let lang = rules.lang();
         let mut files: Vec<(String, String)> = Vec::new();
@@ -233,12 +234,15 @@ pub fn link<E>(
         let decided = if edges.is_empty() || blind.contains(&lang) || !unread.is_empty() {
             Vec::new()
         } else {
-            rules.resolve(&World {
-                files: &files,
-                symbols: &symbols,
-                edges: &edges,
-                unread: &unread,
-            })
+            rules.resolve_with_hints(
+                &World {
+                    files: &files,
+                    symbols: &symbols,
+                    edges: &edges,
+                    unread: &unread,
+                },
+                &mut hints,
+            )
         };
         let first = files.len() - fresh.len();
         for (moved, i) in files.drain(first..).zip(&fresh) {
@@ -273,7 +277,9 @@ pub fn link<E>(
     let mut files: Vec<FileRow> = kept_files.into_iter().map(|(file, _)| file).collect();
     files.extend(add.iter().map(|rows| rows.file.clone()));
     files.sort_by(|a, b| a.path.cmp(&b.path));
-    Ok(delta(tree, dirty, drop, add, redirect, stale, files))
+    let mut next = delta(tree, dirty, drop, add, redirect, stale, files);
+    next.call_hints = Some(hints);
+    Ok(next)
 }
 
 /// The languages whose sites this generation cannot decide: that of each
@@ -332,6 +338,7 @@ fn delta(
         drop,
         add,
         redirect,
+        call_hints: None,
         stale,
         files,
         stats: tree

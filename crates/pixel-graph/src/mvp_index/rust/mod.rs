@@ -148,15 +148,21 @@ mod uses;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use extract::{PARSE_BUDGET, callback_name_visible, calls_local_item, parse_within};
+pub(crate) use bindings::generics_at;
+pub(crate) use cfg::opposite_options;
+pub(crate) use extract::{
+    PARSE_BUDGET, binding_origin, borrow_path, callback_name_visible, calls_local_item,
+    item_guards, parse_within, same_receiver,
+};
 pub(crate) use manifest::is_manifest;
 use mvp_model::Lang;
+pub(crate) use uses::leaves as use_leaves;
 
 use crate::mvp_index::codec;
 use crate::mvp_index::lang::{Extraction, Rules, World};
 
 /// Bumped by any change to the grammar or these rules.
-pub const VERSION: u32 = 14;
+pub const VERSION: u32 = 27;
 
 pub struct Rust;
 
@@ -186,7 +192,15 @@ impl Rules for Rust {
     }
 
     fn resolve(&self, world: &World<'_>) -> Vec<Option<usize>> {
-        resolve::resolve(world)
+        resolve::resolve(world, None)
+    }
+
+    fn resolve_with_hints(
+        &self,
+        world: &World<'_>,
+        hints: &mut Vec<mvp_model::CallHint>,
+    ) -> Vec<Option<usize>> {
+        resolve::resolve(world, Some(hints))
     }
 }
 
@@ -231,14 +245,30 @@ pub enum Form {
     /// of its first argument, which gives `Self` when the path names a
     /// trait's method (`Tr::m(&mut x)`).
     PathCall { path: Vec<String>, first: Argument },
-    /// A method call `receiver.name(…)`.
-    Method { name: String, receiver: Receiver },
+    /// A method call `receiver.name(…)`. Guarded self calls carry the
+    /// field offset so rename cannot claim a shared call on the same line.
+    Method {
+        name: String,
+        receiver: Receiver,
+        byte: Option<u32>,
+        /// Declaration byte for grouping local calls, never an edit location.
+        local: Option<u32>,
+    },
     /// Nothing an item could be: a local or parameter called by name, a path
     /// rooted at a generic parameter, a callee shape the rules do not read.
     Opaque,
     /// One `use` leaf: the path it names (without the trailing `self` or
     /// `*`) and what it binds.
     Use { path: Vec<String>, leaf: Leaf },
+}
+
+/// How a constructor's return value reaches a receiver. A trait method
+/// named `map_err` on Option can return an entirely different success type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Projection {
+    Direct,
+    Unwrapped,
+    MapErr,
 }
 
 /// What the code states about the value a method is called on (v1's
@@ -251,17 +281,21 @@ pub enum Receiver {
     MutSelf,
     /// A direct method call on the shorthand receiver `&self`.
     RefSelf,
+    /// Named fields in access order, starting at an ordinary self receiver.
+    SelfField(Vec<String>),
+    /// The annotation at a function parameter and its named field path.
+    ParameterField(TypeRef, Vec<String>),
     /// A local or parameter whose binding states its type.
     Type(TypeRef),
     /// `T::f(…)`, as the receiver or the value of the local's `let`: the
-    /// type when the function returns `Self` or `T`; when `unwrapped`
+    /// type when the function returns `Self` or `T`. When unwrapped
     /// (`T::f(…)?`, `T::f(…).unwrap()`, `T::f(…).expect(…)`), when it
     /// returns std's `Result` or `Option` of `Self` or `T`.
     Ctor {
         scope: u32,
         path: Vec<String>,
         method: String,
-        unwrapped: bool,
+        projection: Projection,
     },
     /// `T { … }`, as the receiver or the value of the local's `let`.
     Literal { scope: u32, path: Vec<String> },
@@ -453,6 +487,8 @@ pub struct Item {
 pub enum ItemKind {
     Fn,
     Struct {
+        /// Unconditional named fields with a readable type in this scope.
+        fields: Vec<(String, TypeRef)>,
         /// A tuple or unit struct: its name is also a value.
         value: bool,
         derives: Vec<String>,
@@ -553,6 +589,8 @@ impl ModPath {
 /// A variant of the enum at `item`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Variant {
+    /// Only tuple variants introduce a function constructor.
+    pub tuple: bool,
     pub item: u32,
     pub name: String,
     pub uid: String,
@@ -798,18 +836,27 @@ impl Receiver {
             Receiver::SelfValue => vec!["self".to_owned()],
             Receiver::RefSelf => vec!["ref_self".to_owned()],
             Receiver::MutSelf => vec!["mut_self".to_owned()],
+            Receiver::SelfField(path) => vec!["field".to_owned(), join(path)],
+            Receiver::ParameterField(ty, path) => {
+                vec!["param_field".to_owned(), ty.encode(), join(path)]
+            }
             Receiver::Type(ty) => vec!["type".to_owned(), ty.encode()],
             Receiver::Ctor {
                 scope,
                 path,
                 method,
-                unwrapped,
+                projection,
             } => vec![
                 "ctor".to_owned(),
                 scope.to_string(),
                 join(path),
                 method.clone(),
-                if *unwrapped { "?" } else { "" }.to_owned(),
+                match projection {
+                    Projection::Direct => "",
+                    Projection::Unwrapped => "?",
+                    Projection::MapErr => "map_err?",
+                }
+                .to_owned(),
             ],
             Receiver::Literal { scope, path } => {
                 vec!["literal".to_owned(), scope.to_string(), join(path)]
@@ -826,14 +873,19 @@ impl Receiver {
             "self" => Receiver::SelfValue,
             "ref_self" => Receiver::RefSelf,
             "mut_self" => Receiver::MutSelf,
+            "field" => Receiver::SelfField(split(field(1)?)),
+            "param_field" => {
+                Receiver::ParameterField(TypeRef::decode(field(1)?)?, split(field(2)?))
+            }
             "type" => Receiver::Type(TypeRef::decode(field(1)?)?),
             "ctor" => Receiver::Ctor {
                 scope: number(field(1)?)?,
                 path: split(field(2)?),
                 method: field(3)?.to_owned(),
-                unwrapped: match field(4)? {
-                    "?" => true,
-                    "" => false,
+                projection: match field(4)? {
+                    "?" => Projection::Unwrapped,
+                    "" => Projection::Direct,
+                    "map_err?" => Projection::MapErr,
                     _ => return None,
                 },
             },
@@ -899,13 +951,17 @@ impl Leaf {
 
 impl Context {
     /// Avoid decoding every unrelated edge in the adapter.
-    pub(crate) fn binding_byte(encoded: &str) -> Option<u32> {
-        if encoded.starts_with("binding")
-            && let Form::Binding { byte, .. } = Self::decode(encoded)?.form
-        {
-            return Some(byte);
+    pub(crate) fn site_byte(encoded: &str) -> Option<u32> {
+        if !encoded.starts_with("binding") && !encoded.starts_with("guarded") {
+            return None;
         }
-        None
+        match Self::decode(encoded)?.form {
+            Form::Binding { byte, .. }
+            | Form::Method {
+                byte: Some(byte), ..
+            } => Some(byte),
+            _ => None,
+        }
     }
 
     pub fn encode(&self) -> String {
@@ -934,7 +990,26 @@ impl Context {
                 ],
             ),
             Form::PathCall { path, first } => ("pathcall", vec![join(path), first.encode()]),
-            Form::Method { name, receiver } => ("method", vec![name.clone(), receiver.encode()]),
+            Form::Method {
+                name,
+                local: Some(at),
+                ..
+            } => ("local", vec![name.clone(), at.to_string()]),
+            Form::Method {
+                name,
+                receiver,
+                local: None,
+                byte: None,
+            } => ("method", vec![name.clone(), receiver.encode()]),
+            Form::Method {
+                name,
+                receiver,
+                local: None,
+                byte: Some(byte),
+            } => (
+                "guarded",
+                vec![name.clone(), receiver.encode(), byte.to_string()],
+            ),
             Form::Opaque => ("opaque", Vec::new()),
             Form::Use { path, leaf } => ("use", vec![join(path), leaf.encode().to_owned()]),
         };
@@ -973,7 +1048,19 @@ impl Context {
                 path: split(field(3)?),
                 first: Argument::decode(field(4)?)?,
             },
-            "method" => Form::Method {
+            "local" => Form::Method {
+                name: field(3)?.to_owned(),
+                receiver: Receiver::Unknown,
+                byte: None,
+                local: Some(number(field(4)?)?),
+            },
+            tag @ ("method" | "guarded") => Form::Method {
+                local: None,
+                byte: if tag == "guarded" {
+                    Some(number(field(5)?)?)
+                } else {
+                    None
+                },
                 name: field(3)?.to_owned(),
                 receiver: Receiver::decode(field(4)?)?,
             },
@@ -1115,12 +1202,18 @@ impl Facts {
                     value,
                     derives,
                     plain_default,
-                } => record.extend([
-                    "struct".to_owned(),
-                    flag(*value),
-                    codec::record(derives),
-                    flag(*plain_default),
-                ]),
+                    fields,
+                } => {
+                    record.extend([
+                        "struct".to_owned(),
+                        flag(*value),
+                        codec::record(derives),
+                        flag(*plain_default),
+                    ]);
+                    for (name, ty) in fields {
+                        record.extend([name.clone(), ty.encode()]);
+                    }
+                }
                 ItemKind::Enum {
                     derives,
                     plain_default,
@@ -1166,6 +1259,7 @@ impl Facts {
                 variant.name.clone(),
                 variant.uid.clone(),
                 conjuncts(&variant.cfg),
+                flag(variant.tuple),
             ]);
         }
         for assoc in &self.assocs {
@@ -1339,6 +1433,12 @@ fn decode_item(record: &[String]) -> Option<Item> {
         // A record without the flag reads as no plain `Default`, which
         // proves less.
         "struct" => ItemKind::Struct {
+            fields: record
+                .get(10..)
+                .unwrap_or_default()
+                .chunks(2)
+                .map(|pair| Some((pair[0].clone(), TypeRef::decode(pair.get(1)?)?)))
+                .collect::<Option<_>>()?,
             value: !field(7)?.is_empty(),
             derives: list(8)?,
             plain_default: field(9).is_some_and(|flag| !flag.is_empty()),
@@ -1387,6 +1487,7 @@ fn decode_item(record: &[String]) -> Option<Item> {
 fn decode_variant(record: &[String]) -> Option<Variant> {
     let field = |i: usize| record.get(i).map(String::as_str);
     Some(Variant {
+        tuple: field(5) == Some("1"),
         item: number(field(1)?)?,
         name: field(2)?.to_owned(),
         uid: field(3)?.to_owned(),
@@ -1731,6 +1832,8 @@ mod contract_tests {
                 scope: 2,
                 cfg: Vec::new(),
                 form: Form::Method {
+                    local: None,
+                    byte: None,
                     name: "go".to_owned(),
                     receiver: Receiver::Type(TypeRef {
                         scope: 1,
@@ -1753,12 +1856,14 @@ mod contract_tests {
                 scope: 1,
                 cfg: Vec::new(),
                 form: Form::Method {
+                    local: None,
+                    byte: Some(71),
                     name: "run".to_owned(),
                     receiver: Receiver::Ctor {
                         scope: 1,
                         path: vec!["Self".to_owned()],
                         method: "new".to_owned(),
-                        unwrapped: true,
+                        projection: Projection::Unwrapped,
                     },
                 },
             },
@@ -1852,6 +1957,7 @@ mod contract_tests {
                     uid: "#B#struct".to_owned(),
                     vis: Vis::Public,
                     kind: ItemKind::Struct {
+                        fields: Vec::new(),
                         value: true,
                         derives: vec!["Debug".to_owned(), "Default".to_owned()],
                         plain_default: true,
@@ -1888,6 +1994,7 @@ mod contract_tests {
                 },
             ],
             variants: vec![Variant {
+                tuple: true,
                 cfg: vec!["feature=\"x\"".to_owned()],
                 item: 0,
                 name: "V".to_owned(),

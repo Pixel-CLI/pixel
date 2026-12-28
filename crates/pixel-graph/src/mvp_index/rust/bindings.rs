@@ -16,7 +16,7 @@ use tree_sitter::Node;
 
 use super::extract::Walker;
 use super::types::{self, named_children, rooted_at, segments, text};
-use super::{Receiver, SelfKind, TypeRef};
+use super::{Projection, Receiver, SelfKind, TypeRef};
 
 /// A local or parameter binds the name at the site.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -45,17 +45,19 @@ pub enum Bound {
 /// last one winning), pattern and closure up to the function's parameters;
 /// `None` when no local binds it, and it is an item's name.
 pub fn local(w: &Walker, site: Node, ident: &str) -> Option<Bound> {
-    local_until(w, site, ident, false)
+    local_until(w, site, ident, false).map(|(bound, _)| bound)
 }
 
 /// A query following a parameter already knows its declaration. Only a
 /// binding between the use and that parameter can intercept the value.
-pub(super) fn local_until(
+/// Return the scope-introducing node too so the caller view can trace
+/// the exact declaration of an argument passed to drop.
+pub(super) fn local_until<'a>(
     w: &Walker,
-    site: Node,
+    site: Node<'a>,
     ident: &str,
     before_params: bool,
-) -> Option<Bound> {
+) -> Option<(Bound, Node<'a>)> {
     let at = site.start_byte();
     let mut node = site;
     while let Some(parent) = node.parent() {
@@ -67,7 +69,7 @@ pub(super) fn local_until(
                         && child.end_byte() <= at
                         && let Some(binding) = let_binding(w, child, ident)
                     {
-                        bound = Some(binding);
+                        bound = Some((binding, child));
                     }
                 }
                 if bound.is_some() {
@@ -78,7 +80,7 @@ pub(super) fn local_until(
             "function_item" | "closure_expression" => {
                 let params = parent.child_by_field_name("parameters");
                 if let Some(binding) = params.and_then(|p| params_binding(w, p, ident)) {
-                    return Some(binding);
+                    return Some((binding, parent));
                 }
                 if parent.kind() == "function_item" {
                     return None;
@@ -86,17 +88,17 @@ pub(super) fn local_until(
             }
             "for_expression" => {
                 if is_field(parent, "body", node) && field_binds(w, parent, "pattern", ident) {
-                    return Some(Bound::Untyped);
+                    return Some((Bound::Untyped, parent));
                 }
             }
             "match_arm" => {
                 if field_binds(w, parent, "pattern", ident) {
-                    return Some(Bound::Untyped);
+                    return Some((Bound::Untyped, parent));
                 }
             }
             "if_expression" | "while_expression" => {
                 if condition_binds(w, parent, node, site, ident) {
-                    return Some(Bound::Untyped);
+                    return Some((Bound::Untyped, parent));
                 }
             }
             kind if is_item(kind) => return None,
@@ -325,18 +327,115 @@ pub fn pattern_binds(src: &[u8], pattern: Node, ident: &str) -> bool {
 /// The type a method call's receiver is when the code states it (v1's
 /// `rust_receiver_type`): `self`, a local whose binding states a type, or a
 /// constructor written as the receiver itself (`Runner::new(root).run()`).
-pub fn receiver(w: &Walker, call: Node, value: Node) -> Receiver {
-    match value.kind() {
+pub fn receiver(w: &Walker, call: Node, value: Node) -> (Receiver, Option<u32>) {
+    let mut local = None;
+    let receiver = match value.kind() {
         "self" => self_receiver(w, call),
-        "identifier" => match local(w, call, &text(w.src, value)) {
-            Some(Bound::Typed(receiver, _)) => receiver,
+        "field_expression" => named_fields(w, call, value).unwrap_or(Receiver::Unknown),
+        "identifier" => match local_until(w, call, &text(w.src, value), false) {
+            Some((Bound::Typed(receiver, _), _)) => receiver,
+            Some((Bound::Untyped, binding)) => {
+                // A let chain may bind the same name twice. Never group
+                // its calls by the shared if/while node.
+                let eligible = match binding.kind() {
+                    "let_declaration" => binding.child_by_field_name("type").is_none(),
+                    "match_arm" | "for_expression" => true,
+                    "if_expression" | "while_expression" => binding
+                        .child_by_field_name("condition")
+                        .is_some_and(|c| c.kind() == "let_condition"),
+                    _ => false,
+                };
+                if eligible && !binding.has_error() {
+                    local = u32::try_from(binding.start_byte()).ok();
+                }
+                Receiver::Unknown
+            }
             _ => Receiver::Unknown,
         },
         "call_expression" | "struct_expression" | "try_expression" => {
             constructed(w, value).unwrap_or(Receiver::Unknown)
         }
         _ => Receiver::Unknown,
+    };
+    (receiver, local)
+}
+
+/// Rust Reference, "Field access expressions". Walk only named projections.
+/// A call, index, tuple field or typed self needs its own receiver rules.
+fn named_fields(w: &Walker, call: Node, mut value: Node) -> Option<Receiver> {
+    let mut path = Vec::new();
+    while value.kind() == "field_expression" {
+        let field = value.child_by_field_name("field")?;
+        if field.kind() != "field_identifier" || path.len() == super::resolve::DEPTH as usize {
+            return None;
+        }
+        path.push(text(w.src, field));
+        value = value.child_by_field_name("value")?;
     }
+    path.reverse();
+    match value.kind() {
+        "self"
+            if matches!(
+                self_receiver(w, call),
+                Receiver::SelfValue | Receiver::RefSelf | Receiver::MutSelf
+            ) =>
+        {
+            Some(Receiver::SelfField(path))
+        }
+        "identifier" => Some(Receiver::ParameterField(
+            parameter_type(w, call, value)?,
+            path,
+        )),
+        _ => None,
+    }
+}
+
+/// Rust Reference, "Scopes" and "Raw identifiers". Read the type where
+/// the parameter is written. Both spellings of its name can be shadowed.
+fn parameter_type(w: &Walker, call: Node, value: Node) -> Option<TypeRef> {
+    let name = text(w.src, value);
+    let (Bound::Typed(Receiver::Type(ty), _), owner) = local_until(w, call, &name, false)? else {
+        return None;
+    };
+    if owner.kind() != "function_item" {
+        return None;
+    }
+    let alternate = name
+        .strip_prefix("r#")
+        .map_or_else(|| format!("r#{name}"), str::to_owned);
+    if local_until(w, call, &alternate, true).is_some() {
+        return None;
+    }
+    // Conditional parameters may bind one name to different types.
+    let params = owner.child_by_field_name("parameters")?;
+    if params.has_error()
+        || named_children(params)
+            .iter()
+            .any(|n| n.kind() == "attribute_item")
+    {
+        return None;
+    }
+    // A statement macro can expand to a let binding using a name supplied
+    // by the caller. Check enclosing blocks up to the parameter only.
+    for block in std::iter::successors(call.parent(), Node::parent)
+        .take_while(|node| *node != owner)
+        .filter(|node| node.kind() == "block")
+    {
+        for stmt in named_children(block) {
+            if stmt.end_byte() > call.start_byte() {
+                break;
+            }
+            if stmt.kind() == "macro_invocation"
+                || (stmt.kind() == "expression_statement"
+                    && named_children(stmt)
+                        .iter()
+                        .any(|n| n.kind() == "macro_invocation"))
+            {
+                return None;
+            }
+        }
+    }
+    Some(ty)
 }
 
 /// `self` in the function around `call`: the impl's type, or the type a
@@ -388,23 +487,35 @@ pub fn constructed(w: &Walker, value: Node) -> Option<Receiver> {
             })
         }
         "call_expression" => match unwrapped(w, value) {
-            Some(call) => associated_call(w, call, true),
-            None => associated_call(w, value, false),
+            Some(call) => associated_call(w, call, Projection::Unwrapped),
+            None => associated_call(w, value, Projection::Direct),
         },
         "try_expression" => {
             let operand = named_children(value).into_iter().next()?;
-            (operand.kind() == "call_expression")
-                .then(|| associated_call(w, operand, true))
-                .flatten()
+            if operand.kind() != "call_expression" {
+                return None;
+            }
+            // std::result::Result::map_err consumes self and preserves Ok(T).
+            // A same-named trait method on Option need not. Keep that
+            // distinction until lookup proves the constructor's return type.
+            let function = operand.child_by_field_name("function")?;
+            if function.kind() == "field_expression"
+                && text(w.src, function.child_by_field_name("field")?) == "map_err"
+            {
+                let inner = function.child_by_field_name("value")?;
+                return (inner.kind() == "call_expression")
+                    .then(|| associated_call(w, inner, Projection::MapErr))
+                    .flatten();
+            }
+            associated_call(w, operand, Projection::Unwrapped)
         }
         _ => None,
     }
 }
 
-/// `T::f(…)` as a [`Receiver::Ctor`], `unwrapped` when the value is what
-/// `?`, `.unwrap()` or `.expect(…)` takes out of what it returns. A path
+/// `T::f(…)` as a [`Receiver::Ctor`], with any success projection. A path
 /// rooted at a generic parameter names whatever the parameter is.
-fn associated_call(w: &Walker, call: Node, unwrapped: bool) -> Option<Receiver> {
+fn associated_call(w: &Walker, call: Node, projection: Projection) -> Option<Receiver> {
     let function = call.child_by_field_name("function")?;
     if function.kind() != "scoped_identifier" {
         return None;
@@ -415,7 +526,7 @@ fn associated_call(w: &Walker, call: Node, unwrapped: bool) -> Option<Receiver> 
         scope: w.scope_at(call),
         path,
         method,
-        unwrapped,
+        projection,
     })
 }
 

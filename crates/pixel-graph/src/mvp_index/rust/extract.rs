@@ -145,6 +145,95 @@ pub(crate) fn callback_name_visible(src: &[u8], node: Node, name: &str, paramete
     bindings::local_until(&Walker::new(src), node, name, parameter).is_none()
 }
 
+/// Rust Reference, "Method-call expressions". An inherent method
+/// requiring a borrow may be preceded by a trait candidate. Expose the
+/// adjustment as a possibility only. Never feed it into exact resolution.
+pub(crate) fn borrow_path(src: &[u8], caller: Node, target: Node) -> Option<&'static str> {
+    let owner = caller.parent()?.parent()?;
+    let provider = target.parent()?.parent()?;
+    for item in [owner, provider] {
+        if item.kind() != "impl_item"
+            || item.parent()?.kind() != "source_file"
+            || !item
+                .child_by_field_name("type")
+                .is_some_and(|ty| matches!(ty.kind(), "type_identifier" | "generic_type"))
+        {
+            return None;
+        }
+    }
+    if provider.child_by_field_name("trait").is_some()
+        || (owner != provider
+            && (owner.child_by_field_name("trait").is_none()
+                || impl_key(src, owner)? != impl_key(src, provider)?))
+    {
+        return None;
+    }
+    let walker = Walker::new(src);
+    for node in [owner, provider, caller, target] {
+        for attr in attribute_items(node) {
+            if !walker.conjuncts(attr).is_empty()
+                || !applied(src, attr)?.iter().all(|a| inert(&a.path))
+            {
+                return None;
+            }
+        }
+    }
+    match (walker.self_kind(caller), walker.self_kind(target)) {
+        (SelfKind::Value, SelfKind::Ref) => Some("self -> &self"),
+        (SelfKind::Value, SelfKind::RefMut) => Some("self -> &mut self"),
+        (SelfKind::RefMut, SelfKind::Ref) => Some("&mut self -> &self"),
+        _ => None,
+    }
+}
+
+/// Keep explicit lifetime parameters and bounds when comparing two
+/// implementation headers. A where clause or macro needs a richer model.
+fn impl_key<'a>(src: &'a [u8], node: Node) -> Option<(&'a [u8], &'a [u8])> {
+    if node.has_error()
+        || named_children(node)
+            .iter()
+            .any(|n| n.kind() == "where_clause")
+    {
+        return None;
+    }
+    let ty = node.child_by_field_name("type")?;
+    let params = node
+        .child_by_field_name("type_parameters")
+        .map_or(&[][..], |p| &src[p.byte_range()]);
+    let key = (params, &src[ty.byte_range()]);
+    if [key.0, key.1]
+        .iter()
+        .any(|s| s.contains(&b'!') || s.contains(&b'#'))
+    {
+        return None;
+    }
+    Some(key)
+}
+
+/// Keep the same first receiver step on both sides of a method query.
+pub(crate) fn same_receiver(src: &[u8], caller: Node, target: Node) -> bool {
+    let walker = Walker::new(src);
+    let kind = walker.self_kind(caller);
+    matches!(kind, SelfKind::Value | SelfKind::Ref | SelfKind::RefMut)
+        && kind == walker.self_kind(target)
+}
+
+/// Reuse extraction's interpretation of the attributes on this item or
+/// expression. A caller query must not guess a build target.
+pub(crate) fn item_guards(src: &[u8], node: Node) -> Vec<String> {
+    let walker = Walker::new(src);
+    attribute_items(node)
+        .into_iter()
+        .flat_map(|a| walker.conjuncts(a))
+        .collect()
+}
+
+/// The innermost binding, including patterns which shadow a guard.
+pub(crate) fn binding_origin<'a>(src: &[u8], node: Node<'a>) -> Option<Node<'a>> {
+    bindings::local_until(&Walker::new(src), node, &text(src, node), false)
+        .map(|(_, origin)| origin)
+}
+
 impl<'a> Walker<'a> {
     fn new(src: &'a [u8]) -> Walker<'a> {
         Walker {
@@ -706,26 +795,12 @@ impl<'a> Walker<'a> {
                     plain_top_level: true,
                     ..
                 }
-            ) || node.has_error()
-                || named_children(node)
-                    .iter()
-                    .any(|n| n.kind() == "where_clause")
-            {
+            ) {
                 continue;
             }
-            let Some(ty) = node.child_by_field_name("type") else {
+            let Some(key) = impl_key(self.src, node) else {
                 continue;
             };
-            let params = node
-                .child_by_field_name("type_parameters")
-                .map_or(&[][..], |p| &self.src[p.byte_range()]);
-            let key = (params, &self.src[ty.byte_range()]);
-            if [key.0, key.1]
-                .iter()
-                .any(|s| s.contains(&b'!') || s.contains(&b'#'))
-            {
-                continue;
-            }
             if node.child_by_field_name("trait").is_some() {
                 traits.push((id, key));
             } else {
@@ -829,6 +904,37 @@ impl<'a> Walker<'a> {
         self.close();
     }
 
+    /// Rust Reference, "Field access expressions" and "Attribute macros".
+    /// A top-level struct has no enclosing item that can rewrite it.
+    /// A derive may add items but cannot replace the input struct.
+    fn declared_fields(&self, node: Node) -> Vec<(String, TypeRef)> {
+        let Some(body) = node.child_by_field_name("body") else {
+            return Vec::new();
+        };
+        if body.kind() != "field_declaration_list"
+            || !node.parent().is_some_and(|p| p.kind() == "source_file")
+            || !attribute_items(node).into_iter().all(|item| {
+                applied(self.src, item).is_some_and(|attrs| {
+                    attrs.iter().all(|a| {
+                        inert(&a.path) || matches!(a.path.as_slice(), [name] if name == "derive")
+                    })
+                })
+            })
+        {
+            return Vec::new();
+        }
+        let generics = generics_at(self.src, node);
+        named_children(body)
+            .into_iter()
+            .filter(|f| f.kind() == "field_declaration" && attribute_items(*f).is_empty())
+            .filter_map(|f| {
+                let name = self.field(f, "name")?;
+                let layers = types::layers(self.src, f.child_by_field_name("type")?, &generics);
+                (!layers.is_empty()).then_some((name, TypeRef { scope: 0, layers }))
+            })
+            .collect()
+    }
+
     fn structure(&mut self, node: Node, depth: usize) {
         let Some(name) = self.field(node, "name") else {
             return;
@@ -840,6 +946,7 @@ impl<'a> Walker<'a> {
         let (derives, plain_default) = self.derives(node);
         let vis = self.vis(node);
         let kind = ItemKind::Struct {
+            fields: self.declared_fields(node),
             value,
             derives,
             plain_default,
@@ -883,6 +990,9 @@ impl<'a> Walker<'a> {
         let (def, uid) = self.def(SymbolKind::Variant, &format!("{enum_name}::{name}"), node);
         let cfg = self.cfg_now();
         self.facts.variants.push(Variant {
+            tuple: node
+                .child_by_field_name("body")
+                .is_some_and(|body| body.kind() == "ordered_field_declaration_list"),
             item,
             name,
             uid,
@@ -1313,7 +1423,7 @@ impl<'a> Walker<'a> {
                 };
                 let name = text(self.src, field);
                 let value = function.child_by_field_name("value");
-                let receiver = value.map_or(super::Receiver::Unknown, |value| {
+                let (receiver, local) = value.map_or((super::Receiver::Unknown, None), |value| {
                     bindings::receiver(self, call, value)
                 });
                 let shown = value
@@ -1323,7 +1433,13 @@ impl<'a> Walker<'a> {
                     EdgeKind::Call,
                     line(field),
                     format!("{shown}.{name}"),
-                    Form::Method { name, receiver },
+                    Form::Method {
+                        local,
+                        name,
+                        receiver,
+                        byte: (!self.cfg.is_empty() && shown == "self")
+                            .then_some(field.start_byte() as u32),
+                    },
                 );
             }
             "generic_function" => {

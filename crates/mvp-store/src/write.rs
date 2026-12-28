@@ -307,6 +307,38 @@ fn apply(conn: &mut Connection, delta: &Delta) -> Result<(), StoreError> {
                 edge.dst,
             ])?;
         }
+        // An unchanged scan keeps the previous set. Never let a partial
+        // publisher recycle a symbol id under a hint to the old symbol.
+        if delta.call_hints.is_some()
+            || !delta.drop.is_empty()
+            || !delta.add.is_empty()
+            || !delta.redirect.is_empty()
+        {
+            tx.execute("DELETE FROM call_hints", [])?;
+        }
+        if let Some(hints) = &delta.call_hints {
+            let mut add = tx.prepare(
+                "INSERT INTO call_hints (dst, src, line, evidence, witness)
+                 VALUES ((SELECT id FROM symbols WHERE uid=?1),
+                         (SELECT id FROM symbols WHERE uid=?2), ?3, ?4, ?5)
+                 ON CONFLICT(dst,src,line,evidence,witness) DO NOTHING",
+            )?;
+            for hint in hints {
+                let (evidence, witness) = match &hint.evidence {
+                    mvp_model::CallEvidence::Macro => (crate::schema::HINT_MACRO, ""),
+                    mvp_model::CallEvidence::CrateRoot(path) => {
+                        (crate::schema::HINT_ROOT, path.as_str())
+                    }
+                    mvp_model::CallEvidence::SameLocal(name) => {
+                        (crate::schema::HINT_PEER, name.as_str())
+                    }
+                    mvp_model::CallEvidence::ExternPrelude(name) => {
+                        (crate::schema::HINT_WILDCARD, name.as_str())
+                    }
+                };
+                add.execute(params![hint.dst, hint.src, hint.line, evidence, witness])?;
+            }
+        }
         let mut meta = tx.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)")?;
         let provenance = &delta.provenance;
         meta.execute(["generation", &provenance.generation])?;

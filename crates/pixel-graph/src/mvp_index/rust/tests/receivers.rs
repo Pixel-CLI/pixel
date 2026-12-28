@@ -8,7 +8,7 @@
 //! (decision 1), and a constructor as such, so resolution can check that it
 //! returns `Self`.
 
-use super::super::{Form, Layer, Receiver, TypeRef};
+use super::super::{Form, Layer, Projection, Receiver, TypeRef};
 use super::*;
 
 /// The receiver of every call to `callee`, by line.
@@ -18,7 +18,7 @@ fn receivers(src: &str, callee: &str) -> Vec<(u32, Receiver)> {
         .iter()
         .zip(contexts(&x))
         .filter_map(|(site, context)| match context.form {
-            Form::Method { name, receiver } if name == callee => Some((site.line, receiver)),
+            Form::Method { name, receiver, .. } if name == callee => Some((site.line, receiver)),
             _ => None,
         })
         .collect()
@@ -45,20 +45,20 @@ fn typed(scope: u32, paths: &[&str]) -> Receiver {
 }
 
 fn ctor(scope: u32, path: &str, method: &str) -> Receiver {
-    call(scope, path, method, false)
+    call(scope, path, method, Projection::Direct)
 }
 
 /// What `?`, `.unwrap()` or `.expect(…)` takes out of `path::method(…)`.
 fn unwrapped(scope: u32, path: &str, method: &str) -> Receiver {
-    call(scope, path, method, true)
+    call(scope, path, method, Projection::Unwrapped)
 }
 
-fn call(scope: u32, path: &str, method: &str, unwrapped: bool) -> Receiver {
+fn call(scope: u32, path: &str, method: &str, projection: Projection) -> Receiver {
     Receiver::Ctor {
         scope,
         path: path.split("::").map(str::to_owned).collect(),
         method: method.to_owned(),
-        unwrapped,
+        projection,
     }
 }
 
@@ -129,7 +129,6 @@ fn a_local_without_a_stated_type_is_unknown() {
         "fn wrapped_param(Wrapper(runner): Wrapper) { runner.current_branch(); }",
         "fn shorthand(runner: &GitRunner) { let Pair { runner, .. } = p; runner.current_branch(); }",
         "fn generic<R: Branch>(runner: R) { runner.current_branch(); }",
-        "fn field(&self) { self.runner.current_branch(); }",
     ]
     .join("\n");
     // v1 kept the expression (`.runner`); the MVP records nothing known. Two
@@ -143,7 +142,61 @@ fn a_local_without_a_stated_type_is_unknown() {
             line
         })
         .collect();
-    assert_eq!(unknown, (1..=15).collect::<Vec<u32>>());
+    assert_eq!(unknown, (1..=14).collect::<Vec<u32>>());
+}
+
+#[test]
+fn named_fields_keep_their_declaration_order_and_parameter_type() {
+    let source = [
+        "fn field(&self) { self.runner.current_branch(); }",
+        "fn nested(&self) { self.other.runner.current_branch(); }",
+        "fn other(&self, x: X) { x.runner.current_branch(); }",
+        "fn boxed(self: Box<Self>) { self.runner.current_branch(); }",
+        "fn tuple(&self) { self.0.runner.current_branch(); }",
+        "fn method(&self) { self.other().runner.current_branch(); }",
+        "fn deep(&self) { self.one.two.three.current_branch(); }",
+    ]
+    .join("\n");
+    let Receiver::Type(param) = typed(0, &["X"]) else {
+        unreachable!()
+    };
+    assert_eq!(
+        receivers(&source, "current_branch"),
+        [
+            (1, Receiver::SelfField(vec!["runner".to_owned()])),
+            (
+                2,
+                Receiver::SelfField(vec!["other".to_owned(), "runner".to_owned()])
+            ),
+            (
+                3,
+                Receiver::ParameterField(param, vec!["runner".to_owned()])
+            ),
+            (4, Receiver::Unknown),
+            (5, Receiver::Unknown),
+            (6, Receiver::Unknown),
+            (
+                7,
+                Receiver::SelfField(vec!["one".to_owned(), "two".to_owned(), "three".to_owned()])
+            ),
+        ]
+    );
+}
+
+#[test]
+fn the_field_walk_abstains_instead_of_truncating_the_receiver() {
+    let limit = super::super::resolve::DEPTH as usize;
+    let fields = ".next".repeat(limit);
+    let source = format!(
+        "fn at(&self) {{ self{fields}.run(); }}\nfn over(&self) {{ self{fields}.next.run(); }}"
+    );
+    assert_eq!(
+        receivers(&source, "run"),
+        [
+            (1, Receiver::SelfField(vec!["next".to_owned(); limit])),
+            (2, Receiver::Unknown),
+        ]
+    );
 }
 
 #[test]

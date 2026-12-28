@@ -237,13 +237,12 @@ pub fn plan(
             }
         };
         // An equally long path may now name a different item at the same byte.
-        if sites
-            .iter()
-            .any(|site| site.kind == SiteKind::Reference && site.site_byte.is_some())
-            && !store
-                .file_by_path(&path)
-                .map_err(|e| e.to_string())?
-                .is_some_and(|file| file.blob_oid == crate::build::content_oid(&content))
+        if sites.iter().any(|site| {
+            site.site_byte.is_some() && (site.kind == SiteKind::Reference || path.ends_with(".rs"))
+        }) && !store
+            .file_by_path(&path)
+            .map_err(|e| e.to_string())?
+            .is_some_and(|file| file.blob_oid == crate::build::content_oid(&content))
         {
             return Err(format!(
                 "rename: {path} changed since indexing its function binding"
@@ -415,15 +414,29 @@ fn verify_site(
             let start = byte as usize;
             let end = start + sym.name.len();
             let token = tree.root_node().named_descendant_for_byte_range(start, end);
-            // The initializer owns this rename. Do not select an unrelated
-            // qualified call just because it shares a line with this local.
+            // A guarded self call owns only its field token. For a call
+            // through a local the initializer owns the rename instead.
             if site.kind == SiteKind::Call && extract::lang_of_file(path, content) == Some("rust") {
-                if !token.is_some_and(|node| {
+                let Some(node) = token.filter(|node| {
                     node.start_byte() == start
                         && node.end_byte() == end
-                        && is_identifier_named(node, &sym.name, content)
-                        && crate::mvp_index::rust::calls_local_item(content, node)
+                        && is_identifier_named(*node, &sym.name, content)
+                        && !in_text_node(*node)
+                }) else {
+                    skip(
+                        plan,
+                        "Rust call no longer matches the stored byte offset (stale graph?)",
+                    );
+                    return;
+                };
+                if node.parent().is_some_and(|p| {
+                    p.kind() == "field_expression"
+                        && p.child_by_field_name("field") == Some(node)
+                        && p.child_by_field_name("value")
+                            .is_some_and(|value| value.kind() == "self")
                 }) {
+                    edits.push(edit_of(node, site));
+                } else if !crate::mvp_index::rust::calls_local_item(content, node) {
                     skip(
                         plan,
                         "local call no longer matches the stored byte offset (stale graph?)",

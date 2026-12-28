@@ -1412,3 +1412,1474 @@ pub fn run() {
         "{error}"
     );
 }
+
+#[test]
+fn explicit_drop_follows_the_owned_value_without_becoming_a_rename_site() {
+    const SOURCE: &str = "struct Guard;
+impl Drop for Guard {
+    fn drop(&mut self) {}
+}
+impl Guard {
+    fn open() -> Result<Self, ()> { Ok(Self) }
+    fn maybe() -> Option<Self> { Some(Self) }
+}
+fn release(slot: Guard) { drop(slot); }
+fn run() -> Result<(), ()> {
+    let lock = Guard::open()?;
+    drop(lock);
+    let guard = Guard::maybe();
+    drop(guard);
+    let Some(mut tty) = Guard::maybe() else { return Ok(()) };
+    drop(tty);
+    Ok(())
+}
+fn borrowed(slot: &Guard) { drop(slot); }
+fn shadow(slot: Guard) { let slot = 1; drop(slot); }
+fn blocker(slot: Guard) { let drop = |_| {}; drop(slot); }
+fn alias(slot: Guard) { use std::mem::forget as drop; drop(slot); }
+fn pattern(slot: Guard) { if let Some(slot) = Some(0) { drop(slot); } }
+fn wrong() { let guard = Guard::open(); drop(&guard); }
+fn generic<Guard>(slot: Guard) { drop(slot); }
+mod nested {
+    struct Guard;
+    fn unrelated(slot: Guard) { drop(slot); }
+}
+impl Guard {
+    async fn future() -> Option<Self> { None }
+    fn unrelated(_: fn() -> Option<Self>) -> u32 { 0 }
+}
+fn unrelated() {
+    let a = Guard::future();
+    let b = Guard::unrelated(Guard::maybe);
+    drop(a);
+    drop(b);
+}
+";
+    let (_dir, root, db) = built(RustSource::Mvp);
+    let file = root.join("src/lib.rs");
+    let shifted = SOURCE.replace("drop(lock);", "drop(&lock);");
+    saves_store_what_a_full_build_stores(
+        &root,
+        &db,
+        &[
+            ("src/lib.rs", Some(SOURCE)),
+            ("src/lib.rs", Some(&shifted)),
+            ("src/lib.rs", Some(SOURCE)),
+        ],
+    );
+    let hits = || {
+        let store = GraphStore::open(&db).unwrap();
+        let target = id(&store, "src/lib.rs", "Guard::drop");
+        let sym = store.symbol_by_id(target).unwrap().unwrap();
+        let via =
+            pixel_graph::mvp_adapter::rust_via::indirect_callers(&root, &store, &sym).unwrap();
+        assert!(
+            store
+                .edges_to(target, Some(EdgeKind::Calls))
+                .unwrap()
+                .is_empty()
+        );
+        let mut found: Vec<_> = via
+            .into_iter()
+            .map(|(edge, label)| {
+                assert_eq!(edge.tier, Tier::Probable);
+                assert_eq!(edge.dst_id, target);
+                assert_eq!(
+                    edge.src_id,
+                    id(
+                        &store,
+                        "src/lib.rs",
+                        if edge.site_line == 9 {
+                            "release"
+                        } else {
+                            "run"
+                        }
+                    )
+                );
+                (edge.site_line, label)
+            })
+            .collect();
+        found.sort_unstable();
+        found
+    };
+    let mut expected = vec![
+        (9, "drop(slot)".into()),
+        (12, "drop(lock)".into()),
+        (14, "drop(guard) -> Option<Guard>".into()),
+        (16, "drop(tty)".into()),
+    ];
+    assert_eq!(hits(), expected);
+    fs::write(&file, shifted).unwrap();
+    assert!(hits().is_empty(), "a stale graph cannot prove a binding");
+    update_file(&root, &db, "src/lib.rs").unwrap();
+    expected.remove(1);
+    assert_eq!(hits(), expected);
+    fs::write(file, format!("use std::mem::forget as drop;\n{SOURCE}")).unwrap();
+    update_file(&root, &db, "src/lib.rs").unwrap();
+    assert!(
+        hits().is_empty(),
+        "an imported function shadows the prelude"
+    );
+}
+
+#[test]
+fn opposite_cfg_methods_keep_distinct_callers_and_rename_sites_across_saves() {
+    const SOURCE: &str = "pub struct Dir;
+impl Dir {
+    #[cfg(not(alternate))]
+    fn link_dir(&self) {}
+    #[cfg(alternate)]
+    fn link_dir(&self) {}
+    #[cfg(not(alternate))]
+    fn primary(&self) { self.link_dir(); } fn shared(&self) { self.link_dir(); }
+    #[cfg(alternate)]
+    fn secondary(&self) { self.link_dir(); }
+}
+";
+    let (_dir, root, db) = built(RustSource::Mvp);
+    let ungated = SOURCE.replace("#[cfg(alternate)]\n    fn secondary", "\n    fn secondary");
+    saves_store_what_a_full_build_stores(
+        &root,
+        &db,
+        &[("src/lib.rs", Some(SOURCE)), ("src/lib.rs", Some(&ungated))],
+    );
+    assert_eq!(
+        unresolved_named(&db, "link_dir"),
+        [
+            "src/lib.rs link_dir 10 .self",
+            "src/lib.rs link_dir 8 .self"
+        ]
+    );
+    saves_store_what_a_full_build_stores(&root, &db, &[("src/lib.rs", Some(SOURCE))]);
+    let store = GraphStore::open(&db).unwrap();
+    for (name, decl, site) in [("primary", 4, 8), ("secondary", 6, 10)] {
+        let caller = id(&store, "src/lib.rs", &format!("Dir::{name}"));
+        let calls = store.edges_from(caller, Some(EdgeKind::Calls)).unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!((calls[0].site_line, calls[0].tier), (site, Tier::Exact));
+        let target = store.symbol_by_id(calls[0].dst_id).unwrap().unwrap();
+        assert_eq!(target.start_line, decl);
+        let plan = pixel_graph::rename::plan(&store, &root, &target, "create_dir").unwrap();
+        let mut edited = SOURCE.to_owned();
+        for edit in plan.files["src/lib.rs"].iter().rev() {
+            edited.replace_range(edit.start_byte..edit.end_byte, "create_dir");
+        }
+        let mut expected = SOURCE.lines().map(str::to_owned).collect::<Vec<_>>();
+        for row in [decl, site] {
+            let value = &mut expected[row as usize - 1];
+            *value = value.replacen("link_dir", "create_dir", 1);
+        }
+        assert_eq!(edited, format!("{}\n", expected.join("\n")));
+    }
+    // The token still matches at the same byte, but the guard has changed.
+    fs::write(
+        root.join("src/lib.rs"),
+        SOURCE.replace("not(alternate)", "not(something)"),
+    )
+    .unwrap();
+    let target = store
+        .symbol_by_uid("src/lib.rs#Dir::link_dir#method")
+        .unwrap()
+        .unwrap();
+    let error = pixel_graph::rename::plan(&store, &root, &target, "create_dir").unwrap_err();
+    assert!(error.contains("src/lib.rs changed since indexing"));
+}
+
+#[test]
+fn shared_cfg_callers_explain_the_branch_in_scope_without_editing_shared_calls() {
+    const SOURCE: &str = "pub struct Dir;
+impl Dir {
+    #[cfg(x)] fn run(&self) {}
+    #[cfg(not(x))] fn run(&self) {}
+    fn shared(&self) { self.run(); }
+    #[cfg(x)] fn first(&self) { self.run(); } fn other_borrow(&mut self) { self.run(); }
+}
+fn a() {
+    #[cfg(x)] fn imp() {}
+    #[cfg(not(x))] fn imp() {}
+    imp();
+}
+fn b() {
+    #[cfg(x)] fn imp() {}
+    #[cfg(not(x))] fn imp() {}
+    imp();
+    let imp = || {};
+    imp();
+}
+#[cfg(unix)] fn pick() {}
+#[cfg(windows)] fn pick() {}
+#[cfg(not(any(unix, windows)))] fn pick() {}
+fn select() { use std::io::IsTerminal; pick(); }
+fn shadow(pick: fn()) { pick(); }
+fn local() { use other::pick; pick(); }
+mod other { pub fn pick() {} fn call() { pick(); } }
+fn guarded() { #[cfg(unix)] pick(); }
+impl Dir { fn ambiguous(&mut self) { self.run(); } }
+fn unconnected() { fn imp() {} imp(); }
+fn alias() { use other::pick as pick; pick(); }
+fn glob() { use other::*; pick(); }
+";
+    let (_dir, root, db) = built(RustSource::Mvp);
+    let path = "src/lib.rs";
+    let changed = SOURCE
+        .replace("cfg(not(x))", "cfg(y)")
+        .replace("cfg(windows)", "cfg(other)");
+    saves_store_what_a_full_build_stores(&root, &db, &[(path, Some(SOURCE))]);
+    let hits = || {
+        let store = GraphStore::open(&db).unwrap();
+        let file = store.file_by_path(path).unwrap().unwrap();
+        let mut found = vec![];
+        for sym in store.symbols_in_file(file.id).unwrap() {
+            for (edge, label) in
+                pixel_graph::mvp_adapter::rust_via::indirect_callers(&root, &store, &sym).unwrap()
+            {
+                assert_eq!(edge.tier, Tier::Probable);
+                assert_eq!(edge.dst_id, sym.id);
+                assert_eq!(edge.site_byte, None);
+                let caller = store.symbol_by_id(edge.src_id).unwrap().unwrap();
+                found.push((sym.start_line, caller.name, edge.site_line, label));
+            }
+        }
+        found.sort();
+        found
+    };
+    let expected = vec![
+        (3, "shared".into(), 5, "cfg(x)".into()),
+        (4, "shared".into(), 5, "cfg(not(x))".into()),
+        (9, "a".into(), 11, "cfg(x)".into()),
+        (10, "a".into(), 11, "cfg(not(x))".into()),
+        (14, "b".into(), 16, "cfg(x)".into()),
+        (15, "b".into(), 16, "cfg(not(x))".into()),
+        (20, "select".into(), 23, "cfg(unix)".into()),
+        (21, "select".into(), 23, "cfg(windows)".into()),
+        (
+            22,
+            "select".into(),
+            23,
+            "cfg(not(any(unix,windows)))".into(),
+        ),
+    ];
+    assert_eq!(hits(), expected);
+    let store = GraphStore::open(&db).unwrap();
+    let target = store
+        .symbol_by_uid("src/lib.rs#Dir::run#method")
+        .unwrap()
+        .unwrap();
+    let plan = pixel_graph::rename::plan(&store, &root, &target, "launch").unwrap();
+    let mut edited = SOURCE.to_owned();
+    for edit in plan.files[path].iter().rev() {
+        edited.replace_range(edit.start_byte..edit.end_byte, "launch");
+    }
+    assert_eq!(
+        edited,
+        SOURCE
+            .replacen("fn run", "fn launch", 1)
+            .replace("first(&self) { self.run", "first(&self) { self.launch")
+    );
+    fs::write(root.join(path), &changed).unwrap();
+    assert!(hits().is_empty(), "the indexed source has changed");
+    update_file(&root, &db, path).unwrap();
+    assert!(
+        hits().is_empty(),
+        "these alternatives need not be exhaustive"
+    );
+    fs::write(root.join(path), SOURCE).unwrap();
+    update_file(&root, &db, path).unwrap();
+    assert_eq!(hits(), expected);
+}
+
+#[test]
+fn a_possible_borrow_explains_the_receiver_without_claiming_an_earlier_trait_step() {
+    const SOURCE: &str = "struct Worker;
+impl Worker {
+    fn recv(&self) -> u8 { 11 }
+    fn send(&mut self) -> u8 { 33 }
+    fn run(&mut self) -> u8 { self.recv() }
+    fn owned(mut self) -> u8 { self.recv() + self.send() }
+}
+trait Run { fn alternative(&mut self) -> u8; }
+impl Run for Worker {
+    fn alternative(&mut self) -> u8 { self.recv() }
+}
+#[cfg(extra)]
+macro_rules! add {
+    () => {
+        trait Extra { fn recv(&mut self) -> u8; }
+        impl Extra for Worker { fn recv(&mut self) -> u8 { 22 } }
+    }
+}
+#[cfg(extra)]
+add!();
+struct Other;
+impl Other { fn run(&mut self) -> u8 { self.recv() } }
+mod hidden {
+    struct Worker;
+    impl Worker { fn run(&mut self) -> u8 { self.recv() } }
+}
+impl Worker {
+    #[cfg(extra)] fn conditional(&self) {}
+    fn invoke(&mut self) { self.conditional(); }
+}
+";
+    let (_dir, root, db) = built(RustSource::Mvp);
+    let path = "src/lib.rs";
+    let changed = SOURCE.replace("fn run(&mut self)", "fn run(&self)");
+    saves_store_what_a_full_build_stores(
+        &root,
+        &db,
+        &[
+            (path, Some(SOURCE)),
+            (path, Some(&changed)),
+            (path, Some(SOURCE)),
+        ],
+    );
+    let hits = |name: &str| {
+        let store = GraphStore::open(&db).unwrap();
+        let target = id(&store, path, &format!("Worker::{name}"));
+        let sym = store.symbol_by_id(target).unwrap().unwrap();
+        let mut found: Vec<_> =
+            pixel_graph::mvp_adapter::rust_via::indirect_callers(&root, &store, &sym)
+                .unwrap()
+                .into_iter()
+                .map(|(edge, label)| {
+                    assert_eq!(edge.tier, Tier::Probable);
+                    assert_eq!(edge.dst_id, target);
+                    assert_eq!(edge.receiver.as_deref(), Some(".self"));
+                    assert_eq!(edge.site_byte, None);
+                    let src = store.symbol_by_id(edge.src_id).unwrap().unwrap();
+                    (edge.site_line, src.name, label)
+                })
+                .collect();
+        found.sort();
+        found
+    };
+    let mut expected = vec![
+        (5, "run".into(), "&mut self -> &self".into()),
+        (6, "owned".into(), "self -> &self".into()),
+        (10, "alternative".into(), "&mut self -> &self".into()),
+    ];
+    assert_eq!(hits("recv"), expected);
+    assert_eq!(
+        hits("send"),
+        [(6, "owned".into(), "self -> &mut self".into())]
+    );
+    assert!(hits("conditional").is_empty());
+    let store = GraphStore::open(&db).unwrap();
+    let target = id(&store, path, "Worker::recv");
+    let sym = store.symbol_by_id(target).unwrap().unwrap();
+    assert!(
+        store
+            .edges_to(target, Some(EdgeKind::Calls))
+            .unwrap()
+            .is_empty()
+    );
+    let plan = pixel_graph::rename::plan(&store, &root, &sym, "renamed").unwrap();
+    assert_eq!(
+        plan.files[path].iter().map(|e| e.line).collect::<Vec<_>>(),
+        [3]
+    );
+    fs::write(root.join(path), changed).unwrap();
+    assert!(hits("recv").is_empty());
+    update_file(&root, &db, path).unwrap();
+    expected.remove(0);
+    assert_eq!(hits("recv"), expected);
+    let store = GraphStore::open(&db).unwrap();
+    let target = id(&store, path, "Worker::recv");
+    let calls = store.edges_to(target, Some(EdgeKind::Calls)).unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!((calls[0].tier, calls[0].site_line), (Tier::Exact, 5));
+    let conflict = format!(
+        "{SOURCE}\ntrait Earlier {{ fn recv(&mut self) -> u8; }}\nimpl Earlier for Worker {{ fn recv(&mut self) -> u8 {{ 22 }} }}"
+    );
+    fs::write(root.join(path), conflict).unwrap();
+    update_file(&root, &db, path).unwrap();
+    assert!(
+        hits("recv").is_empty(),
+        "a second visible method can win at the first receiver step"
+    );
+}
+
+#[test]
+fn trait_dispatch_explains_possible_implementations_but_skips_overridden_defaults() {
+    const SOURCE: &str = "trait Report {
+    fn value(&self) -> u8;
+    fn required(&self) -> u8;
+    fn via_default(&self) -> u8 { self.value() }
+}
+struct A;
+struct B;
+impl Report for A {
+    fn value(&self) -> u8 { 11 }
+    fn required(&self) -> u8 { self.value() }
+}
+impl Report for B {
+    fn value(&self) -> u8 { 22 }
+    fn required(&self) -> u8 { 33 }
+    fn via_default(&self) -> u8 { 44 }
+}
+trait Reader { fn read(&self) -> u8; }
+impl Reader for Box<dyn Report> {
+    fn read(&self) -> u8 { self.value() }
+}
+#[cfg(test)]
+macro_rules! add { () => {} }
+#[cfg(test)]
+add!();
+trait Other { fn value(&self) -> u8; }
+struct C;
+impl Other for C { fn value(&self) -> u8 { 55 } }
+";
+    let (_dir, root, db) = built(RustSource::Mvp);
+    let path = "src/lib.rs";
+    let changed = SOURCE.replace("fn via_default(&self) -> u8 { 44 }", "");
+    saves_store_what_a_full_build_stores(
+        &root,
+        &db,
+        &[
+            (path, Some(SOURCE)),
+            (path, Some(&changed)),
+            (path, Some(SOURCE)),
+        ],
+    );
+    let hits = |name: &str| {
+        let store = GraphStore::open(&db).unwrap();
+        let target = id(&store, path, &format!("{name}::value"));
+        let sym = store.symbol_by_id(target).unwrap().unwrap();
+        let direct = store.edges_to(target, Some(EdgeKind::Calls)).unwrap();
+        if name == "Report" {
+            assert_eq!(direct.len(), 1);
+            assert_eq!((direct[0].site_line, direct[0].tier), (4, Tier::Exact));
+        } else {
+            assert!(direct.is_empty());
+            let plan = pixel_graph::rename::plan(&store, &root, &sym, "renamed").unwrap();
+            assert_eq!(
+                plan.files[path].iter().map(|e| e.line).collect::<Vec<_>>(),
+                [sym.start_line]
+            );
+        }
+        let mut found: Vec<_> =
+            pixel_graph::mvp_adapter::rust_via::indirect_callers(&root, &store, &sym)
+                .unwrap()
+                .into_iter()
+                .map(|(edge, label)| {
+                    assert_eq!(edge.tier, Tier::Probable);
+                    assert_eq!(edge.dst_id, target);
+                    assert_eq!(edge.site_byte, None);
+                    let src = store.symbol_by_id(edge.src_id).unwrap().unwrap();
+                    (edge.site_line, src.qualified, label)
+                })
+                .collect();
+        found.sort();
+        found
+    };
+    let default = (
+        4,
+        "Report::via_default".to_owned(),
+        "Report::value".to_owned(),
+    );
+    let own = (10, "A::required".to_owned(), "Report for A".to_owned());
+    let dynamic = (19, "Box::read".to_owned(), "dyn Report".to_owned());
+    assert_eq!(hits("Report"), [own.clone(), dynamic.clone()]);
+    assert_eq!(hits("A"), [default.clone(), own, dynamic.clone()]);
+    assert_eq!(hits("B"), std::slice::from_ref(&dynamic));
+    assert!(hits("C").is_empty());
+    fs::write(root.join(path), &changed).unwrap();
+    // Query the old target directly. A rename on stale input is separate.
+    let store = GraphStore::open(&db).unwrap();
+    let target = id(&store, path, "B::value");
+    let sym = store.symbol_by_id(target).unwrap().unwrap();
+    assert!(
+        pixel_graph::mvp_adapter::rust_via::indirect_callers(&root, &store, &sym)
+            .unwrap()
+            .is_empty()
+    );
+    update_file(&root, &db, path).unwrap();
+    assert_eq!(hits("B"), [default.clone(), dynamic]);
+    fs::write(
+        root.join(path),
+        format!("{changed}\nuse custom::Wrapper as Box;"),
+    )
+    .unwrap();
+    update_file(&root, &db, path).unwrap();
+    assert_eq!(hits("B"), [default]);
+}
+
+#[test]
+fn an_item_macro_can_change_dispatch_so_the_visible_method_is_only_a_hint() {
+    const LIB: &str = "pub mod paths;
+use paths::Jar; pub mod store;
+macro_rules! add { () => {} }
+add!();
+pub fn pour(j: Jar) -> u8 { j.size() }
+";
+    const TARGET: &str = "pub struct Jar;
+impl Jar { pub fn size(&self) -> u8 { 11 } }
+";
+    let (_dir, root, db) = built(RustSource::Mvp);
+    let path = "src/paths.rs";
+    let lib = "src/lib.rs";
+    fs::write(root.join(lib), LIB).unwrap();
+    fs::write(root.join(path), TARGET).unwrap();
+    build_graph_from(&root, &db, RustSource::Mvp).unwrap();
+    let hits = || {
+        let store = GraphStore::open(&db).unwrap();
+        let jar = id(&store, path, "Jar::size");
+        let target = store.symbol_by_id(jar).unwrap().unwrap();
+        let pour = id(&store, lib, "pour");
+        let found =
+            pixel_graph::mvp_adapter::rust_via::indirect_callers(&root, &store, &target).unwrap();
+        for (edge, label) in &found {
+            assert_eq!((edge.src_id, edge.dst_id, edge.site_line), (pour, jar, 5));
+            assert_eq!(
+                (edge.tier, edge.kind, edge.site_byte),
+                (Tier::Probable, EdgeKind::Calls, None)
+            );
+            assert_eq!(label, "unexpanded macro");
+            assert!(
+                store
+                    .edges_to(jar, Some(EdgeKind::Calls))
+                    .unwrap()
+                    .is_empty()
+            );
+            let plan = pixel_graph::rename::plan(&store, &root, &target, "capacity").unwrap();
+            assert!(!plan.files.contains_key(lib));
+        }
+        found.len()
+    };
+    assert_eq!(hits(), 1);
+    // The source and target are unchanged, but only the companion index
+    // has advanced. Never mix decisions across two generations.
+    let third = "src/store.rs";
+    fs::write(root.join(third), "pub struct Other;").unwrap();
+    refresh(&root, &root.join(".pixel")).unwrap();
+    assert_eq!(hits(), 0);
+    update_file(&root, &db, third).unwrap();
+    assert_eq!(hits(), 1);
+    // A competing inherent impl in a third file affects a kept site.
+    fs::write(
+        root.join(third),
+        "impl crate::Jar { pub fn size(&self) -> u8 { 22 } }",
+    )
+    .unwrap();
+    update_file(&root, &db, third).unwrap();
+    assert_eq!(hits(), 0);
+    fs::write(root.join(third), "").unwrap();
+    update_file(&root, &db, third).unwrap();
+    assert_eq!(hits(), 1);
+    fs::write(root.join(lib), LIB.replace("j.size()", "0")).unwrap();
+    assert_eq!(hits(), 0);
+    update_file(&root, &db, lib).unwrap();
+    assert_eq!(hits(), 0);
+    fs::write(root.join(lib), LIB).unwrap();
+    update_file(&root, &db, lib).unwrap();
+    assert_eq!(hits(), 1);
+    fs::write(
+        root.join(path),
+        TARGET.replace("impl Jar", "pub struct Other; impl Other"),
+    )
+    .unwrap();
+    assert_eq!(hits(), 0);
+    update_file(&root, &db, path).unwrap();
+    let store = GraphStore::open(&db).unwrap();
+    let other = store
+        .symbol_by_id(id(&store, path, "Other::size"))
+        .unwrap()
+        .unwrap();
+    assert!(
+        pixel_graph::mvp_adapter::rust_via::indirect_callers(&root, &store, &other)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn a_dependency_derive_can_supply_an_earlier_method_but_only_on_its_own_type() {
+    const SOURCE: &str = "#[derive(extra::Earlier)]
+struct Jar;
+impl Jar { fn size(&self) -> u8 { 11 } }
+fn pour(j: Jar) -> u8 { j.size() }
+#[derive(Debug)]
+struct Glass;
+impl Glass { fn size(&self) -> u8 { 33 } }
+fn sip(g: Glass) -> u8 { g.size() }
+trait Measure { fn size(&self); }
+fn unknown<T: Measure>(item: T) { item.size(); }
+";
+    let (_dir, root, db) = built(RustSource::Mvp);
+    let path = "src/lib.rs";
+    let plain = SOURCE.replace("extra::Earlier", "Debug");
+    fs::write(root.join(path), SOURCE).unwrap();
+    build_graph_from(&root, &db, RustSource::Mvp).unwrap();
+    let check = |derived: bool| {
+        let store = GraphStore::open(&db).unwrap();
+        for (name, caller, line) in [("Jar::size", "pour", 4), ("Glass::size", "sip", 8)] {
+            let target = store.symbol_by_id(id(&store, path, name)).unwrap().unwrap();
+            let direct = store.edges_to(target.id, Some(EdgeKind::Calls)).unwrap();
+            let hints =
+                pixel_graph::mvp_adapter::rust_via::indirect_callers(&root, &store, &target)
+                    .unwrap();
+            let src = id(&store, path, caller);
+            if derived && name == "Jar::size" {
+                assert!(direct.is_empty());
+                assert_eq!(hints.len(), 1);
+                let (edge, label) = &hints[0];
+                assert_eq!(
+                    (edge.src_id, edge.site_line, edge.tier),
+                    (src, line, Tier::Probable)
+                );
+                assert_eq!(label, "unexpanded macro");
+                let plan = pixel_graph::rename::plan(&store, &root, &target, "capacity").unwrap();
+                assert_eq!(
+                    plan.files[path].iter().map(|e| e.line).collect::<Vec<_>>(),
+                    [3]
+                );
+            } else {
+                assert!(hints.is_empty());
+                assert_eq!(direct.len(), 1);
+                assert_eq!(
+                    (direct[0].src_id, direct[0].site_line, direct[0].tier),
+                    (src, line, Tier::Exact)
+                );
+            }
+        }
+    };
+    check(true);
+    for (text, derived) in [(plain.as_str(), false), (SOURCE, true)] {
+        fs::write(root.join(path), text).unwrap();
+        update_file(&root, &db, path).unwrap();
+        check(derived);
+    }
+}
+
+#[test]
+fn map_err_preserves_only_a_proven_result_success_type() {
+    const SOURCE: &str = "type Alias<T> = core::result::Result<T, ()>;
+struct Door;
+impl Door {
+    fn open() -> Result<Self, ()> { Ok(Door) }
+    fn alias() -> Alias<Self> { Ok(Door) }
+    fn maybe() -> Option<Self> { Some(Door) }
+    fn finish(&self) -> u8 { 11 }
+}
+struct Other;
+impl Other { fn finish(&self) -> u8 { 22 } }
+trait Trap { fn map_err(self, f: fn(()) -> ()) -> Result<Other, ()>; }
+impl Trap for Option<Door> { fn map_err(self, _: fn(()) -> ()) -> Result<Other, ()> { Ok(Other) } }
+fn run() -> Result<u8, ()> {
+    let door = Door::open().map_err(|_| ())?;
+    let first = door.finish();
+    let second = Door::alias().map_err(|_| ())?.finish();
+    let third = Door::maybe().map_err(|_| ())?.finish();
+    let fourth = Door::open().map(|_| Other)?.finish();
+    Inspect::inspect(&door);
+    Ok(first + second + third + fourth)
+}
+trait Inspect { fn inspect(&self); }
+impl Inspect for Door { fn inspect(&self) {} }
+impl Inspect for Other { fn inspect(&self) {} }
+";
+    let (_dir, root, db) = built(RustSource::Mvp);
+    let path = "src/lib.rs";
+    let check = |expected: &[u32]| {
+        let store = GraphStore::open(&db).unwrap();
+        let door = store
+            .symbol_by_id(id(&store, path, "Door::finish"))
+            .unwrap()
+            .unwrap();
+        let run = id(&store, path, "run");
+        let mut lines: Vec<_> = store
+            .edges_to(door.id, Some(EdgeKind::Calls))
+            .unwrap()
+            .into_iter()
+            .map(|edge| {
+                assert_eq!((edge.src_id, edge.tier), (run, Tier::Exact));
+                edge.site_line
+            })
+            .collect();
+        lines.sort_unstable();
+        assert_eq!(lines, expected);
+        // Qualified trait calls consume the constructor independently of
+        // method lookup. The Option edit must invalidate both decisions.
+        let inspections = store
+            .edges_to(id(&store, path, "Door::inspect"), Some(EdgeKind::Calls))
+            .unwrap();
+        assert_eq!(
+            inspections
+                .iter()
+                .map(|e| (e.src_id, e.tier, e.site_line))
+                .collect::<Vec<_>>(),
+            if expected.is_empty() {
+                vec![]
+            } else {
+                vec![(run, Tier::Exact, 19)]
+            }
+        );
+        let plan = pixel_graph::rename::plan(&store, &root, &door, "close").unwrap();
+        let mut edits: Vec<_> = plan.files[path].iter().map(|e| e.line).collect();
+        edits.sort_unstable();
+        assert_eq!(edits, [&[7_u32][..], expected].concat());
+    };
+    fs::write(root.join(path), SOURCE).unwrap();
+    build_graph_from(&root, &db, RustSource::Mvp).unwrap();
+    check(&[15, 16]);
+    let changed = SOURCE
+        .replace("Door::open().map_err", "Door::maybe().map_err")
+        .replace(
+            "Alias<T> = core::result::Result<T, ()>",
+            "Alias<T> = Option<T>",
+        )
+        .replace("Alias<Self> { Ok(Door)", "Alias<Self> { Some(Door)");
+    fs::write(root.join(path), changed).unwrap();
+    update_file(&root, &db, path).unwrap();
+    check(&[]);
+    fs::write(root.join(path), SOURCE).unwrap();
+    update_file(&root, &db, path).unwrap();
+    check(&[15, 16]);
+}
+
+#[test]
+fn map_err_rechecks_a_kept_caller_after_a_constructor_or_impl_edit() {
+    const LIB: &str = "pub mod paths; pub mod store;
+use paths::Jar;
+pub fn pour() -> Result<u8, ()> {
+    let jar = Jar::open().map_err(|_| ())?;
+    Ok(jar.size())
+}";
+    const TARGET: &str = "pub struct Jar;
+impl Jar {
+    pub fn open() -> Result<Self, ()> { Ok(Jar) }
+    pub fn size(&self) -> u8 { 11 }
+}";
+    let (_dir, root, db) = built(RustSource::Mvp);
+    let lib = "src/lib.rs";
+    let target = "src/paths.rs";
+    let third = "src/store.rs";
+    fs::write(root.join(lib), LIB).unwrap();
+    fs::write(root.join(target), TARGET).unwrap();
+    fs::write(root.join(third), "").unwrap();
+    build_graph_from(&root, &db, RustSource::Mvp).unwrap();
+    let check = |linked| {
+        let store = GraphStore::open(&db).unwrap();
+        let jar = id(&store, target, "Jar::size");
+        let callers = store.edges_to(jar, Some(EdgeKind::Calls)).unwrap();
+        if linked {
+            assert_eq!(callers.len(), 1);
+            let edge = &callers[0];
+            assert_eq!(
+                (edge.src_id, edge.site_line, edge.tier),
+                (id(&store, lib, "pour"), 5, Tier::Exact)
+            );
+        } else {
+            assert!(callers.is_empty());
+        }
+    };
+    check(true);
+    let edit = |file, content: &str, linked| {
+        fs::write(root.join(file), content).unwrap();
+        update_file(&root, &db, file).unwrap();
+        check(linked);
+    };
+    edit(
+        target,
+        &TARGET
+            .replace("Result<Self, ()>", "Result<u8, ()>")
+            .replace("Ok(Jar)", "Ok(0)"),
+        false,
+    );
+    edit(target, TARGET, true);
+    edit(
+        third,
+        "impl crate::Jar { pub fn open() -> Result<Self, ()> { Ok(Self) } }",
+        false,
+    );
+    edit(third, "", true);
+    edit(lib, &LIB.replace(".map_err(|_| ())", ".map(|_| 0)"), false);
+    edit(lib, LIB, true);
+}
+
+#[test]
+fn nested_fields_follow_each_declarations_imports_across_incremental_updates() {
+    const LIB: &str = "pub mod storage; pub mod settings;
+pub struct Jar;
+impl Jar { pub fn size(&self) -> u8 { 11 } }
+pub struct Shelf<'a> { pub config: &'a settings::Config }
+impl Shelf<'_> {
+    pub fn read(&self) -> u8 { self.config.jar.size() }
+}
+";
+    const SETTINGS: &str = "use crate::storage::Jar;
+pub struct Config { pub jar: Jar }";
+    const STORAGE: &str = "pub struct Jar;
+impl Jar { pub fn size(&self) -> u8 { 22 } }";
+    let (_dir, root, db) = built(RustSource::Mvp);
+    let lib = "src/lib.rs";
+    let settings = "src/settings.rs";
+    let storage = "src/storage.rs";
+    fs::write(root.join(lib), LIB).unwrap();
+    fs::write(root.join(settings), SETTINGS).unwrap();
+    fs::write(root.join(storage), STORAGE).unwrap();
+    build_graph_from(&root, &db, RustSource::Mvp).unwrap();
+    let check = |expected| {
+        let store = GraphStore::open(&db).unwrap();
+        let caller = id(&store, lib, "Shelf::read");
+        for file in [storage, lib] {
+            let jar = store
+                .symbol_by_id(id(&store, file, "Jar::size"))
+                .unwrap()
+                .unwrap();
+            let hits = store.edges_to(jar.id, Some(EdgeKind::Calls)).unwrap();
+            let plan = pixel_graph::rename::plan(&store, &root, &jar, "capacity").unwrap();
+            let edits = plan
+                .files
+                .get(lib)
+                .into_iter()
+                .flatten()
+                .filter(|e| e.line == 6)
+                .count();
+            if expected == Some(file) {
+                assert_eq!(hits.len(), 1, "{file}");
+                assert_eq!(
+                    (hits[0].src_id, hits[0].site_line, hits[0].tier),
+                    (caller, 6, Tier::Exact)
+                );
+                assert_eq!(edits, 1);
+            } else {
+                assert!(hits.is_empty(), "{file}");
+                assert_eq!(edits, 0);
+            }
+        }
+    };
+    check(Some(storage));
+    let change = |file, content: &str, expected| {
+        fs::write(root.join(file), content).unwrap();
+        update_file(&root, &db, file).unwrap();
+        check(expected);
+    };
+    change(
+        settings,
+        &SETTINGS.replace("storage::Jar", "Jar"),
+        Some(lib),
+    );
+    change(
+        settings,
+        &SETTINGS.replace("pub jar:", "#[cfg(one)] pub jar:"),
+        None,
+    );
+    change(settings, SETTINGS, Some(storage));
+    change(storage, &STORAGE.replace("pub fn size", "fn size"), None);
+    change(storage, STORAGE, Some(storage));
+    change(
+        lib,
+        &LIB.replace("&'a settings::Config", "&'a Box<settings::Config>"),
+        None,
+    );
+    change(lib, &LIB.replace("self.config.jar.size()", "0"), None);
+    change(lib, LIB, Some(storage));
+}
+
+#[test]
+fn rust_field_lookup_uses_the_declaration_scope_and_rechecks_edits_to_other_files() {
+    const LIB: &str = "pub mod paths; pub mod store;
+use paths::Jar;
+pub struct Shelf { pub jar: Jar }
+pub struct Generic<Jar> { pub jar: Jar }
+pub trait Size { fn size(&self); }
+impl<Jar: Size> Generic<Jar> { fn unknown(&self) { self.jar.size(); } }
+pub struct Guarded {
+    #[cfg(one)] pub jar: Jar,
+    #[cfg(not(one))] pub jar: store::Jar,
+}
+impl Guarded { fn either(&self) { self.jar.size(); } }
+";
+    const TARGET: &str = "pub struct Jar;
+impl Jar { pub fn size(&self) -> u8 { 11 } }
+";
+    const CALLER: &str = "pub struct Jar;
+impl Jar { pub fn size(&self) -> u8 { 22 } }
+use crate::Shelf; impl Shelf {
+    pub fn read(&self) -> u8 { self.jar.size() }
+}
+";
+    let (_dir, root, db) = built(RustSource::Mvp);
+    let lib = "src/lib.rs";
+    let target = "src/paths.rs";
+    let caller = "src/store.rs";
+    fs::write(root.join(lib), LIB).unwrap();
+    fs::write(root.join(target), TARGET).unwrap();
+    fs::write(root.join(caller), CALLER).unwrap();
+    build_graph_from(&root, &db, RustSource::Mvp).unwrap();
+    let check = |expected| {
+        let store = GraphStore::open(&db).unwrap();
+        let read = id(&store, caller, "Shelf::read");
+        for file in [target, caller] {
+            let jar = store
+                .symbol_by_id(id(&store, file, "Jar::size"))
+                .unwrap()
+                .unwrap();
+            let hits = store.edges_to(jar.id, Some(EdgeKind::Calls)).unwrap();
+            let plan = pixel_graph::rename::plan(&store, &root, &jar, "capacity").unwrap();
+            let edits: Vec<_> = plan
+                .files
+                .get(caller)
+                .into_iter()
+                .flatten()
+                .map(|e| e.line)
+                .filter(|l| *l == 4)
+                .collect();
+            if expected == Some(file) {
+                assert_eq!(hits.len(), 1);
+                let edge = &hits[0];
+                assert_eq!(
+                    (edge.src_id, edge.site_line, edge.tier),
+                    (read, 4, Tier::Exact)
+                );
+                assert_eq!(edits, [4]);
+            } else {
+                assert!(hits.is_empty());
+                assert!(edits.is_empty());
+            }
+            assert!(!plan.files.contains_key(lib));
+        }
+    };
+    check(Some(target));
+    let change = |file, content: &str, expected| {
+        fs::write(root.join(file), content).unwrap();
+        update_file(&root, &db, file).unwrap();
+        check(expected);
+    };
+    change(
+        lib,
+        &LIB.replace("use paths::Jar", "use store::Jar"),
+        Some(caller),
+    );
+    change(lib, LIB, Some(target));
+    change(
+        target,
+        &format!("{TARGET}impl Jar {{ pub fn size(&self) -> u8 {{ 33 }} }}"),
+        None,
+    );
+    change(target, TARGET, Some(target));
+    change(caller, &CALLER.replace("self.jar.size()", "0"), None);
+    change(caller, CALLER, Some(target));
+}
+
+#[test]
+fn crate_roots_can_disagree_about_one_call_without_giving_rename_either_target() {
+    const LIB: &str = "mod api;
+use self::api::work;
+pub fn start() -> u8 { work() }";
+    const MAIN: &str = "mod lib; fn main() { println!(\"{}\", lib::start()); }";
+    const TARGET: &str = "pub fn work() -> u8 { 22 }";
+    let (_dir, root, db) = built(RustSource::Mvp);
+    let lib = "src/lib.rs";
+    let main = "src/main.rs";
+    let first = "src/api.rs";
+    let second = "src/lib/api.rs";
+    fs::create_dir_all(root.join("src/lib")).unwrap();
+    fs::write(root.join(lib), LIB).unwrap();
+    fs::write(root.join(main), MAIN).unwrap();
+    fs::write(root.join(first), "pub fn work() -> u8 { 11 }").unwrap();
+    fs::write(root.join(second), TARGET).unwrap();
+    crate::mvp_adapter::git(&root, &["add", "src"]);
+    build_graph_from(&root, &db, RustSource::Mvp).unwrap();
+    let check = |file: &str, via: Option<&str>, exact: bool| {
+        let store = GraphStore::open(&db).unwrap();
+        let symbol = store
+            .symbol_by_id(id(&store, file, "work"))
+            .unwrap()
+            .unwrap();
+        let start = id(&store, lib, "start");
+        let callers =
+            pixel_graph::mvp_adapter::rust_via::indirect_callers(&root, &store, &symbol).unwrap();
+        let actual: Vec<_> = callers
+            .iter()
+            .map(|(edge, label)| {
+                assert_eq!(
+                    (edge.src_id, edge.dst_id, edge.site_line),
+                    (start, symbol.id, 3)
+                );
+                assert_eq!(
+                    (edge.kind, edge.tier, edge.site_byte),
+                    (EdgeKind::Calls, Tier::Probable, None)
+                );
+                label.as_str()
+            })
+            .collect();
+        assert_eq!(actual, via.into_iter().collect::<Vec<_>>(), "{file}");
+        let direct = store.edges_to(symbol.id, Some(EdgeKind::Calls)).unwrap();
+        assert_eq!(direct.len(), usize::from(exact));
+        if exact {
+            assert_eq!((direct[0].src_id, direct[0].tier), (start, Tier::Exact));
+        } else {
+            let plan = pixel_graph::rename::plan(&store, &root, &symbol, "perform").unwrap();
+            assert!(!plan.files.contains_key(lib));
+        }
+    };
+    check(first, Some("crate root src/lib.rs"), false);
+    check(second, Some("crate root src/main.rs"), false);
+    fs::write(root.join(main), "fn main() {}").unwrap();
+    // Caller and target hashes still match. The separate root is stale.
+    check(second, None, false);
+    update_file(&root, &db, main).unwrap();
+    check(first, None, true);
+    check(second, None, false);
+    fs::write(root.join(main), MAIN).unwrap();
+    update_file(&root, &db, main).unwrap();
+    check(second, Some("crate root src/main.rs"), false);
+    // Missing a decision in one root is not a pair of proven alternatives.
+    fs::write(root.join(second), "pub fn other() -> u8 { 22 }").unwrap();
+    update_file(&root, &db, second).unwrap();
+    check(first, None, false);
+    fs::write(root.join(second), TARGET).unwrap();
+    update_file(&root, &db, second).unwrap();
+    check(first, Some("crate root src/lib.rs"), false);
+    fs::write(root.join(lib), LIB.replace("work()", "11")).unwrap();
+    update_file(&root, &db, lib).unwrap();
+    check(first, None, false);
+    check(second, None, false);
+}
+
+#[test]
+fn tuple_variant_calls_refresh_on_constructor_shape_and_import_changes() {
+    const LIB: &str = "pub mod left; pub mod right;
+use left::Choice;
+pub fn run() -> u8 {
+    let pick = Choice::Pick(2);
+    pick.score() + Choice::Pick(3).score()
+}";
+    const TARGET: &str = "pub enum Choice { Pick(u8) }
+impl Choice { pub fn score(&self) -> u8 { 11 } }";
+    let (_dir, root, db) = built(RustSource::Mvp);
+    let lib = "src/lib.rs";
+    let left = "src/left.rs";
+    let right = "src/right.rs";
+    fs::write(root.join(lib), LIB).unwrap();
+    fs::write(root.join(left), TARGET).unwrap();
+    fs::write(root.join(right), TARGET.replace("11", "22")).unwrap();
+    build_graph_from(&root, &db, RustSource::Mvp).unwrap();
+    let check = |expected| {
+        let store = GraphStore::open(&db).unwrap();
+        let caller = id(&store, lib, "run");
+        for file in [left, right] {
+            let score = store
+                .symbol_by_id(id(&store, file, "Choice::score"))
+                .unwrap()
+                .unwrap();
+            let hits = store.edges_to(score.id, Some(EdgeKind::Calls)).unwrap();
+            let plan = pixel_graph::rename::plan(&store, &root, &score, "points").unwrap();
+            let edits = plan
+                .files
+                .get(lib)
+                .into_iter()
+                .flatten()
+                .map(|edit| edit.line)
+                .collect::<Vec<_>>();
+            if expected == Some(file) {
+                assert_eq!(hits.len(), 2, "{file}");
+                for hit in hits {
+                    assert_eq!(
+                        (hit.src_id, hit.site_line, hit.tier),
+                        (caller, 5, Tier::Exact)
+                    );
+                }
+                assert_eq!(edits, [5, 5]);
+            } else {
+                assert!(hits.is_empty(), "{file}");
+                assert!(edits.is_empty());
+            }
+        }
+    };
+    check(Some(left));
+    let change = |file, content: &str, expected| {
+        fs::write(root.join(file), content).unwrap();
+        update_file(&root, &db, file).unwrap();
+        check(expected);
+    };
+    change(left, &TARGET.replace("Pick(u8)", "Pick"), None);
+    change(left, TARGET, Some(left));
+    change(
+        lib,
+        &LIB.replace("left::Choice", "right::Choice"),
+        Some(right),
+    );
+    change(
+        lib,
+        &LIB.replace("use left::Choice;", "use left::Choice; use right::Choice;"),
+        None,
+    );
+    change(lib, LIB, Some(left));
+
+    // An unexpanded macro could add an earlier method. The same two
+    // calls now give a single probable caller line and no rename edits.
+    change(lib, &format!("{LIB}\ngenerate!();"), None);
+    {
+        let store = GraphStore::open(&db).unwrap();
+        let caller = id(&store, lib, "run");
+        for file in [left, right] {
+            let score = store
+                .symbol_by_id(id(&store, file, "Choice::score"))
+                .unwrap()
+                .unwrap();
+            let via = pixel_graph::mvp_adapter::rust_via::indirect_callers(&root, &store, &score)
+                .unwrap();
+            if file == left {
+                assert_eq!(via.len(), 1);
+                let (edge, label) = &via[0];
+                assert_eq!(
+                    (edge.src_id, edge.dst_id, edge.site_line, edge.tier),
+                    (caller, score.id, 5, Tier::Probable)
+                );
+                assert_eq!(label, "unexpanded macro");
+            } else {
+                assert!(via.is_empty());
+            }
+        }
+    }
+    change(lib, LIB, Some(left));
+}
+
+#[test]
+fn same_local_hints_require_distinct_methods_on_one_binding_and_one_visible_type() {
+    const LIB: &str = "pub mod pool; pub mod other;
+use pool::Client; use pool::connect;
+fn run() {
+    let c = connect();
+    c.fetch_batch();
+    c.flush_batch();
+}";
+    const POOL: &str = "pub struct Client;
+impl Client {
+    pub fn fetch_batch(&self) {}
+    pub fn flush_batch(&self) {}
+}
+pub fn connect() -> Client { Client }";
+    let (_dir, root, db) = built(RustSource::Mvp);
+    let lib = "src/lib.rs";
+    let pool = "src/pool.rs";
+    let other = "src/other.rs";
+    fs::write(root.join(lib), LIB).unwrap();
+    fs::write(root.join(pool), POOL).unwrap();
+    fs::write(root.join(other), "").unwrap();
+    build_graph_from(&root, &db, RustSource::Mvp).unwrap();
+    let check = |visible: bool| {
+        let store = GraphStore::open(&db).unwrap();
+        let caller = id(&store, lib, "run");
+        for (name, line, peer) in [
+            ("fetch_batch", 5, "flush_batch"),
+            ("flush_batch", 6, "fetch_batch"),
+        ] {
+            let uid = id(&store, pool, &format!("Client::{name}"));
+            let target = store.symbol_by_id(uid).unwrap().unwrap();
+            let via = pixel_graph::mvp_adapter::rust_via::indirect_callers(&root, &store, &target)
+                .unwrap();
+            assert!(
+                store
+                    .edges_to(uid, Some(EdgeKind::Calls))
+                    .unwrap()
+                    .is_empty()
+            );
+            let plan = pixel_graph::rename::plan(&store, &root, &target, "replacement").unwrap();
+            assert!(!plan.files.contains_key(lib));
+            assert_eq!(via.len(), usize::from(visible), "{name}");
+            if visible {
+                let (edge, label) = &via[0];
+                assert_eq!(
+                    (
+                        edge.src_id,
+                        edge.dst_id,
+                        edge.site_line,
+                        edge.tier,
+                        edge.site_byte
+                    ),
+                    (caller, uid, line, Tier::Probable, None)
+                );
+                assert_eq!(label, &format!("same local as .{peer}()"));
+            }
+        }
+    };
+    check(true);
+    let change = |file, content: &str, visible| {
+        fs::write(root.join(file), content).unwrap();
+        update_file(&root, &db, file).unwrap();
+        check(visible);
+    };
+    fs::write(root.join(lib), LIB.replace("c.flush_batch();", "")).unwrap();
+    check(false);
+    for code in [
+        LIB.replace("c.flush_batch();", "c.fetch_batch();"),
+        LIB.replace("c.flush_batch();", "let c = other(); c.flush_batch();"),
+        LIB.replace(
+            "c.flush_batch();",
+            "if let Some(c) = maybe() { c.flush_batch(); }",
+        ),
+        LIB.replace("let c = connect();", "let c = external::Client::new();"),
+        LIB.replace("let c = connect();", "let c: &[f64] = &[];"),
+        LIB.replace("use pool::Client;", ""),
+        LIB.replace("c.flush_batch();", "#[cfg(test)] c.flush_batch();"),
+    ] {
+        change(lib, &code, false);
+    }
+    change(lib, LIB, true);
+    change(
+        other,
+        "pub struct Another; impl Another { pub fn flush_batch(&self) {} }",
+        false,
+    );
+    change(other, "", true);
+    change(
+        pool,
+        &POOL.replace("pub fn flush_batch", "fn flush_batch"),
+        false,
+    );
+    change(pool, POOL, true);
+}
+
+#[test]
+fn virtual_workspace_keeps_the_loose_call_and_the_member_call_separate() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let db = root.join(".pixel/graph.db");
+    let lib = "helper/src/lib.rs";
+    let api = "helper/src/api.rs";
+    let competitor = "helper/src/api/mod.rs";
+    let member = "member/src/lib.rs";
+    let target = "pub fn work() {}";
+    let loose = "mod api; use api::work;\npub fn start() { work(); }";
+    crate::mvp_adapter::git(&root, &["init", "-q"]);
+    fs::create_dir(root.join(".pixel")).unwrap();
+    for (file, src) in [
+        ("Cargo.toml", "[workspace]\nmembers = [\"member\"]"),
+        ("member/Cargo.toml", "[package]\nname = \"app\""),
+        (member, "mod api; pub fn run() { api::work(); }"),
+        ("member/src/api.rs", target),
+        (lib, loose),
+        (api, target),
+    ] {
+        let path = root.join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, src).unwrap();
+    }
+    crate::mvp_adapter::git(&root, &["add", "Cargo.toml", "member", "helper"]);
+    build_graph_from(&root, &db, RustSource::Mvp).unwrap();
+    let check = |expected: bool| {
+        let store = GraphStore::open(&db).unwrap();
+        let calls = |file, name| {
+            store
+                .edges_from(id(&store, file, name), Some(EdgeKind::Calls))
+                .unwrap()
+                .into_iter()
+                .map(|e| (e.dst_id, e.tier))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            calls(member, "run"),
+            [(id(&store, "member/src/api.rs", "work"), Tier::Exact)]
+        );
+        if expected {
+            assert_eq!(
+                calls(lib, "start"),
+                [(id(&store, api, "work"), Tier::Exact)]
+            );
+        } else {
+            assert!(calls(lib, "start").is_empty());
+        }
+    };
+    check(true);
+    let change = |file: &str, src: &str, expected| {
+        fs::write(root.join(file), src).unwrap();
+        update_file(&root, &db, file).unwrap();
+        check(expected);
+    };
+    change(lib, "pub fn start() { work(); }", false);
+    change(lib, loose, true);
+    change(api, "pub fn gone() {}", false);
+    change(api, target, true);
+    fs::create_dir(root.join("helper/src/api")).unwrap();
+    fs::write(root.join(competitor), target).unwrap();
+    crate::mvp_adapter::git(&root, &["add", competitor]);
+    update_file(&root, &db, competitor).unwrap();
+    check(false);
+}
+
+#[test]
+fn parameter_fields_follow_the_binding_and_the_field_declaration_through_updates() {
+    const LIB: &str = "pub mod settings; pub mod storage;
+pub struct Jar;
+impl Jar { pub fn size(&self) -> u8 { 11 } }
+use settings::Config;
+pub fn read(arg: &mut Config) -> u8 {
+    struct Config;
+    arg.inner.jar.size()
+}";
+    const SETTINGS: &str = "use crate::storage::Jar;
+pub struct Config { pub inner: Inner }
+pub struct Inner { pub jar: Jar }";
+    const STORAGE: &str = "pub struct Jar;
+impl Jar { pub fn size(&self) -> u8 { 22 } }";
+    let (_dir, root, db) = built(RustSource::Mvp);
+    let lib = "src/lib.rs";
+    let settings = "src/settings.rs";
+    let storage = "src/storage.rs";
+    fs::write(root.join(lib), LIB).unwrap();
+    fs::write(root.join(settings), SETTINGS).unwrap();
+    fs::write(root.join(storage), STORAGE).unwrap();
+    build_graph_from(&root, &db, RustSource::Mvp).unwrap();
+    let check = |expected| {
+        let store = GraphStore::open(&db).unwrap();
+        let caller = id(&store, lib, "read");
+        for file in [storage, lib] {
+            let uid = id(&store, file, "Jar::size");
+            let jar = store.symbol_by_id(uid).unwrap().unwrap();
+            let hits = store.edges_to(uid, Some(EdgeKind::Calls)).unwrap();
+            let plan = pixel_graph::rename::plan(&store, &root, &jar, "capacity").unwrap();
+            let edits = plan
+                .files
+                .get(lib)
+                .into_iter()
+                .flatten()
+                .filter(|e| e.line == 7)
+                .count();
+            let want = usize::from(expected == Some(file));
+            assert_eq!(hits.len(), want, "{file}");
+            assert_eq!(edits, want, "{file}");
+            if want == 1 {
+                assert_eq!(
+                    (hits[0].src_id, hits[0].site_line, hits[0].tier),
+                    (caller, 7, Tier::Exact)
+                );
+            }
+        }
+    };
+    check(Some(storage));
+    let change = |file, content: &str, expected| {
+        fs::write(root.join(file), content).unwrap();
+        update_file(&root, &db, file).unwrap();
+        check(expected);
+    };
+    change(
+        settings,
+        &SETTINGS.replace("storage::Jar", "Jar"),
+        Some(lib),
+    );
+    change(
+        settings,
+        &SETTINGS.replace("pub jar:", "#[cfg(one)] pub jar:"),
+        None,
+    );
+    change(settings, SETTINGS, Some(storage));
+    change(storage, &STORAGE.replace("pub fn size", "fn size"), None);
+    change(storage, STORAGE, Some(storage));
+    for case in [
+        LIB.replace("struct Config;", "let r#arg = another();"),
+        LIB.replace("struct Config;", "hide!(arg);"),
+        LIB.replace("struct Config;", "hide!{arg}"),
+        LIB.replace("struct Config;", "let arg = another();"),
+        LIB.replace("struct Config;", "let arg: Other = another();"),
+        LIB.replace("&mut Config", "Box<Config>"),
+        LIB.replace("read(arg: &mut Config)", "read<Config>(arg: &mut Config)"),
+        LIB.replace(
+            "arg: &mut Config",
+            "#[cfg(one)] arg: &mut Config, #[cfg(not(one))] arg: Other",
+        ),
+    ] {
+        change(lib, &case, None);
+    }
+    change(lib, LIB, Some(storage));
+}
+
+#[test]
+fn glob_import_can_shadow_a_dependency_so_only_suggest_its_qualified_calls() {
+    const LIB: &str = "use foreign::prelude::*;\npub fn start() { support::api::run(); }\n";
+    const DEP: &str = "pub mod api { pub fn run() {} }";
+    const MANIFEST: &str = "[package]\nname='app'\nversion='1.0.0'\nedition='2024'\n[dependencies]\nforeign='1'\nsupport={path='support'}\n";
+    let (_dir, root, db) = built(RustSource::Mvp);
+    let lib = "src/lib.rs";
+    let dep = "support/src/lib.rs";
+    fs::create_dir_all(root.join("support/src")).unwrap();
+    fs::write(
+        root.join("support/Cargo.toml"),
+        "[package]\nname='support'\nversion='1.0.0'\nedition='2024'\n",
+    )
+    .unwrap();
+    fs::write(root.join("Cargo.toml"), MANIFEST).unwrap();
+    fs::write(root.join(dep), DEP).unwrap();
+    fs::write(root.join(lib), LIB).unwrap();
+    build_graph_from(&root, &db, RustSource::Mvp).unwrap();
+    let check = |hint: bool, direct: bool| {
+        let store = GraphStore::open(&db).unwrap();
+        let caller = id(&store, lib, "start");
+        let uid = id(&store, dep, "run");
+        let target = store.symbol_by_id(uid).unwrap().unwrap();
+        let via =
+            pixel_graph::mvp_adapter::rust_via::indirect_callers(&root, &store, &target).unwrap();
+        let hits = store.edges_to(uid, Some(EdgeKind::Calls)).unwrap();
+        assert_eq!(hits.len(), usize::from(direct));
+        assert_eq!(via.len(), usize::from(hint));
+        if hint {
+            let (edge, label) = &via[0];
+            assert_eq!(
+                (
+                    edge.src_id,
+                    edge.dst_id,
+                    edge.site_line,
+                    edge.tier,
+                    edge.site_byte
+                ),
+                (caller, uid, 2, Tier::Probable, None)
+            );
+            assert_eq!(label, "extern prelude support (glob may shadow)");
+            let plan = pixel_graph::rename::plan(&store, &root, &target, "replacement").unwrap();
+            assert!(!plan.files.contains_key(lib));
+        }
+    };
+    check(true, false);
+    let change = |text: &str, hint, direct| {
+        fs::write(root.join(lib), text).unwrap();
+        update_file(&root, &db, lib).unwrap();
+        check(hint, direct);
+    };
+    fs::write(root.join(lib), LIB.replace("run();", "")).unwrap();
+    check(false, false);
+    change(&LIB.replace("support::", "::support::"), false, true);
+    change(&LIB.replace("use foreign::prelude::*;", ""), false, true);
+    change(
+        &LIB.replace("support::api::run();", "let _ = support::api::run;"),
+        false,
+        false,
+    );
+    change(&LIB.replace("support::api::run();", "run();"), false, false);
+    change(&format!("mod support {{ {DEP} }}\n{LIB}"), false, false);
+    change(&format!("use foreign::*;\n{LIB}"), false, false);
+    change(
+        &LIB.replace("foreign::prelude", "crate::missing"),
+        false,
+        false,
+    );
+    change(
+        &LIB.replace("pub fn start", "#[cfg(any())] pub fn start"),
+        false,
+        false,
+    );
+    change(
+        &format!("mod local {{ pub mod support {{ {DEP} }} }}\nuse local::*;\n{LIB}"),
+        false,
+        false,
+    );
+    change(LIB, true, false);
+    fs::write(root.join(dep), "pub mod api { pub fn other() {} }").unwrap();
+    update_file(&root, &db, dep).unwrap();
+    let store = GraphStore::open(&db).unwrap();
+    let other = store
+        .symbol_by_id(id(&store, dep, "other"))
+        .unwrap()
+        .unwrap();
+    assert!(
+        pixel_graph::mvp_adapter::rust_via::indirect_callers(&root, &store, &other)
+            .unwrap()
+            .is_empty()
+    );
+    drop(store);
+    fs::write(root.join(dep), DEP).unwrap();
+    update_file(&root, &db, dep).unwrap();
+    check(true, false);
+}
