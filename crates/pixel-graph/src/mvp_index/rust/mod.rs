@@ -148,9 +148,13 @@ mod uses;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use extract::{PARSE_BUDGET, callback_name_visible, calls_local_item, parse_within};
+pub(crate) use bindings::generics_at;
+pub(crate) use extract::{
+    PARSE_BUDGET, binding_origin, callback_name_visible, calls_local_item, parse_within,
+};
 pub(crate) use manifest::is_manifest;
 use mvp_model::Lang;
+pub(crate) use uses::leaves as use_leaves;
 
 use crate::mvp_index::codec;
 use crate::mvp_index::lang::{Extraction, Rules, World};

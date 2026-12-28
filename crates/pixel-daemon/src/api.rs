@@ -3444,7 +3444,7 @@ impl Service {
                 pixel_graph::mvp_adapter::ruby_via::via_super(&self.root, store, &sym)
                     .map_err(|e| e.to_string())?;
             forwarded.extend(
-                pixel_graph::mvp_adapter::rust_via::via_callback(&self.root, store, &sym)
+                pixel_graph::mvp_adapter::rust_via::indirect_callers(&self.root, store, &sym)
                     .map_err(|e| e.to_string())?,
             );
             edges.extend(forwarded.into_iter().map(|(edge, via)| (edge, Some(via))));

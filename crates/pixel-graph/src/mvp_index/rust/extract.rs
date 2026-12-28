@@ -145,6 +145,12 @@ pub(crate) fn callback_name_visible(src: &[u8], node: Node, name: &str, paramete
     bindings::local_until(&Walker::new(src), node, name, parameter).is_none()
 }
 
+/// The innermost binding, including patterns which shadow a guard.
+pub(crate) fn binding_origin<'a>(src: &[u8], node: Node<'a>) -> Option<Node<'a>> {
+    bindings::local_until(&Walker::new(src), node, &text(src, node), false)
+        .map(|(_, origin)| origin)
+}
+
 impl<'a> Walker<'a> {
     fn new(src: &'a [u8]) -> Walker<'a> {
         Walker {
