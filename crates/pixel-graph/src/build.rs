@@ -262,7 +262,8 @@ pub const EXTRACTOR_VERSION_KEY: &str = "extractor_version";
 /// 75: identify tuple variant constructors as Rust method receivers (#1349).
 /// 76: track a Rust local's binding for query-only method hints (#1349).
 /// 77: follow standalone Rust modules alongside Cargo packages (#1349).
-pub const EXTRACTOR_VERSION: &str = "77";
+/// 78: resolve calls through named fields of typed Rust parameters (#1349).
+pub const EXTRACTOR_VERSION: &str = "78";
 
 /// A full build alone chooses the Rust resolver. The unavailable marker
 /// cannot distinguish a missing Cargo.toml from a failed index refresh

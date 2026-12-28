@@ -1581,18 +1581,16 @@ impl Index<'_> {
                 let Res::Found(Def::Item(file, item)) = self.self_type(pos, 0) else {
                     return None;
                 };
-                let (last, parents) = path.split_last()?;
-                let mut owner = (file, item);
-                for field in parents {
-                    let Recv::Type {
-                        ty, pointer: false, ..
-                    } = self.field_type(owner, field)?
-                    else {
-                        return None;
-                    };
-                    owner = ty;
-                }
-                self.field_type(owner, last)
+                self.fields_type((file, item), path)
+            }
+            Receiver::ParameterField(ty, path) => {
+                let Recv::Type {
+                    ty, pointer: false, ..
+                } = self.type_ref(pos, ty)?
+                else {
+                    return None;
+                };
+                self.fields_type(ty, path)
             }
             Receiver::Type(ty) => self.type_ref(pos, ty),
             Receiver::Ctor {
@@ -1625,6 +1623,20 @@ impl Index<'_> {
             }
             Receiver::Unknown => None,
         }
+    }
+
+    fn fields_type(&self, mut owner: (usize, u32), path: &[String]) -> Option<Recv> {
+        let (last, parents) = path.split_last()?;
+        for field in parents {
+            let Recv::Type {
+                ty, pointer: false, ..
+            } = self.field_type(owner, field)?
+            else {
+                return None;
+            };
+            owner = ty;
+        }
+        self.field_type(owner, last)
     }
 
     /// Resolve each field type in the declaring module. A same-named
@@ -2137,7 +2149,9 @@ impl Index<'_> {
                     _ => return Some(Res::Unknown),
                 }
             }
-            Receiver::SelfField(_) | Receiver::Unknown => return Some(Res::Unknown),
+            Receiver::SelfField(_) | Receiver::ParameterField(..) | Receiver::Unknown => {
+                return Some(Res::Unknown);
+            }
         };
         // The trait's arguments are inferred here, from a turbofish,
         // another argument or the type the call must have, not defaulted:

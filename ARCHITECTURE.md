@@ -1014,6 +1014,11 @@ envelope talks to the daemon socket directly.
   crate of its own. Each standalone entry has an identity separate from
   all Cargo packages and cannot inherit their libraries or dependencies.
   The guards for macros and path overrides still cover the whole tree.
+  Rust rule version 26 and graph extractor 78 also follow named fields
+  on explicitly typed function parameters. The parameter type resolves
+  in the signature, each field in its declaring module and the method
+  at the call. A shadowing binding, an attributed parameter list or an
+  earlier statement macro in an enclosing block prevents this lookup.
   The graph still uses its fallback when there is no `Cargo.toml` at
   the root, the root is not the top level of a Git worktree, or Git
   tracks `.pixel/`. It keeps this resolver's Rust edges

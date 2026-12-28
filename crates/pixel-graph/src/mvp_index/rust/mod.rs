@@ -162,7 +162,7 @@ use crate::mvp_index::codec;
 use crate::mvp_index::lang::{Extraction, Rules, World};
 
 /// Bumped by any change to the grammar or these rules.
-pub const VERSION: u32 = 25;
+pub const VERSION: u32 = 26;
 
 pub struct Rust;
 
@@ -283,6 +283,8 @@ pub enum Receiver {
     RefSelf,
     /// Named fields in access order, starting at an ordinary self receiver.
     SelfField(Vec<String>),
+    /// The annotation at a function parameter and its named field path.
+    ParameterField(TypeRef, Vec<String>),
     /// A local or parameter whose binding states its type.
     Type(TypeRef),
     /// `T::f(…)`, as the receiver or the value of the local's `let`: the
@@ -835,6 +837,9 @@ impl Receiver {
             Receiver::RefSelf => vec!["ref_self".to_owned()],
             Receiver::MutSelf => vec!["mut_self".to_owned()],
             Receiver::SelfField(path) => vec!["field".to_owned(), join(path)],
+            Receiver::ParameterField(ty, path) => {
+                vec!["param_field".to_owned(), ty.encode(), join(path)]
+            }
             Receiver::Type(ty) => vec!["type".to_owned(), ty.encode()],
             Receiver::Ctor {
                 scope,
@@ -869,6 +874,9 @@ impl Receiver {
             "ref_self" => Receiver::RefSelf,
             "mut_self" => Receiver::MutSelf,
             "field" => Receiver::SelfField(split(field(1)?)),
+            "param_field" => {
+                Receiver::ParameterField(TypeRef::decode(field(1)?)?, split(field(2)?))
+            }
             "type" => Receiver::Type(TypeRef::decode(field(1)?)?),
             "ctor" => Receiver::Ctor {
                 scope: number(field(1)?)?,
