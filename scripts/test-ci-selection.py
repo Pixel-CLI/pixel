@@ -115,6 +115,36 @@ class CiSelection(unittest.TestCase):
         self.assertEqual(flags["rust-source"], "true")
         self.assertEqual(flags["installer"], "false")
 
+    def test_lint_policy_edits_must_run_clippy_even_without_a_rust_diff(self):
+        for config in ("crates/example/clippy.toml", "crates/example/.clippy.toml", "clippy.toml"):
+            with self.subTest(config=config):
+                self.git("reset", "--hard", self.common)
+                self.change(config)
+                self.assertEqual(self.classify()["rust-source"], "true")
+
+    def test_workflow_changes_exercise_the_commands_they_configure(self):
+        self.change(WORKFLOW.relative_to(ROOT))
+        flags = self.classify()
+        for lane in ("cargo", "rust-source", "scripts", "installer"):
+            with self.subTest(lane=lane):
+                self.assertEqual(flags[lane], "true")
+
+    def test_advisory_checker_changes_run_against_real_exceptions(self):
+        # A move of the script must not leave the old path in the classifier.
+        command = next(
+            line.strip() for line in WORKFLOW.read_text().splitlines()
+            if line.endswith("/check-advisory-ignores.py")
+        )
+        self.change(command.split()[-1])
+        self.assertEqual(self.classify()["deps"], "true")
+
+    def test_moving_source_out_of_a_crate_still_compiles_its_users(self):
+        self.change("crates/example/src/lib.rs")
+        self.git("update-ref", "refs/remotes/origin/main", self.git("rev-parse", "HEAD"))
+        self.git("mv", "crates/example/src/lib.rs", "retired.txt")
+        self.commit()
+        self.assertEqual(self.classify()["rust-source"], "true")
+
     def test_main_push_enables_every_lane(self):
         self.change("docs/only.md")
         flags = self.classify(event="push")

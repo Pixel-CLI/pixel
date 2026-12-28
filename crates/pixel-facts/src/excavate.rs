@@ -6,6 +6,8 @@
 //! carry removed text). `last_good` = newest commit where the path exists with
 //! the phrase present. Plans carry `source: "<oid>:<path>"`.
 
+#![warn(clippy::string_slice)]
+
 use std::collections::HashSet;
 
 use serde::{Deserialize, Serialize};
@@ -659,6 +661,7 @@ fn snippet_block(text: &str, needle: &str) -> String {
     // `pos` is a char boundary of `text` strictly before its last byte when
     // the needle is non-empty, so the newlines before it number at most
     // `lines.len() - 1`; the window below is clamped to the text anyway.
+    #[expect(clippy::string_slice, reason = "the match index is a boundary in text")]
     let hit_line = crate::search::find_case_insensitive(text, needle)
         .map_or(0, |pos| text[..pos].matches('\n').count());
     // Center the window on the hit, clamped to the text bounds.

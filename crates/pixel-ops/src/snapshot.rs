@@ -8,6 +8,8 @@
 //! The 12-char hex token is deterministic: same root+head+fingerprints →
 //! same token. Snapshots are retained 24h / 200 records per worktree.
 
+#![warn(clippy::string_slice)]
+
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
@@ -16,6 +18,7 @@ use serde::{Deserialize, Serialize};
 use crate::durable::{ensure_dir, sha256_hex, state_root, write_durably};
 
 /// 12-char hex snapshot token (first 12 of sha256).
+#[expect(clippy::string_slice, reason = "hex digits are single-byte ASCII")]
 pub fn snapshot_token(
     root: &str,
     head: Option<&str>,
@@ -316,4 +319,5 @@ mod tests {
 }
 
 #[cfg(test)]
+#[expect(clippy::string_slice, reason = "fixtures slice known ASCII tokens")]
 mod contract_tests;

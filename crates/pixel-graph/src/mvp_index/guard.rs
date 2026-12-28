@@ -55,6 +55,10 @@ pub fn over_budget(elapsed: Duration, budget: Duration) -> bool {
 
 /// The tree of `content` in `language`, or `None` when the grammar fails to
 /// load or the parse runs past `budget`.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the progress callback cancels parsing at the deadline"
+)]
 pub fn parse(language: &Language, content: &[u8], budget: Duration) -> Option<Tree> {
     let mut parser = Parser::new();
     parser.set_language(language).ok()?;

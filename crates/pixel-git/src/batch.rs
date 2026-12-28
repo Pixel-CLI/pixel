@@ -238,6 +238,10 @@ where
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "this runner enforces the deadline and output limit"
+    )]
     let mut child = cmd.spawn()?;
     let mut stdin = child.stdin.take().expect("piped stdin");
     // Written from its own thread, and never joined: git answers while it

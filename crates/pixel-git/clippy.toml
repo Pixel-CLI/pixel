@@ -1,0 +1,6 @@
+# Keep subprocess deadlines and output limits in the bounded runners.
+disallowed-methods = [
+    "std::process::Command::output",
+    "std::process::Command::status",
+    "std::process::Command::spawn",
+]

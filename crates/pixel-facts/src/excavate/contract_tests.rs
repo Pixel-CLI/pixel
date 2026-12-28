@@ -290,7 +290,7 @@ fn snippet_block_should_center_on_the_hit_and_mark_elided_lines() {
     let text = lines.join("\n");
     let block = snippet_block(&text, "line 70");
     // Window of 60 lines starting 30 before the hit.
-    assert!(block.starts_with("…\nline 40\n"), "{}", &block[..30]);
+    assert!(block.starts_with("…\nline 40\n"), "{block}");
     assert!(block.ends_with("line 99\n"), "the window reaches the end");
     let early = snippet_block(&text, "line 3");
     assert!(early.starts_with("line 0\n"));

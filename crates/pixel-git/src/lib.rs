@@ -1,6 +1,11 @@
 // SPDX-FileCopyrightText: The Pixel contributors
 // SPDX-License-Identifier: MIT
 
+#![cfg_attr(
+    test,
+    expect(clippy::disallowed_methods, reason = "fixtures run real subprocesses")
+)]
+
 //! `pixel-git` — the single, unified git-subprocess wrapper for the pixel
 //! workspace.
 //!

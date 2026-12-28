@@ -316,6 +316,10 @@ fn over_budget(elapsed: Duration, budget: Duration) -> bool {
 /// `parser.parse(content, None)`, cancelled once it has run past `budget`:
 /// `None` on a cancelled parse as on any other failure. Every tree-sitter
 /// parse in this crate goes through [`parse_bounded`], which sets the budget.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the progress callback cancels parsing at the deadline"
+)]
 fn parse_within(parser: &mut Parser, content: &[u8], budget: Duration) -> Option<Tree> {
     let start = Instant::now();
     let mut stop_late = |_: &ParseState| {

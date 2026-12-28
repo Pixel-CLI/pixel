@@ -1,0 +1,8 @@
+# Keep subprocess deadlines and output limits in the bounded runners.
+disallowed-methods = [
+    "std::process::Command::output",
+    "std::process::Command::status",
+    "std::process::Command::spawn",
+    { path = "tree_sitter::Parser::parse", reason = "use extract::parse_bounded so malformed input can be cancelled" },
+    { path = "tree_sitter::Parser::parse_with_options", reason = "only the two budgeted parser adapters install cancellation callbacks" },
+]
