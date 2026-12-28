@@ -240,7 +240,9 @@ pub const EXTRACTOR_VERSION_KEY: &str = "extractor_version";
 /// 53: Rails load hooks attach mixins to their framework base classes.
 /// 54: Go package calls and references use the import's explicit name (#1477).
 /// 55: C# grammar 0.25, with every `#elif` and `#else` branch parsed apart.
-pub const EXTRACTOR_VERSION: &str = "55";
+/// 56: Rust method calls retain the mutable borrow of `&mut self` (#1349).
+/// 57: Rust resolves first-step inherent self calls across item macros (#1349).
+pub const EXTRACTOR_VERSION: &str = "57";
 
 /// True iff the graph's rows were written by the current extractor, from
 /// the Rust and Ruby sources the switches ask for now

@@ -1,0 +1,63 @@
+{
+  "mvp_commit": "e91e8da",
+  "sites": {
+    "resolved": 3,
+    "abstained": 14,
+    "mixed": 0,
+    "no_site": 0
+  },
+  "calls": {
+    "v1": 3,
+    "hybrid": 3,
+    "both": 3,
+    "raised_to_exact": 0,
+    "v1_replaced": 0,
+    "v1_kept": 0,
+    "mvp_at_unresolved": 0,
+    "mvp_at_mixed": 0,
+    "mvp_only_site": 0
+  },
+  "routes": {
+    "v1": 0,
+    "hybrid": 0,
+    "both": 0,
+    "raised_to_exact": 0,
+    "v1_replaced": 0,
+    "v1_kept": 0,
+    "mvp_at_unresolved": 0,
+    "mvp_at_mixed": 0,
+    "mvp_only_site": 0
+  },
+  "associations": {
+    "v1": 0,
+    "hybrid": 0,
+    "both": 0,
+    "raised_to_exact": 0,
+    "v1_replaced": 0,
+    "v1_kept": 0,
+    "mvp_at_unresolved": 0,
+    "mvp_at_mixed": 0,
+    "mvp_only_site": 0
+  },
+  "references": {
+    "v1": 0,
+    "hybrid": 0,
+    "both": 0,
+    "raised_to_exact": 0,
+    "v1_replaced": 0,
+    "v1_kept": 0,
+    "mvp_at_unresolved": 0,
+    "mvp_at_mixed": 0,
+    "mvp_only_site": 0
+  },
+  "unresolved": {
+    "v1": 14,
+    "hybrid": 14
+  },
+  "dropped_no_target": 0,
+  "dropped_no_caller": 0,
+  "examples": {
+    "v1_replaced": [],
+    "mvp_added": []
+  }
+}

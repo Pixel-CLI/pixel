@@ -13,7 +13,10 @@
 //! workspace) is unresolved in a crate that compiles a macro invoked where
 //! items go, its own or one of a workspace library it depends on,
 //! transitively, as an impl reaches a caller only from a crate compiled
-//! into it. So is it where such a crate applies a derive or attribute
+//! into it. The exception is a direct call on `&self` or `&mut self`
+//! whose first candidate is inherent in that very impl (see `first_in_impl`).
+//! An added trait method cannot precede that candidate.
+//! The same restriction applies when a crate uses a derive or attribute
 //! macro of the workspace (a procedural macro a workspace crate defines,
 //! matched by the last segment of its path, or by a name a `use` gives
 //! it, `r#` dropped; `derive` itself may be one a `use` names so), which

@@ -12,6 +12,10 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+/// Caller view for clients that display an indirect result's `via` field.
+/// Internal consumers that require direct calls keep requesting "callers".
+pub const CALLERS_WITH_VIA: &str = "callers_with_via";
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Op {
@@ -139,7 +143,7 @@ pub enum Op {
         #[serde(default, skip_serializing_if = "is_false")]
         stale_ok: bool,
         uid_or_name: String,
-        /// "callers" | "callees"
+        /// "callers" | "callees" | [`CALLERS_WITH_VIA`]
         role: String,
         #[serde(default)]
         offset: Option<usize>,

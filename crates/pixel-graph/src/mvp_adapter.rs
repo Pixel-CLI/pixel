@@ -49,6 +49,7 @@ use crate::store::{
 
 pub mod ruby;
 pub mod ruby_switch;
+pub mod ruby_via;
 
 type BoxErr = Box<dyn std::error::Error + Send + Sync>;
 

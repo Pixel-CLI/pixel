@@ -1291,3 +1291,117 @@ fn facts_another_version_wrote_resolve_nothing_and_never_panic() {
         assert_eq!(decided, vec![None; edges.len()], "facts {facts:?}");
     }
 }
+
+#[test]
+fn mutable_self_finds_its_inherent_method_before_a_blanket_forwarder() {
+    // ripgrep Core::detect_binary calls Core::binary_data. A forwarding
+    // impl of Sink for &mut S does not intercept that first probe.
+    let files = [
+        ("Cargo.toml", APP),
+        (
+            "src/lib.rs",
+            r"
+pub trait Sink { fn mark(&mut self) {} }
+impl<S: Sink> Sink for &mut S {}
+pub struct Reader;
+impl Reader {
+    fn mark(&mut self) {}
+    pub fn check(&mut self) { self.mark(); }
+    pub fn owned(mut self) { self.mark(); }
+}
+pub fn other(reader: &mut Reader) { reader.mark(); }
+",
+        ),
+    ];
+    // Keep the conservative multi-shape probe where the new evidence is
+    // absent. A mutable binding by value is different from &mut self.
+    assert_eq!(
+        calls(&files),
+        [
+            edge(
+                "Reader::check",
+                "self.mark",
+                Some("src/lib.rs#Reader::mark#method")
+            ),
+            edge("Reader::owned", "self.mark", None),
+            edge("other", "reader.mark", None),
+        ]
+    );
+}
+
+#[test]
+fn an_item_macro_cannot_preempt_the_first_inherent_self_candidate() {
+    // ripgrep globset contains item macros in tests. Even if a macro
+    // implements a trait for &mut Parser, the first inherent match wins.
+    let files = [
+        ("Cargo.toml", APP),
+        (
+            "src/lib.rs",
+            r"
+macro_rules! add_trait { () => {
+    trait Extra { fn view(self); }
+    impl Extra for &mut Parser { fn view(self) {} }
+} }
+add_trait!();
+struct Parser;
+impl Parser {
+    fn push(&mut self) {}
+    fn view(&self) {}
+    fn parse(&mut self) { struct Local; self.push(); self.view(); }
+    fn inspect(&self) { self.view(); }
+    fn owned(mut self) { self.push(); }
+}
+impl Parser {
+    fn elsewhere(&mut self) { self.push(); }
+}
+",
+        ),
+    ];
+    // With different borrows the trait can win before dereferencing.
+    // A second impl must still pass normal type and applicability checks.
+    assert_eq!(
+        calls(&files),
+        [
+            edge(
+                "Parser::parse",
+                "self.push",
+                Some("src/lib.rs#Parser::push#method")
+            ),
+            edge("Parser::parse", "self.view", None),
+            edge(
+                "Parser::inspect",
+                "self.view",
+                Some("src/lib.rs#Parser::view#method")
+            ),
+            edge("Parser::owned", "self.push", None),
+            edge("Parser::elsewhere", "self.push", None),
+        ]
+    );
+}
+
+#[test]
+fn an_item_macro_still_blocks_self_calls_without_a_stable_inherent_target() {
+    // When the cfg is off, or an attribute rewrites the target, a
+    // generated method may be the only one present. Trait implementations
+    // can themselves be shadowed by a generated inherent method.
+    for implementation in [
+        "impl Reader { #[cfg(feature = \"native\")] fn read(&self) {} fn run(&self) { self.read(); } }",
+        "impl Reader { #[replace] fn read(&self) {} fn run(&self) { self.read(); } }",
+        "#[replace] impl Reader { fn read(&self) {} fn run(&self) { self.read(); } }",
+        "impl Reader { fn read(&self) {} fn run(self: Box<Self>) { self.read(); } }",
+        "impl Reader { fn read(&self) {} fn run(&self) { self.read(); } #[cfg(test)] fn read(&self) {} }",
+    ] {
+        let src = format!("generate!(); struct Reader; {implementation}");
+        assert_eq!(
+            calls(&[("Cargo.toml", APP), ("src/lib.rs", &src)]),
+            [edge("Reader::run", "self.read", None)],
+            "{implementation}"
+        );
+    }
+    let src = "generate!(); struct Reader; trait T { fn read(&self); fn run(&self); }
+        impl T for Reader { fn read(&self) {} fn run(&self) { self.read(); } }";
+    assert_eq!(
+        calls(&[("Cargo.toml", APP), ("src/lib.rs", src)]),
+        [edge("<Reader as T>::run", "self.read", None)]
+    );
+}
