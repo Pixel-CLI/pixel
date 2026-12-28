@@ -67,11 +67,10 @@ pub fn wire(index: &mut Index<'_>, roots: &[usize]) -> Links {
             .or_insert(Some(file));
     }
     let mut imports: HashMap<usize, HashSet<&str>> = HashMap::default();
-    let parents = index.literal_parents();
     let owner = |file| {
         let m = index.sole_instance(file, 0)?;
         let c = index.tree.modules[m].krate.or_else(|| {
-            let parent = (*parents.get(&file)?)?;
+            let parent = index.tree.literal_parent(file)?;
             index.tree.modules[index.sole_instance(parent, 0)?].krate
         })?;
         let root = index.tree.modules[index.tree.crates[c].root].file;
@@ -214,7 +213,6 @@ pub fn function_hints(index: &Index<'_>, proven: &[Option<usize>]) -> Vec<mvp_mo
         }
     }
 
-    let parents = index.literal_parents();
     let shadowed = |file: usize, name: &str| {
         let facts = &index.files[file].facts;
         facts
@@ -257,7 +255,7 @@ pub fn function_hints(index: &Index<'_>, proven: &[Option<usize>]) -> Vec<mvp_mo
             {
                 return None;
             }
-            let origin = expand_parent_import(index, &parents, file, &mut path)?;
+            let origin = expand_parent_import(index, file, &mut path)?;
             let krate = path.first()?;
             if matches!(
                 krate.as_str(),
@@ -339,12 +337,7 @@ pub fn function_hints(index: &Index<'_>, proven: &[Option<usize>]) -> Vec<mvp_mo
 
 /// An empty glob marks an opaque item macro. Only probable answers may look
 /// past that mark. A real glob must be the one literal parent's import.
-fn expand_parent_import(
-    index: &Index<'_>,
-    parents: &HashMap<usize, Option<usize>>,
-    file: usize,
-    path: &mut Vec<String>,
-) -> Option<usize> {
+fn expand_parent_import(index: &Index<'_>, file: usize, path: &mut Vec<String>) -> Option<usize> {
     use crate::mvp_index::rust::Leaf;
     let mut origin = file;
     for u in &index.files[file].facts.uses {
@@ -354,7 +347,7 @@ fn expand_parent_import(
         if u.scope != 0 || u.path != ["super"] || origin != file {
             return None;
         }
-        origin = (*parents.get(&file)?)?;
+        origin = index.tree.literal_parent(file)?;
         let mut imports = index.files[origin]
             .facts
             .uses

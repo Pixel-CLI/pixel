@@ -7,8 +7,7 @@
 //! Never change the resolved graph or give rename an edit location.
 
 use super::super::{
-    AssocKind, Context, Form, ItemKind, Leaf, ModPath, Projection, Receiver, ScopeKind, SelfKind,
-    cfg,
+    AssocKind, Context, Form, Leaf, Projection, Receiver, ScopeKind, SelfKind, cfg,
 };
 use super::{Def, HashMap, HashSet, Index, Ns, Pos, Res};
 use mvp_model::{CallEvidence, CallHint, EdgeKind};
@@ -36,7 +35,6 @@ impl Index<'_> {
         let known: HashSet<_> = prior.iter().map(|h| (&h.src, h.line, &h.dst)).collect();
         let mut methods = HashMap::default();
         let mut constructors = HashMap::default();
-        let parents = self.literal_parents();
         for (file, source) in self.files.iter().enumerate() {
             let results: HashMap<_, _> = source
                 .facts
@@ -205,7 +203,7 @@ impl Index<'_> {
                 if known.contains(&(&edge.src, edge.line, dst)) {
                     return None;
                 }
-                let parent = parents.get(&file).copied().flatten();
+                let parent = self.tree.literal_parent(file);
                 let hint = self
                     .stated_owner(file, scope, &context.cfg, path, target, parent)
                     .then(|| CallHint {
@@ -228,35 +226,6 @@ impl Index<'_> {
             })
             .collect();
         (stated, chains)
-    }
-
-    pub(in crate::mvp_index::rust) fn literal_parents(&self) -> HashMap<usize, Option<usize>> {
-        let mut parents = HashMap::default();
-        for (file, source) in self.files.iter().enumerate() {
-            // The main module tree deliberately abstains on #[path] file
-            // modules. A literal at file scope can witness a possible parent.
-            for item in &source.facts.items {
-                if item.scope == 0
-                    && let ItemKind::Module {
-                        body: None,
-                        path: ModPath::Literal(rel),
-                    } = &item.kind
-                    && !cfg::is_false(&item.cfg)
-                {
-                    let path = source
-                        .path
-                        .rsplit_once('/')
-                        .map_or_else(|| rel.clone(), |(dir, _)| format!("{dir}/{rel}"));
-                    if let Some(&child) = self.by_path.get(path.as_str()) {
-                        parents
-                            .entry(child)
-                            .and_modify(|p| *p = None)
-                            .or_insert(Some(file));
-                    }
-                }
-            }
-        }
-        parents
     }
 
     fn stated_owner(

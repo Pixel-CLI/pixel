@@ -38,7 +38,7 @@ use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 pub(super) mod siblings;
 
 use super::cfg;
-use super::resolve::SourceFile;
+use super::resolve::{Index, SourceFile};
 use super::{DepKind, DepSource, DepSourceRef, DependencyRef, ItemKind, Manifest, ModPath};
 
 pub type ModId = usize;
@@ -87,6 +87,9 @@ pub struct Module {
 
 #[derive(Debug, Default)]
 pub struct Tree {
+    /// File -> (parent file, declaration) for literal file-scope modules.
+    /// Two declarations leave no single context to try.
+    literal: HashMap<usize, Option<(usize, usize)>>,
     /// Conventional entry points worth trying for hints alone when
     /// bare_entries cannot prove the module layout.
     pub possible_entries: Vec<usize>,
@@ -389,6 +392,7 @@ pub fn build(
             builder.grow(module);
         }
     }
+    builder.literal_parents();
     builder.exported_macros();
     externs(manifests, dependencies, &mut builder.tree);
     builder.tree
@@ -680,7 +684,82 @@ fn nearest(dirs: &HashMap<&str, usize>, path: &str) -> Option<usize> {
     }
 }
 
+impl Tree {
+    /// Used by the import, method and detached-module probes alike.
+    pub fn literal_parent(&self, file: usize) -> Option<usize> {
+        self.literal.get(&file)?.map(|(parent, _)| parent)
+    }
+}
+
+impl Index<'_> {
+    /// One-way positions for a final incoming-call probe. No child is
+    /// registered in `at` or the parent's children, so following an import
+    /// from a different module still cannot enter a hypothetical layout.
+    /// Fresh module ids keep memoized lookups of detached files separate.
+    pub fn literal_positions(&mut self) -> HashMap<usize, ModId> {
+        let mut positions = HashMap::default();
+        for (&file, &declaration) in &self.tree.literal {
+            let Some((parent, item)) = declaration else {
+                continue;
+            };
+            let Some(detached) = self.sole_instance(file, 0) else {
+                continue;
+            };
+            if self.tree.modules[detached].krate.is_some() {
+                continue;
+            }
+            let Some(id) = self.sole_instance(parent, 0) else {
+                continue;
+            };
+            let m = &self.tree.modules[id];
+            if m.krate.is_none() {
+                continue;
+            }
+            let cfg = cfg::union(&m.cfg, &self.files[parent].facts.items[item].cfg);
+            if cfg::is_false(&cfg) {
+                continue;
+            }
+            positions.insert(file, self.tree.modules.len());
+            self.tree.modules.push(Module {
+                file,
+                scope: 0,
+                parent: Some(id),
+                krate: m.krate,
+                dir: None,
+                base: None,
+                children: HashMap::default(),
+                cfg,
+            });
+        }
+        positions
+    }
+}
+
 impl Builder<'_, '_> {
+    /// Record file-level literals once per layout. They remain outside
+    /// the strict module tree, even when the file exists.
+    fn literal_parents(&mut self) {
+        for (file, source) in self.files.iter().enumerate() {
+            for (i, item) in source.facts.items.iter().enumerate() {
+                if item.scope == 0
+                    && let ItemKind::Module {
+                        body: None,
+                        path: ModPath::Literal(rel),
+                    } = &item.kind
+                    && !cfg::is_false(&item.cfg)
+                    && let Some(path) = normalize_path(parent_dir(source.path), rel)
+                    && let Some(&child) = self.by_path.get(path.as_str())
+                {
+                    self.tree
+                        .literal
+                        .entry(child)
+                        .and_modify(|p| *p = None)
+                        .or_insert(Some((file, i)));
+                }
+            }
+        }
+    }
+
     fn module(
         &mut self,
         file: usize,

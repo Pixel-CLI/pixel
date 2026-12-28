@@ -1103,6 +1103,13 @@ envelope talks to the daemon socket directly.
   a module from one explicit parent import. Item macros can introduce
   other bindings, so these callers remain probable and carry no edit
   location. Queries recheck the import and module files before display.
+  Rust rule 41 and graph extractor 93 record a file's literal `#[path]`
+  declarations once per layout. When a detached child has one declaration
+  and its parent belongs to one crate, the ordinary call resolver can
+  also try that parent for incoming queries. This position is private to
+  the probe. It adds no strict module or edit location. The query checks
+  the declaring module and its ancestors through the root, up to four
+  source files, and omits deeper paths.
   The graph still uses its fallback when there is no `Cargo.toml` at
   the root, the root is not the top level of a Git worktree, or Git
   tracks `.pixel/`. It keeps this resolver's Rust edges

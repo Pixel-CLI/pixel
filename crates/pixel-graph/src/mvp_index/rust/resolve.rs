@@ -364,25 +364,38 @@ fn layout_hints(
     deferred: &[mvp_model::CallHint],
 ) -> Vec<mvp_model::CallHint> {
     let mut hints = Vec::new();
-    let add_functions = |layout: &Index<'_>, out: &mut Vec<mvp_model::CallHint>| {
+    let complete = |mut layout: Index<'_>, out: &mut Vec<mvp_model::CallHint>| {
         // Preserve explanations from all earlier probes, including deferred chains.
-        let mut extra = std::panic::catch_unwind(AssertUnwindSafe(|| {
-            modules::siblings::function_hints(layout, proven)
+        let mut functions = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            modules::siblings::function_hints(&layout, proven)
         }))
         .unwrap_or_default();
-        if !extra.is_empty() {
+        if !functions.is_empty() {
             let known: HashSet<_> = prior
                 .iter()
                 .chain(deferred)
                 .chain(out.iter())
                 .map(|h| (&h.src, h.line))
                 .collect();
-            extra.retain(|h| !known.contains(&(&h.src, h.line)));
-            out.extend(extra);
+            functions.retain(|h| !known.contains(&(&h.src, h.line)));
+            out.extend(functions);
+        }
+        let mut children =
+            std::panic::catch_unwind(AssertUnwindSafe(|| literal_hints(&mut layout, proven)))
+                .unwrap_or_default();
+        if !children.is_empty() {
+            let known: HashSet<_> = prior
+                .iter()
+                .chain(deferred)
+                .chain(out.iter())
+                .map(|h| (&h.src, h.line, &h.dst))
+                .collect();
+            children.retain(|h| !known.contains(&(&h.src, h.line, &h.dst)));
+            out.extend(children);
         }
     };
     if index.tree.sibling_entries.is_empty() && index.tree.possible_entries.is_empty() {
-        add_functions(&index, &mut hints);
+        complete(index, &mut hints);
         return hints;
     }
     let Index {
@@ -394,7 +407,7 @@ fn layout_hints(
         let layout = Index::from_files(world, files, &roots, false);
         hints = project_layout(&layout, &roots, proven, prior, deferred);
         if others.is_empty() {
-            add_functions(&layout, &mut hints);
+            complete(layout, &mut hints);
         }
     }
     if !others.is_empty() {
@@ -405,9 +418,71 @@ fn layout_hints(
             extra.retain(|h| !known.contains(&(&h.src, h.line, &h.dst)));
             hints.extend(extra);
         }
-        add_functions(&layout, &mut hints);
+        complete(layout, &mut hints);
     }
     hints
+}
+
+/// Rust Reference, "The path attribute". A file-level module declaration
+/// can explain `super` and `crate` paths in an otherwise detached child.
+/// Keep the ordinary lookup rules. Only the starting module changes.
+fn literal_hints(index: &mut Index<'_>, proven: &[Option<usize>]) -> Vec<mvp_model::CallHint> {
+    use mvp_model::{CallEvidence, CallHint};
+    let positions = index.literal_positions();
+    if positions.is_empty() {
+        return vec![];
+    }
+    index.method_probe.set(MethodProbe::VisibleOnly);
+    index
+        .world
+        .edges
+        .iter()
+        .zip(proven)
+        .filter_map(|(edge, answer)| {
+            if answer.is_some() || edge.kind != EdgeKind::Call {
+                return None;
+            }
+            let src = *index.symbols.get(edge.src.as_str())?;
+            let file = *index.by_path.get(index.world.symbols[src].file.as_str())?;
+            let module = *positions.get(&file)?;
+            let context = Context::decode(&edge.context)?;
+            if *index.files[file].module_scope.get(context.scope as usize)? != 0 {
+                return None;
+            }
+            let dst = index.decide_at(file, module, &context, edge.kind)?;
+            let target = &index.world.symbols[dst];
+            if !matches!(target.kind, SymbolKind::Function | SymbolKind::Method) {
+                return None;
+            }
+            // Every file on the path back to the root must remain fresh.
+            // SiblingRoots stores at most four distinct witnesses.
+            let mut at = index.tree.modules[module].parent;
+            let mut roots = Vec::new();
+            while let Some(id) = at {
+                let m = &index.tree.modules[id];
+                let path = index.files[m.file].path;
+                if roots.last().map(String::as_str) != Some(path) {
+                    if roots.len() == 4 {
+                        return None;
+                    }
+                    roots.push(path.to_owned());
+                }
+                at = m.parent;
+            }
+            roots.reverse();
+            let evidence = if roots.len() == 1 {
+                CallEvidence::CrateRoot(roots.pop()?)
+            } else {
+                CallEvidence::SiblingRoots(roots)
+            };
+            Some(CallHint {
+                src: edge.src.clone(),
+                dst: target.uid.clone(),
+                line: edge.line,
+                evidence,
+            })
+        })
+        .collect()
 }
 
 fn project_layout(
@@ -419,19 +494,15 @@ fn project_layout(
 ) -> Vec<mvp_model::CallHint> {
     let world = layout.world;
     let sibling = !layout.siblings.is_empty();
-    let parents = if sibling {
-        layout.literal_parents()
-    } else {
-        HashMap::default()
-    };
     let entry = |uid: &str| {
         let symbol = *layout.symbols.get(uid)?;
         let file = *layout.by_path.get(world.symbols[symbol].file.as_str())?;
         let module = layout.sole_instance(file, 0)?;
         let (krate, parent) = match layout.tree.modules[module].krate {
             Some(krate) => (krate, None),
+            None if !sibling => return None,
             None => {
-                let parent = (*parents.get(&file)?)?;
+                let parent = layout.tree.literal_parent(file)?;
                 let at = layout.sole_instance(parent, 0)?;
                 (layout.tree.modules[at].krate?, Some(parent))
             }
@@ -1321,28 +1392,34 @@ impl<'w> Index<'w> {
             self.instances(file, context.scope)
                 .iter()
                 .copied()
-                .map(move |module| {
-                    let pos = Pos {
-                        file,
-                        scope: context.scope,
-                        module,
-                    };
-                    // The site's own conjuncts and its module's: a site in code no
-                    // configuration compiles is never resolved.
-                    let chain = &self.tree.modules[module].cfg;
-                    let caller = if chain.is_empty() {
-                        context.cfg.clone()
-                    } else {
-                        cfg::union(&context.cfg, chain)
-                    };
-                    let found = if cfg::is_false(&caller) {
-                        None
-                    } else {
-                        self.as_caller(caller, || self.decide_in(pos, &context.form, edge.kind))
-                    };
-                    (module, found)
-                }),
+                .map(move |module| (module, self.decide_at(file, module, &context, edge.kind))),
         )
+    }
+
+    /// The site's own conjuncts and its module's apply equally to projected
+    /// callers and to strict answers.
+    fn decide_at(
+        &self,
+        file: usize,
+        module: ModId,
+        context: &Context,
+        kind: EdgeKind,
+    ) -> Option<usize> {
+        let pos = Pos {
+            file,
+            scope: context.scope,
+            module,
+        };
+        let chain = &self.tree.modules[module].cfg;
+        let caller = if chain.is_empty() {
+            context.cfg.clone()
+        } else {
+            cfg::union(&context.cfg, chain)
+        };
+        if cfg::is_false(&caller) {
+            return None;
+        }
+        self.as_caller(caller, || self.decide_in(pos, &context.form, kind))
     }
 
     fn decide_in(&self, pos: Pos, form: &Form, kind: EdgeKind) -> Option<usize> {
