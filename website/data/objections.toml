@@ -31,7 +31,7 @@
 question = "Will my agent actually use it?"
 audience = "dev"
 answer = [
-  '''Not always: agents fall back to <code>grep</code>. <code>pixel setup</code> adds a prompt-submit hook, so a code question arrives with a source-cited brief, plus a skill for follow-ups; neither blocks a search or read. One Opus 5.5 trial of the earlier install hooks (not this brief): slower +11%, tokens read +12%, reported cost +31%, one task. <a class="link" href="{bench}#on-whole-agent-tasks">Method and limits</a>''',
+  '''Not always: agents fall back to <code>grep</code>. <code>pixel setup</code> adds a prompt-submit hook, so a code question arrives with a source-cited brief, plus a skill for follow-ups; neither blocks a search or read. On one read-only scoping task with Opus 5.5 at medium effort, median wall time was 36.47 s without hooks and 31.33 s with Pixel 0.12.9 hooks over 11 runs per arm. Answer quality was ungraded. Results may vary with the task and cache. <a class="link" href="{bench}#on-whole-agent-tasks">Method and limits</a>''',
 ]
 check = '''<code>pixel brief "&lt;your question&gt;" .</code> the evidence your agent receives with that prompt'''
 

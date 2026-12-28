@@ -10,4 +10,4 @@ agent: "claude-code"
 
 ## Evidence and limits
 
-An Opus 5.5 medium trial compared 11 runs per arm on one low-research scoping task. Median duration was 42.9 s without Pixel and 47.6 s with Pixel 0.5.0's install hooks, which predate the prompt brief (+11%); median tokens read rose 12% and provider-reported API cost rose 31%. This is one task, not a general result for your sessions. Raw runs are not archived; [known setup and provenance limits](../../benchmarks/#on-whole-agent-tasks) explain what can and cannot be checked.
+On one read-only scoping task with Opus 5.5 at medium effort, median wall time was 36.47 s without hooks and 31.33 s with Pixel 0.12.9 hooks over 11 runs per arm. Answer quality was ungraded. Results may vary with the task and cache. [Method and limits](../../benchmarks/#on-whole-agent-tasks)
