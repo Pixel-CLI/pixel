@@ -30,15 +30,19 @@ impl Store {
     /// Possible callers by target UID. Kept apart from every Graph edge query.
     pub fn possible_callers(&self, dst: &str) -> Result<Vec<mvp_model::CallHint>, StoreError> {
         let mut stmt = self.conn.prepare_cached(
-            "SELECT s.uid, h.line, nullif(h.entry, '') FROM call_hints h JOIN symbols s ON s.id=h.src
-             WHERE h.dst=(SELECT id FROM symbols WHERE uid=?1) ORDER BY h.line, s.uid, h.entry",
+            "SELECT s.uid, h.line, h.entry, h.peer FROM call_hints h JOIN symbols s ON s.id=h.src
+             WHERE h.dst=(SELECT id FROM symbols WHERE uid=?1) ORDER BY h.line, s.uid, h.entry, h.peer",
         )?;
         let rows = stmt.query_map([dst], |r| {
             Ok(mvp_model::CallHint {
                 src: r.get(0)?,
                 dst: dst.to_owned(),
                 line: r.get(1)?,
-                entry: r.get(2)?,
+                evidence: match (r.get::<_, String>(2)?, r.get::<_, String>(3)?) {
+                    (path, _) if !path.is_empty() => mvp_model::CallEvidence::CrateRoot(path),
+                    (_, name) if !name.is_empty() => mvp_model::CallEvidence::SameLocal(name),
+                    _ => mvp_model::CallEvidence::Macro,
+                },
             })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)

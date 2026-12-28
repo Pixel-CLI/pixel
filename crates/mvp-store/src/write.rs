@@ -318,18 +318,18 @@ fn apply(conn: &mut Connection, delta: &Delta) -> Result<(), StoreError> {
         }
         if let Some(hints) = &delta.call_hints {
             let mut add = tx.prepare(
-                "INSERT INTO call_hints (dst, src, line, entry)
+                "INSERT INTO call_hints (dst, src, line, entry, peer)
                  VALUES ((SELECT id FROM symbols WHERE uid=?1),
-                         (SELECT id FROM symbols WHERE uid=?2), ?3, ?4)
-                 ON CONFLICT(dst,src,line,entry) DO NOTHING",
+                         (SELECT id FROM symbols WHERE uid=?2), ?3, ?4, ?5)
+                 ON CONFLICT(dst,src,line,entry,peer) DO NOTHING",
             )?;
             for hint in hints {
-                add.execute(params![
-                    hint.dst,
-                    hint.src,
-                    hint.line,
-                    hint.entry.as_deref().unwrap_or_default()
-                ])?;
+                let (entry, peer) = match &hint.evidence {
+                    mvp_model::CallEvidence::Macro => ("", ""),
+                    mvp_model::CallEvidence::CrateRoot(path) => (path.as_str(), ""),
+                    mvp_model::CallEvidence::SameLocal(name) => ("", name.as_str()),
+                };
+                add.execute(params![hint.dst, hint.src, hint.line, entry, peer])?;
             }
         }
         let mut meta = tx.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)")?;

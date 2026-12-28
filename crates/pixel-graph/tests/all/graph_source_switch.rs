@@ -2537,3 +2537,99 @@ impl Choice { pub fn score(&self) -> u8 { 11 } }";
     }
     change(lib, LIB, Some(left));
 }
+
+#[test]
+fn same_local_hints_require_distinct_methods_on_one_binding_and_one_visible_type() {
+    const LIB: &str = "pub mod pool; pub mod other;
+use pool::Client; use pool::connect;
+fn run() {
+    let c = connect();
+    c.fetch_batch();
+    c.flush_batch();
+}";
+    const POOL: &str = "pub struct Client;
+impl Client {
+    pub fn fetch_batch(&self) {}
+    pub fn flush_batch(&self) {}
+}
+pub fn connect() -> Client { Client }";
+    let (_dir, root, db) = built(RustSource::Mvp);
+    let lib = "src/lib.rs";
+    let pool = "src/pool.rs";
+    let other = "src/other.rs";
+    fs::write(root.join(lib), LIB).unwrap();
+    fs::write(root.join(pool), POOL).unwrap();
+    fs::write(root.join(other), "").unwrap();
+    build_graph_from(&root, &db, RustSource::Mvp).unwrap();
+    let check = |visible: bool| {
+        let store = GraphStore::open(&db).unwrap();
+        let caller = id(&store, lib, "run");
+        for (name, line, peer) in [
+            ("fetch_batch", 5, "flush_batch"),
+            ("flush_batch", 6, "fetch_batch"),
+        ] {
+            let uid = id(&store, pool, &format!("Client::{name}"));
+            let target = store.symbol_by_id(uid).unwrap().unwrap();
+            let via = pixel_graph::mvp_adapter::rust_via::indirect_callers(&root, &store, &target)
+                .unwrap();
+            assert!(
+                store
+                    .edges_to(uid, Some(EdgeKind::Calls))
+                    .unwrap()
+                    .is_empty()
+            );
+            let plan = pixel_graph::rename::plan(&store, &root, &target, "replacement").unwrap();
+            assert!(!plan.files.contains_key(lib));
+            assert_eq!(via.len(), usize::from(visible), "{name}");
+            if visible {
+                let (edge, label) = &via[0];
+                assert_eq!(
+                    (
+                        edge.src_id,
+                        edge.dst_id,
+                        edge.site_line,
+                        edge.tier,
+                        edge.site_byte
+                    ),
+                    (caller, uid, line, Tier::Probable, None)
+                );
+                assert_eq!(label, &format!("same local as .{peer}()"));
+            }
+        }
+    };
+    check(true);
+    let change = |file, content: &str, visible| {
+        fs::write(root.join(file), content).unwrap();
+        update_file(&root, &db, file).unwrap();
+        check(visible);
+    };
+    fs::write(root.join(lib), LIB.replace("c.flush_batch();", "")).unwrap();
+    check(false);
+    for code in [
+        LIB.replace("c.flush_batch();", "c.fetch_batch();"),
+        LIB.replace("c.flush_batch();", "let c = other(); c.flush_batch();"),
+        LIB.replace(
+            "c.flush_batch();",
+            "if let Some(c) = maybe() { c.flush_batch(); }",
+        ),
+        LIB.replace("let c = connect();", "let c = external::Client::new();"),
+        LIB.replace("let c = connect();", "let c: &[f64] = &[];"),
+        LIB.replace("use pool::Client;", ""),
+        LIB.replace("c.flush_batch();", "#[cfg(test)] c.flush_batch();"),
+    ] {
+        change(lib, &code, false);
+    }
+    change(lib, LIB, true);
+    change(
+        other,
+        "pub struct Another; impl Another { pub fn flush_batch(&self) {} }",
+        false,
+    );
+    change(other, "", true);
+    change(
+        pool,
+        &POOL.replace("pub fn flush_batch", "fn flush_batch"),
+        false,
+    );
+    change(pool, POOL, true);
+}

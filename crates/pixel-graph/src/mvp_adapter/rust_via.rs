@@ -97,23 +97,27 @@ fn add_index_hints(
     for mvp_model::CallHint {
         src,
         line: site_line,
-        entry,
+        evidence,
         ..
     } in callers
     {
-        let via = if let Some(entry) = entry {
-            if !fresh.contains(&entry) {
-                let Some(file) = store.file_by_path(&entry)? else {
-                    continue;
-                };
-                if super::indexed_source(root, &file).is_none() {
-                    continue;
-                }
-                fresh.insert(entry.clone());
+        let via = match evidence {
+            mvp_model::CallEvidence::Macro => "unexpanded macro".to_owned(),
+            mvp_model::CallEvidence::SameLocal(peer) => {
+                format!("same local as .{}()", peer.escape_debug())
             }
-            format!("crate root {}", entry.escape_debug())
-        } else {
-            "unexpanded macro".to_owned()
+            mvp_model::CallEvidence::CrateRoot(entry) => {
+                if !fresh.contains(&entry) {
+                    let Some(file) = store.file_by_path(&entry)? else {
+                        continue;
+                    };
+                    if super::indexed_source(root, &file).is_none() {
+                        continue;
+                    }
+                    fresh.insert(entry.clone());
+                }
+                format!("crate root {}", entry.escape_debug())
+            }
         };
         let path = super::uid_file(&src);
         if !mapped.contains_key(&path) {

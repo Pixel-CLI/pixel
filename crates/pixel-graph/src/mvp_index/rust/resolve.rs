@@ -183,9 +183,14 @@ pub fn resolve(
             {
                 out.extend(found);
             }
+            // Both optional passes consider only methods visible in the index.
+            index.method_probe.set(MethodProbe::VisibleOnly);
             if let Ok(found) =
-                std::panic::catch_unwind(AssertUnwindSafe(|| macro_hints(index, blocked)))
+                std::panic::catch_unwind(AssertUnwindSafe(|| macro_hints(&index, blocked)))
             {
+                out.extend(found);
+            }
+            if let Ok(found) = std::panic::catch_unwind(AssertUnwindSafe(|| index.local_hints())) {
                 out.extend(found);
             }
         }
@@ -240,7 +245,7 @@ fn entry_hints(index: &Index<'_>, proven: &[Option<usize>]) -> Vec<mvp_model::Ca
                 src: edge.src.clone(),
                 dst: dst.clone(),
                 line: edge.line,
-                entry: Some(entry.to_owned()),
+                evidence: mvp_model::CallEvidence::CrateRoot(entry.to_owned()),
             }));
         }
     }
@@ -251,8 +256,7 @@ fn entry_hints(index: &Index<'_>, proven: &[Option<usize>]) -> Vec<mvp_model::Ca
 /// macros and derives can introduce an earlier method. Retry only withheld
 /// calls after all strict decisions are fixed. Keep local macro marks,
 /// visibility, receiver and ambiguity checks.
-fn macro_hints(index: Index<'_>, blocked: Vec<&Edge>) -> Vec<mvp_model::CallHint> {
-    index.method_probe.set(MethodProbe::VisibleOnly);
+fn macro_hints(index: &Index<'_>, blocked: Vec<&Edge>) -> Vec<mvp_model::CallHint> {
     let mut hints = Vec::new();
     for edge in blocked {
         // The self-specific projection handles borrow order, conditional
@@ -271,7 +275,7 @@ fn macro_hints(index: Index<'_>, blocked: Vec<&Edge>) -> Vec<mvp_model::CallHint
                 src: edge.src.clone(),
                 dst: index.world.symbols[dst].uid.clone(),
                 line: edge.line,
-                entry: None,
+                evidence: mvp_model::CallEvidence::Macro,
             });
         }
     }

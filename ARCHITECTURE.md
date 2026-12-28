@@ -1002,6 +1002,13 @@ envelope talks to the daemon socket directly.
   enum type for method lookup. A conditional variant must be present
   whenever the caller is compiled. Unwrapping its result can change the
   type, so the constructor rule stops there.
+  Rust rule version 24 and graph extractor 76 record the binding offset
+  of an untyped local receiver. Two distinct methods on the same binding
+  in one caller and cfg can suggest a type if each method name is unique
+  among indexed Rust methods and both resolve on the same visible type.
+  A dependency may implement both too. The companion index (schema 12)
+  records the other method as evidence for a probable `who-calls` result.
+  This hint never becomes a resolved edge or a rename edit.
   The graph still uses its fallback when there is no `Cargo.toml` at
   the root, the root is not the top level of a Git worktree, or Git
   tracks `.pixel/`. It keeps this resolver's Rust edges
