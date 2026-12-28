@@ -104,8 +104,8 @@ pub fn encode_line(out: &mut Vec<u8>, value: &impl serde::Serialize) -> serde_js
     Ok(())
 }
 
-/// Serialize `response` into `out` and write it as one frame, one write.
-/// This is the production path; `out` is the connection's reused buffer.
+/// Benchmark encoding and writing a frame together. The daemon starts the
+/// socket write deadline between these two steps.
 pub fn write_response(
     writer: &mut impl Write,
     out: &mut Vec<u8>,

@@ -448,7 +448,10 @@ watcher batch, `Serve` a request, the watch callbacks, a sweep). The loop runs
 on its own thread with the socket, the watcher, the debounce and the idle and
 root checks; an accept thread gives each connection a thread (at most
 `MAX_CONN_THREADS`, 32) that reads its request lines and passes each one to
-the loop through the same channel as the `notify` events. The loop queues
+the loop through the same channel as the `notify` events. Each encoded reply
+gets its own `REPLY_WRITE_TIMEOUT` (5 s). Short writes share the remaining
+time. A failed write ends the connection before another request can run,
+including when the reply reports invalid UTF-8. The loop queues
 the debounced batch ahead of the requests that follow it, so the writer
 still serves everything in arrival order. Shutdown and idle exit close the
 queue and wait for the writer to finish what it holds. A corpus whose `ping`
