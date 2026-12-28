@@ -19,6 +19,8 @@
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use std::cell::Cell;
 
+mod stated;
+
 use super::args::{Args, Effective, Fit};
 use super::cfg;
 use super::modules::ModId;

@@ -1,0 +1,1 @@
+**graph:** Rust `who-calls` can surface probable callers when a type annotation, constructor or associated call names the owner of a unique method. The hint shows the stated path. Rename skips these suggestions.

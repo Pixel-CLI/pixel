@@ -1040,6 +1040,12 @@ envelope talks to the daemon socket directly.
   Differing named return types cancel the suggestion. The payload of
   `Option` or `Result` requires a matching `?`. The spelling cannot prove
   the receiver type, so only `who-calls` uses this evidence.
+  Rust rule version 30 and graph extractor 82 also suggest an inherent
+  method unique by type and method name. A stated parameter, direct
+  constructor returning its owner, or associated call supplies the type.
+  A literal `#[path]` on a file module can supply a possible parent for
+  `use super::*` or a qualified dependency. This leaves the module tree,
+  direct calls and rename unchanged. The label shows the stated path.
   The graph still uses its fallback when there is no `Cargo.toml` at
   the root, the root is not the top level of a Git worktree, or Git
   tracks `.pixel/`. It keeps this resolver's Rust edges
