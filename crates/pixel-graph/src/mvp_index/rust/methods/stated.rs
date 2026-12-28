@@ -18,6 +18,13 @@ struct Method {
     file: usize,
     index: u32,
     associated: bool,
+    step: Option<Step>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Step {
+    Direct,
+    Try,
 }
 
 impl Index<'_> {
@@ -25,12 +32,18 @@ impl Index<'_> {
         &self,
         proven: &[Option<usize>],
         prior: &[CallHint],
-    ) -> Vec<CallHint> {
+    ) -> (Vec<CallHint>, Vec<CallHint>) {
         let known: HashSet<_> = prior.iter().map(|h| (&h.src, h.line, &h.dst)).collect();
         let mut methods = HashMap::default();
         let mut constructors = HashMap::default();
         let parents = self.literal_parents();
         for (file, source) in self.files.iter().enumerate() {
+            let results: HashMap<_, _> = source
+                .facts
+                .outputs
+                .iter()
+                .filter_map(|(key, ty)| Some((key.strip_prefix("chain-result ")?, ty.as_str())))
+                .collect();
             for (i, assoc) in source.facts.assocs.iter().enumerate() {
                 let Some(scope) = source.facts.scopes.get(assoc.owner as usize) else {
                     continue;
@@ -60,15 +73,16 @@ impl Index<'_> {
                 // though its owner is outside the forms we suggest.
                 if scope.parent != Some(0) || layer.path.len() != 1 {
                     if trait_path.is_empty() {
-                        methods.insert((owner, &assoc.name), None);
+                        methods.insert((None, owner, assoc.name.as_str()), None);
+                        methods.insert((Some(file), owner, assoc.name.as_str()), None);
                     }
                     continue;
                 }
                 let associated = *receiver == SelfKind::None;
+                let direct = returns.as_ref().is_some_and(|r| {
+                    !r.dynamic && (r.path == ["Self"] || r.path == [owner.as_str()])
+                });
                 if associated && (trait_path.is_empty() || trait_path.as_slice() == ["From"]) {
-                    let direct = returns.as_ref().is_some_and(|r| {
-                        !r.dynamic && (r.path == ["Self"] || r.path == [owner.as_str()])
-                    });
                     constructors
                         .entry((file, owner, &assoc.name))
                         .and_modify(|v| *v = false)
@@ -79,54 +93,115 @@ impl Index<'_> {
                         file,
                         index: i as u32,
                         associated,
+                        step: if direct {
+                            Some(Step::Direct)
+                        } else {
+                            results.get(assoc.uid.as_str()).and_then(|&ty| {
+                                let (name, step) = ty
+                                    .strip_suffix('?')
+                                    .map_or((ty, Step::Direct), |name| (name, Step::Try));
+                                (name == "Self" || name == owner).then_some(step)
+                            })
+                        },
                     };
-                    methods
-                        .entry((owner, &assoc.name))
-                        .and_modify(|m| *m = None)
-                        .or_insert(Some(method));
+                    for key in [None, Some(file)] {
+                        methods
+                            .entry((key, owner, assoc.name.as_str()))
+                            .and_modify(|m| *m = None)
+                            .or_insert(Some(method));
+                    }
                 }
             }
         }
-        self.world
+        let mut chains = Vec::new();
+        let stated = self
+            .world
             .edges
             .iter()
             .zip(proven)
             .filter_map(|(edge, answer)| {
                 if answer.is_some()
                     || edge.kind != EdgeKind::Call
-                    || !(edge.context.starts_with("method") || edge.context.starts_with("pathcall"))
+                    || !(edge.context.starts_with("method")
+                        || edge.context.starts_with("pathcall")
+                        || edge.context.starts_with("local") && edge.context.contains("chain "))
                 {
                     return None;
                 }
                 let context = Context::decode(&edge.context)?;
-                let (path, name, scope, ctor) = stated_call(&context)?;
+                let chain = Chain::read(&context);
+                let (path, name, scope, ctor) = match &chain {
+                    Some(c) => (c.path.as_slice(), c.name, c.scope, Some(&c.ctor)),
+                    None => stated_call(&context)?,
+                };
                 let owner = path.last()?;
-                let method = (*methods.get(&(owner, name))?)?;
+                let src = *self.symbols.get(edge.src.as_str())?;
+                let file = *self.by_path.get(self.world.symbols[src].file.as_str())?;
+                // Resolve the constructor's type before choosing between
+                // homonyms. An import can rename a different type from
+                // the very same file, so a file match alone is insufficient.
+                let origin = if chain.is_some() {
+                    let pos = Pos {
+                        file,
+                        scope,
+                        module: self.sole_instance(file, scope)?,
+                    };
+                    let Res::Found(Def::Item(f, i)) = self.path(pos, path, Ns::Type, 0) else {
+                        return None;
+                    };
+                    let item = &self.files[f].facts.items[i as usize];
+                    if !self.is_type((f, i)) || item.scope != 0 || item.name != *owner {
+                        return None;
+                    }
+                    Some(f)
+                } else {
+                    None
+                };
+                let method = (*methods.get(&(origin, owner, name))?)?;
                 let target = method.file;
                 if method.associated != matches!(context.form, Form::PathCall { .. })
                     || ctor.is_some_and(|c| constructors.get(&(target, owner, c)) != Some(&true))
                 {
                     return None;
                 }
+                if let Some(chain) = &chain {
+                    for step in chain.steps.split(' ') {
+                        let (step, kind) = step
+                            .strip_suffix('?')
+                            .map_or((step, Step::Direct), |name| (name, Step::Try));
+                        let setter = (*methods.get(&(origin, owner, step))?)?;
+                        if setter.associated || setter.file != target || setter.step != Some(kind) {
+                            return None;
+                        }
+                    }
+                }
                 let dst = &self.world.symbols[self.symbol(Def::Assoc(target, method.index))?].uid;
                 if known.contains(&(&edge.src, edge.line, dst)) {
                     return None;
                 }
-                let src = *self.symbols.get(edge.src.as_str())?;
-                let file = *self.by_path.get(self.world.symbols[src].file.as_str())?;
                 let parent = parents.get(&file).copied().flatten();
-                self.stated_owner(file, scope, &context.cfg, path, target, parent)
+                let hint = self
+                    .stated_owner(file, scope, &context.cfg, path, target, parent)
                     .then(|| CallHint {
                         src: edge.src.clone(),
                         dst: dst.clone(),
                         line: edge.line,
-                        evidence: CallEvidence::UniqueMethod(format!(
-                            "stated {}::{name}",
-                            path.join("::")
-                        )),
-                    })
+                        evidence: CallEvidence::UniqueMethod(match &chain {
+                            Some(c) => {
+                                format!("{}::{}() -> {owner}::{name}", path.join("::"), c.ctor)
+                            }
+                            None => format!("stated {}::{name}", path.join("::")),
+                        }),
+                    })?;
+                if chain.is_some() {
+                    chains.push(hint);
+                    None
+                } else {
+                    Some(hint)
+                }
             })
-            .collect()
+            .collect();
+        (stated, chains)
     }
 
     fn literal_parents(&self) -> HashMap<usize, Option<usize>> {
@@ -218,6 +293,39 @@ impl Index<'_> {
         };
         matches!(self.use_path(at, path, Ns::Type, 0),
             Res::Found(Def::Item(f,i)) if f==target && self.is_type((f,i)))
+    }
+}
+
+struct Chain<'a> {
+    scope: u32,
+    path: Vec<String>,
+    ctor: String,
+    steps: &'a str,
+    name: &'a String,
+}
+
+impl<'a> Chain<'a> {
+    fn read(context: &'a Context) -> Option<Self> {
+        let Form::Method {
+            chain: Some(key),
+            name,
+            ..
+        } = &context.form
+        else {
+            return None;
+        };
+        let mut words = key.strip_prefix("chain ")?.splitn(4, ' ');
+        let scope = words.next()?.parse().ok()?;
+        let path = words.next()?.split("::").map(str::to_owned).collect();
+        let ctor = words.next()?.to_owned();
+        let steps = words.next()?;
+        (!steps.is_empty()).then_some(Self {
+            scope,
+            path,
+            ctor,
+            steps,
+            name,
+        })
     }
 }
 

@@ -20,6 +20,88 @@ use super::extract::Walker;
 use super::types::{self, named_children, rooted_at, segments, text};
 use super::{Projection, Receiver, SelfKind, TypeRef};
 
+// Rust Reference, "Method-call expressions". Preserve the constructor
+// path and each intermediate method, never their arguments. A single
+// unannotated local may stand for the constructor. Bound both the work
+// per call and the size of the stored context on generated chains.
+pub(super) fn chain(w: &Walker, mut v: Node) -> Option<String> {
+    let mut steps = Vec::new();
+    while steps.len() < 32 {
+        let projected = v.kind() == "try_expression";
+        if projected {
+            v = v.named_child(0)?;
+        }
+        let Some(f) = v
+            .child_by_field_name("function")
+            .filter(|f| f.kind() == "field_expression" && v.kind() == "call_expression")
+        else {
+            if projected {
+                return None;
+            }
+            break;
+        };
+        let mut step = text(w.src, f.child_by_field_name("field")?);
+        if projected {
+            step.push('?');
+        }
+        steps.push(step);
+        v = f.child_by_field_name("value")?;
+    }
+    if steps.is_empty() {
+        return None;
+    }
+    if v.kind() == "identifier" {
+        let name = text(w.src, v);
+        let (_, decl) = local_until(w, v, &name, false)?;
+        if decl.kind() != "let_declaration"
+            || decl.child_by_field_name("type").is_some()
+            || text(w.src, decl.child_by_field_name("pattern")?) != name
+        {
+            return None;
+        }
+        v = decl.child_by_field_name("value")?;
+    }
+    if v.kind() != "call_expression" {
+        return None;
+    }
+    let Receiver::Ctor {
+        scope,
+        path,
+        method,
+        ..
+    } = associated_call(w, v, Projection::Direct)?
+    else {
+        return None;
+    };
+    if !path.last()?.starts_with(char::is_uppercase) || path.last()? == "Self" {
+        return None;
+    }
+    steps.reverse();
+    let key = format!(
+        "chain {scope} {} {method} {}",
+        path.join("::"),
+        steps.join(" ")
+    );
+    (key.len() <= 1024).then_some(key)
+}
+
+// A question mark belongs to the method that produces the Result.
+// Ordinary owned returns are already in AssocKind.
+pub(super) fn chain_result(src: &[u8], ty: Node) -> Option<String> {
+    let (inner, suffix) = if ty.kind() == "reference_type" {
+        (ty, "")
+    } else if segments(src, ty)?.last()? == "Result" {
+        (types::first_type_argument(ty)?, "?")
+    } else {
+        return None;
+    };
+    let layer = types::outer_layer(src, types::references(inner).1, &generics_at(src, ty))?;
+    let [name] = layer.path.as_slice() else {
+        return None;
+    };
+    (!layer.dynamic).then(|| format!("{name}{suffix}"))
+}
+
 /// A local or parameter binds the name at the site.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Bound {

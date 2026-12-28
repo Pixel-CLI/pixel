@@ -764,6 +764,17 @@ impl<'a> Walker<'a> {
             .child_by_field_name("return_type")
             .filter(|_| !asynchronous)
             .and_then(|ty| outer_layer(self.src, ty, &generics_at(self.src, ty)));
+        // A borrowed result still names the receiver of the next call.
+        // Keep this separate from the return type used for direct edges.
+        if body
+            && !asynchronous
+            && let Some(ty) = node.child_by_field_name("return_type")
+            && let Some(result) = bindings::chain_result(self.src, ty)
+        {
+            self.facts
+                .outputs
+                .push((format!("chain-result {uid}"), result));
+        }
         let assoc = Assoc {
             owner: self.scope(),
             name,
@@ -1504,6 +1515,8 @@ impl<'a> Walker<'a> {
                     .map_or((super::Receiver::Unknown, None, String::new()), |value| {
                         bindings::receiver(self, call, value)
                     });
+                let witness =
+                    value.filter(|_| matches!(receiver, Receiver::Unknown | Receiver::Ctor { .. }));
                 let shown = value
                     .map(|value| short(self.src, value))
                     .unwrap_or_default();
@@ -1512,10 +1525,10 @@ impl<'a> Walker<'a> {
                     line(field),
                     format!("{shown}.{name}"),
                     Form::Method {
-                        payload: value
-                            .filter(|_| {
-                                matches!(receiver, Receiver::Unknown | Receiver::Ctor { .. })
-                            })
+                        chain: witness
+                            .and_then(|v| bindings::chain(self, v))
+                            .map(String::into_boxed_str),
+                        payload: witness
                             .and_then(|v| bindings::payload::witness(self, v))
                             .unwrap_or_default(),
                         producer,
