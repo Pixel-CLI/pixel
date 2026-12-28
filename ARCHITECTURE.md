@@ -2347,8 +2347,10 @@ The allocation-budget test bounds allocations while reading request frames.
   paths did not change skips its steps, then runs in parallel:
   Its pull-request path filter also includes `docs/bench/**` so benchmark
   reports receive the required status checks.
-  The classifier fetches full history for a PR's merge-base diff; main pushes
-  use a shallow checkout and still select every lane.
+  The classifier reads both sides of renames in the PR's merge-base diff.
+  Main pushes use a shallow checkout and select every lane. Changes to
+  Clippy configuration select the compile lanes. Changes to
+  `scripts/ci/check-advisory-ignores.py` select the dependency checks.
   - **Linux installer smoke**: both release architectures when the installer,
     its CI wiring, or its contract test changes; unrelated script and workflow edits
     skip these downloads. Every main push still runs both architectures.
@@ -2382,7 +2384,13 @@ The allocation-budget test bounds allocations while reading request frames.
     checks that the job's `needs` list and the script's lane table agree.
   - **Lint**: `cargo clippy --all-targets` with warnings denied, then
     `cargo check` of the two reduced feature lanes (`--no-default-features`,
-    `model2vec` only);
+    `model2vec` only). In `pixel-git`, `pixel-ops`, `pixel-daemon` and
+    `pixel-graph`, crate-local `clippy.toml` files confine subprocess launches
+    to the bounded runners. The graph also confines direct byte parsing to
+    the two tree-sitter adapters with cancellation callbacks. Test targets
+    can run fixture commands and parse reference inputs directly.
+    The history snippet and snapshot modules flag direct string slicing
+    because byte offsets can split UTF-8 characters.
   - **MSRV**, **Ranking gates** (the NDCG@10 relevance bench and the
     `m1_latency` service-time bench, both in `--test` mode, so a red lane
     fails the job; the NDCG lane embeds with potion-code-16M-v2 pinned to one

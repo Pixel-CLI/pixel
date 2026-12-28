@@ -493,6 +493,10 @@ fn execute_output_with_caps(
         Stdio::null()
     });
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "this runner enforces the deadline and output limit"
+    )]
     let mut child = cmd.spawn()?;
 
     let start = Instant::now();

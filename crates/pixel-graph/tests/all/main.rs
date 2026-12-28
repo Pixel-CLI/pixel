@@ -1,6 +1,11 @@
 // SPDX-FileCopyrightText: The Pixel contributors
 // SPDX-License-Identifier: MIT
 
+#![cfg_attr(
+    test,
+    expect(clippy::disallowed_methods, reason = "fixtures run real subprocesses")
+)]
+
 //! Single integration-test binary for `pixel-graph`: each former `tests/<name>.rs`
 //! is a module here, so cargo links one executable instead of one per file.
 

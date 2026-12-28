@@ -98,6 +98,10 @@ pub fn run_within(
     cap: usize,
 ) -> Result<Bounded, Failure> {
     let deadline = Instant::now() + timeout;
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "this runner enforces the deadline and output limit"
+    )]
     let mut child = command
         .stdin(if input.is_empty() {
             Stdio::null()

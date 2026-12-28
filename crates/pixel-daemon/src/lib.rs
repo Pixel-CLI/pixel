@@ -1,6 +1,11 @@
 // SPDX-FileCopyrightText: The Pixel contributors
 // SPDX-License-Identifier: MIT
 
+#![cfg_attr(
+    test,
+    expect(clippy::disallowed_methods, reason = "fixtures run real subprocesses")
+)]
+
 //! pixel-daemon — transport-agnostic service (`api`) and the Unix-socket
 //! NDJSON daemon with fs watching (`daemon`).
 
