@@ -1405,3 +1405,100 @@ fn an_item_macro_still_blocks_self_calls_without_a_stable_inherent_target() {
         [edge("<Reader as T>::run", "self.read", None)]
     );
 }
+
+#[test]
+fn function_items_keep_their_binding_scope_and_each_tuple_position() {
+    let files = [
+        ("Cargo.toml", APP),
+        (
+            "src/lib.rs",
+            "mod first { pub fn run() {} }
+mod second { pub fn run() {} }
+use first as source;
+fn caller() {
+    let (a, b) = (source::run, second::run);
+    { use second as source; a(); }
+    b();
+    a();
+    let a = second::run;
+    a();
+    { let b = || {}; b(); }
+}
+",
+        ),
+    ];
+    let first = Some("src/lib.rs#run#function");
+    let second = Some("src/lib.rs#run#function~2");
+    assert_eq!(
+        calls(&files),
+        [
+            edge("caller", "a", first),
+            edge("caller", "b", second),
+            edge("caller", "a", first),
+            edge("caller", "a", second),
+            edge("caller", "b", None),
+        ]
+    );
+    assert_eq!(
+        references(&files),
+        [
+            edge("caller", "source::run", first),
+            edge("caller", "second::run", second),
+            edge("caller", "second::run", second),
+        ]
+    );
+}
+
+#[test]
+fn changeable_or_conditional_bindings_do_not_prove_a_function_target() {
+    let files = [
+        ("Cargo.toml", APP),
+        (
+            "src/lib.rs",
+            "mod ops { pub fn run() {} }
+fn f<T>() {
+    let mut x = ops::run;
+    x();
+    let (mut y, _) = (ops::run, 1);
+    y();
+    let z = T::run;
+    z();
+    #[cfg(test)]
+    let w = ops::run;
+    w();
+    let (p, ..) = (ops::run, 1);
+    p();
+}
+",
+        ),
+    ];
+    assert_eq!(
+        calls(&files),
+        ["x", "y", "z", "w", "p"].map(|name| edge("f", name, None))
+    );
+    assert!(references(&files).is_empty());
+}
+
+#[test]
+fn a_disabled_first_call_does_not_hide_the_live_item_reference() {
+    let files = [
+        ("Cargo.toml", APP),
+        (
+            "src/lib.rs",
+            "mod ops { pub fn run() {} }
+fn client() {
+    let local = ops::run;
+    #[cfg(any())]
+    local();
+    local();
+}
+",
+        ),
+    ];
+    let dest = Some("src/lib.rs#run#function");
+    assert_eq!(
+        calls(&files),
+        [edge("client", "local", None), edge("client", "local", dest)]
+    );
+    assert_eq!(references(&files), [edge("client", "ops::run", dest)]);
+}

@@ -226,6 +226,19 @@ pub fn plan(
                 continue;
             }
         };
+        // An equally long path may now name a different item at the same byte.
+        if sites
+            .iter()
+            .any(|site| site.kind == SiteKind::Reference && site.site_byte.is_some())
+            && !store
+                .file_by_path(&path)
+                .map_err(|e| e.to_string())?
+                .is_some_and(|file| file.blob_oid == crate::build::content_oid(&content))
+        {
+            return Err(format!(
+                "rename: {path} changed since indexing its function binding"
+            ));
+        }
         let Some(tree) = extract::parse_file(&path, &content) else {
             for s in &sites {
                 plan.skipped.push(RenameSkip {
@@ -388,19 +401,39 @@ fn verify_site(
                 edits.push(edit_of(node, site));
             }
         }
-        SiteKind::Call if let Some(byte) = site.site_byte => {
+        SiteKind::Call | SiteKind::Reference if let Some(byte) = site.site_byte => {
             let start = byte as usize;
             let end = start + sym.name.len();
-            let found = tree
-                .root_node()
-                .named_descendant_for_byte_range(start, end)
-                .filter(|node| {
+            let token = tree.root_node().named_descendant_for_byte_range(start, end);
+            // The initializer owns this rename. Do not select an unrelated
+            // qualified call just because it shares a line with this local.
+            if site.kind == SiteKind::Call && extract::lang_of_file(path, content) == Some("rust") {
+                if !token.is_some_and(|node| {
                     node.start_byte() == start
                         && node.end_byte() == end
-                        && is_identifier_named(*node, &sym.name, content)
-                        && !in_text_node(*node)
-                        && extract::ruby_callee_token(*node)
-                });
+                        && is_identifier_named(node, &sym.name, content)
+                        && crate::mvp_index::rust::calls_local_item(content, node)
+                }) {
+                    skip(
+                        plan,
+                        "local call no longer matches the stored byte offset (stale graph?)",
+                    );
+                }
+                return;
+            }
+            let found = token.filter(|node| {
+                node.start_byte() == start
+                    && node.end_byte() == end
+                    && is_identifier_named(*node, &sym.name, content)
+                    && !in_text_node(*node)
+                    && match site.kind {
+                        SiteKind::Reference => node.parent().is_some_and(|p| {
+                            p.kind() == "scoped_identifier"
+                                && p.child_by_field_name("name") == Some(*node)
+                        }),
+                        _ => extract::ruby_callee_token(*node),
+                    }
+            });
             if let Some(node) = found {
                 edits.push(edit_of(node, site));
             } else {
@@ -421,7 +454,16 @@ fn verify_site(
             }
         }
         _ => {
-            let candidates = identifier_nodes_on_line(tree, content, site.line, &sym.name);
+            let mut candidates = identifier_nodes_on_line(tree, content, site.line, &sym.name);
+            if !candidates.is_empty()
+                && matches!(site.kind, SiteKind::Call | SiteKind::Reference)
+                && extract::lang_of_file(path, content) == Some("rust")
+            {
+                candidates.retain(|node| !crate::mvp_index::rust::calls_local_item(content, *node));
+                if candidates.is_empty() {
+                    return;
+                }
+            }
             let chosen = match site.kind {
                 SiteKind::Definition => pick_definition(&candidates),
                 // Older and hybrid-only Ruby edges may know just the line.

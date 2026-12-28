@@ -938,7 +938,10 @@ envelope talks to the daemon socket directly.
   on `&self` and `&mut self`. Even with unexpanded item macros, an
   unconditional inherent method in the same impl with the matching borrow
   wins at the first receiver step.
-  Graph extractor 57 invalidates previously resolved rows on upgrade.
+  Rust rule version 7 resolves calls through immutable locals initialized
+  with qualified paths, including flat tuples. The path resolves at the
+  binding. Rename uses the initializer's byte offset and leaves calls
+  through the local intact. Graph extractor 58 rebuilds older rows.
   Where pixel-mvp cannot index (no
   `Cargo.toml` at the root, the root is not the top level of a git work
   tree, a tracked `.pixel/`), the graph keeps this resolver's Rust edges
