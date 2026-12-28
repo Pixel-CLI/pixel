@@ -691,6 +691,25 @@ fn statusline_reports_the_commit_fraction_only_when_there_are_commits() {
     assert!(!line.contains("0/0"), "{line}");
 }
 
+#[test]
+fn an_explicit_plan_query_must_not_write_the_checklist_in_the_callers_repo() {
+    let caller = fixture("plan-caller");
+    let target = fixture("plan-target");
+    let out = pixel(
+        &caller,
+        &[
+            "plan",
+            "--query",
+            "dead-code",
+            "--json",
+            target.to_str().unwrap(),
+        ],
+    );
+    assert!(out.status.success(), "{out:?}");
+    assert!(target.join(".pixel/plan.json").is_file());
+    assert!(!caller.join(".pixel/plan.json").exists());
+}
+
 /// `pixel plan` renders the daemon's findings: JSON carries each finding
 /// and the verify flag, compact prints `file:line label [SEVERITY]`, and an
 /// unknown query fails instead of printing an empty plan.

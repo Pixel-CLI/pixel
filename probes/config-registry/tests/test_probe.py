@@ -97,6 +97,13 @@ class DeclarationIdentity(unittest.TestCase):
         self.assertNotIn('MIN_ZOOM', out)
         self.assertIn('2| export const MAX_ZOOM = 30;', out)
 
+    def test_singular_byte_question_finds_a_plural_limit_documented_only_in_a_comment(self):
+        root = self.repo({'limits.ts': '// Rendered size cap\nexport const BRIEF_BYTES = 9800;\n'
+                                       'export const MAX_ZOOM = 17;\n'})
+        out = self.emit(root, 'where is the maximum byte size defined')
+        self.assertIn('BRIEF_BYTES | constant default 9800 | limits.ts:2', out)
+        self.assertNotIn('MAX_ZOOM', out)
+
     def test_a_maximum_pool_question_matches_the_pool_bound(self):
         root = self.repo({'packages/common/src/constants.ts':
                           'export const MAX_POOL_SIZE = 64;\nexport const MAX_IMAGE_SIZE = 8192;\n'})

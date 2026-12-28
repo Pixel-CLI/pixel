@@ -183,6 +183,24 @@ mod tests {
         assert_eq!(closed(payload.as_bytes()), None);
     }
 
+    #[test]
+    fn an_oversized_hook_must_leave_the_rest_of_the_pipe_unread() {
+        use std::io::Write;
+
+        let (mut reader, mut writer) = std::io::pipe().unwrap();
+        writer.write_all(b"1234!unread").unwrap();
+        drop(writer);
+        // Rejecting after draining the host's whole payload would still
+        // return None, but could allocate without bound before answering.
+        assert_eq!(
+            read_within(reader.try_clone().unwrap(), 4, STDIN_WAIT),
+            None
+        );
+        let mut tail = Vec::new();
+        reader.read_to_end(&mut tail).unwrap();
+        assert_eq!(tail, b"unread");
+    }
+
     /// Far over the cap, not just adjacent to it: a reader that only compared
     /// the trailing byte would pass the previous test and still accept this.
     #[test]

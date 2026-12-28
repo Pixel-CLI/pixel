@@ -3484,7 +3484,9 @@ fn try_start_as(
         prompt,
         &for_index,
         auto_start,
-        lazy_index,
+        |args| {
+            let _ = crate::spawn_detached(args);
+        },
     );
     result.map(|mut pending| {
         pending.unavailable = unavailable;
@@ -3497,14 +3499,19 @@ fn kick_index(
     prompt: &str,
     root: &Path,
     auto_start: bool,
-    launch: impl FnOnce(&Path),
+    launch: impl FnOnce(&[std::ffi::OsString]),
 ) {
     if auto_start
         && matches!(declined, Some(Declined::Unindexed))
         && !crate::prompt_continuation::is_trivial_continuation(prompt)
         && brief_signal(prompt).is_some()
+        && eligible(root)
     {
-        launch(root);
+        launch(&[
+            std::ffi::OsString::from("prepare-repo"),
+            std::ffi::OsString::from("--automatic"),
+            root.as_os_str().to_os_string(),
+        ]);
     }
 }
 
@@ -3535,18 +3542,6 @@ pub(crate) fn claim_prepare(root: &Path) -> Option<std::fs::File> {
     }
     nofollow::write_replace(&dir.join("auto-prepare.last"), b"", 0o600).ok()?;
     Some(lock)
-}
-
-fn lazy_index(root: &Path) {
-    if !eligible(root) {
-        return;
-    }
-    let args = [
-        std::ffi::OsString::from("prepare-repo"),
-        std::ffi::OsString::from("--automatic"),
-        root.as_os_str().to_os_string(),
-    ];
-    let _ = crate::spawn_detached(&args);
 }
 
 /// [`start_in`] with its gate, window, evidence source and intent judge given and
@@ -8014,26 +8009,47 @@ mod tests {
     }
 
     #[test]
-    fn kick_index_should_launch_once_for_an_unindexed_code_prompt() {
-        let root = Path::new("/repo");
-        let mut launched = Vec::new();
-        kick_index(
-            Some(&Declined::Unindexed),
-            "where is retrieval_route called",
-            root,
-            true,
-            |launched_root| launched.push(launched_root.to_path_buf()),
+    fn kick_index_should_only_launch_automatic_preparation_for_an_eligible_repo() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let launches = || {
+            let mut args = Vec::new();
+            kick_index(
+                Some(&Declined::Unindexed),
+                "where is retrieval_route called",
+                root,
+                true,
+                |argv| args.extend_from_slice(argv),
+            );
+            args
+        };
+        assert!(launches().is_empty(), "never walk an arbitrary directory");
+        std::fs::create_dir(root.join(".git")).unwrap();
+        assert_eq!(
+            launches(),
+            [
+                std::ffi::OsStr::new("prepare-repo"),
+                std::ffi::OsStr::new("--automatic"),
+                root.as_os_str(),
+            ],
+            "the detached child needs --automatic to claim the preparation lease"
         );
-        assert_eq!(launched, vec![root.to_path_buf()]);
+        let _lease = claim_prepare(root).unwrap();
+        assert!(
+            launches().is_empty(),
+            "respect the retry window before spawning"
+        );
     }
 
     #[test]
     fn kick_index_should_not_launch_when_daemon_auto_start_is_off() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join(".git")).unwrap();
         let mut launches = 0;
         kick_index(
             Some(&Declined::Unindexed),
             "where is retrieval_route called",
-            Path::new("/repo"),
+            dir.path(),
             false,
             |_| launches += 1,
         );
@@ -8042,7 +8058,9 @@ mod tests {
 
     #[test]
     fn kick_index_should_not_launch_for_a_continuation_a_plain_prompt_or_another_decline() {
-        let root = Path::new("/repo");
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir(root.join(".git")).unwrap();
         for (declined, prompt) in [
             (Some(&Declined::Unindexed), "thanks"),
             (Some(&Declined::Unindexed), "Do what you have to do"),
