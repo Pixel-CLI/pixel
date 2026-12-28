@@ -4,7 +4,8 @@ On the pinned Campfire tree, the hybrid removes a false link to `User#title`
 and adds the constructor and render calls of an attachment presenter.
 An RSpec control retains all three exact calls with either setting.
 These results support keeping the receiver rules in a future unified
-resolver. They cover full builds only.
+resolver. On Gumroad, however, 52 exact links disappear. Keep the
+default until a candidate preserves the underlying callers.
 
 ## Inputs and commands
 
@@ -61,6 +62,84 @@ those calls gives no evidence that the standalone MVP index can replace v1.
   once and `Billing::Invoice#lines` twice, despite `Ledger` defining the
   same names. Neither links the string-described group to a model.
 
-Keep the default while testing a single implementation. A candidate still
-needs the larger [Gumroad comparison](../ruby-hybrid-correctness-2026-10-18.md),
-incremental parity, reference checks and NDCG@10 evidence under #1349.
+## Gumroad and the missing exact links
+
+Repeat both commands and the SQL above on [antiwork/gumroad](https://github.com/antiwork/gumroad/tree/b996417e6fe55b984a8a36b1a2780ef0ca742724)
+at the [October pin](../ruby-hybrid-correctness-2026-10-18.md), with
+`4e88f8ea` for both passes on macOS arm64, `RAYON_NUM_THREADS=5`.
+The [shadow report](gumroad-shadow.json) counts 244,021 calls in v1
+and 245,919 in the hybrid. Retain repeated rows on the same line.
+Count stored unresolved sites with
+`SELECT count(*) FROM unresolved_calls u JOIN files f ON f.id=u.file_id WHERE f.lang='ruby'`.
+
+| Rows | v1 | Hybrid | Added | Removed |
+| --- | ---: | ---: | ---: | ---: |
+| Exact | 91,918 | 103,902 | 12,036 | 52 |
+| Probable | 152,103 | 142,017 | 0 | 10,086 |
+| Unresolved | 749,480 | 747,582 | | |
+
+10,084 of the probable losses are promotions at the same caller, line
+and target. The remaining 54 changes break down as follows. Paths refer
+to the pinned tree above.
+
+- **51 exact RSpec links** from `described_class.new.perform` now target
+  `LongRunningJobTracking::PerformWrapper#perform`. The four specs under
+  `spec/sidekiq/` cover CreateGlobalSalesTaxSummaryReportJob (22),
+  CreateUsStatesSalesSummaryReportJob (8), UploadUsStatesSalesTaxToTaxjarJob
+  (20) and PerformDailyInstantPayoutsWorker (1). All four include the
+  concern. [Lines 68–77](https://github.com/antiwork/gumroad/blob/b996417e6fe55b984a8a36b1a2780ef0ca742724/app/sidekiq/concerns/long_running_job_tracking.rb#L68-L77)
+  prepend the wrapper and call `super`. The wrapper is the first dispatch,
+  but the job body still runs. Neither graph has a stored calls edge
+  from that wrapper to a job's perform method. A caller query on the job
+  can therefore lose relevant tests. Preserve reachability through super
+  without claiming that every invocation reaches every job.
+- **One exact link** from `app/services/checkout/buyer_currency_eligibility.rb:65`
+  to the outer `eligible(currency:, …)` at line 617 is spurious. The
+  zero-argument read is inside Decision, a Struct with its own eligible
+  member. A correct replacement should model the reader.
+- **Two probable links** disappear. The Struct at
+  `app/services/checkout/buyer_currency_quote.rb:36` reads its own
+  stripe_fx_quote_id, unrelated to StripeDeferredPaymentIntent. In
+  `app/mailers/contacting_creator_mailer.rb:116` the hybrid replaces
+  a class method with the instance method on DisputeEvidence (lines
+  138 and 170 of `app/models/dispute_evidence.rb`), matching the receiver.
+
+These are target checks on losses. We did not audit every addition or
+re-estimate the October precision figure.
+
+## Incremental and reference checks
+
+Use two copies per setting with the candidate binary above. Add 64
+tracked files pad0.rb through pad63.rb containing `# Pad N` followed by
+a newline to the small RSpec fixture to avoid the full-rebuild threshold.
+Prepare copy A. Edit both copies identically and prepare both. Require
+`timings.graph.build.mode` to be incremental for A with one changed file
+and full for B.
+
+- Campfire, insert a newline and six spaces immediately before
+  `Messages::AttachmentPresentation.new` in the helper at line 136.
+- RSpec, change the Invoice method returns from 0 to 1 and [] to [1].
+
+Compare multisets of all edges (endpoint UIDs, kind, tier, site line and
+byte, receiver, callee) and unresolved rows (file, name, enclosing UID,
+site line and byte, receiver, kind). All four pairs matched. Counts below
+include all file types and edge kinds.
+
+| Input | v1 edges / unresolved | Hybrid edges / unresolved |
+| --- | ---: | ---: |
+| Campfire | 3,822 / 10,790 | 3,993 / 10,791 |
+| RSpec | 3 / 14 | 3 / 14 |
+
+On `5d40f57a` with Rust 1.100.1, the [reference job](../../../.github/workflows/mvp-reference.yml)
+passed locally for both Pixel at 85bede7d and Campfire at edbc779f.
+With each checkout as `$tree`, use
+
+```sh
+PIXEL_MVP_REFERENCE_REPO="$tree" cargo test --locked -p pixel-graph --lib mvp_index::truth::c10_reference_every_row_is_true_of_the_tree -- --ignored --exact
+```
+
+The workspace `cargo bench -p pixel-bench --bench ndcg_relevance --locked --no-run`
+executable with `--test` gave ranked NDCG@10 of 0.948 on both Rust
+settings. Its corpus contains only Rust. It gives no evidence about Ruby
+ranking. A Ruby ranking check and a candidate preserving relevant exact
+callers remain necessary before consolidation. No stored rows change in this PR.
