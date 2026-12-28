@@ -25,19 +25,6 @@
 # printed as a warning on every run.
 
 [[claim]]
-id = "readme-codex-requests-run"
-doc = "README.md"
-anchor = "| Same Codex question on Requests (one recorded run) | 1 min 58 s | **36 s** |"
-version_text = "the Codex run, Pixel 0.5.x"
-protocol = "docs/motion/prompt-submit/README.md"
-binary_version = "0.5.x"
-commit = ""
-measured = "2026-09"
-command = "a recorded Codex session on psf/requests, with and without the prompt-submit brief (docs/motion/prompt-submit/README.md)"
-live = true
-tracking = "#1770"
-
-[[claim]]
 id = "readme-requests-models-outline"
 doc = "README.md"
 anchor = "| Requests `models.py`: full read vs. outline | 10,365 tokens* | **734 tokens*** (−93%) |"
