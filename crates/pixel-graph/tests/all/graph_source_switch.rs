@@ -2196,3 +2196,89 @@ impl Jar {
     edit(lib, &LIB.replace(".map_err(|_| ())", ".map(|_| 0)"), false);
     edit(lib, LIB, true);
 }
+
+#[test]
+fn rust_field_lookup_uses_the_declaration_scope_and_rechecks_edits_to_other_files() {
+    const LIB: &str = "pub mod paths; pub mod store;
+use paths::Jar;
+pub struct Shelf { pub jar: Jar }
+pub struct Generic<Jar> { pub jar: Jar }
+pub trait Size { fn size(&self); }
+impl<Jar: Size> Generic<Jar> { fn unknown(&self) { self.jar.size(); } }
+pub struct Guarded {
+    #[cfg(one)] pub jar: Jar,
+    #[cfg(not(one))] pub jar: store::Jar,
+}
+impl Guarded { fn either(&self) { self.jar.size(); } }
+";
+    const TARGET: &str = "pub struct Jar;
+impl Jar { pub fn size(&self) -> u8 { 11 } }
+";
+    const CALLER: &str = "pub struct Jar;
+impl Jar { pub fn size(&self) -> u8 { 22 } }
+use crate::Shelf; impl Shelf {
+    pub fn read(&self) -> u8 { self.jar.size() }
+}
+";
+    let (_dir, root, db) = built(RustSource::Mvp);
+    let lib = "src/lib.rs";
+    let target = "src/paths.rs";
+    let caller = "src/store.rs";
+    fs::write(root.join(lib), LIB).unwrap();
+    fs::write(root.join(target), TARGET).unwrap();
+    fs::write(root.join(caller), CALLER).unwrap();
+    build_graph_from(&root, &db, RustSource::Mvp).unwrap();
+    let check = |expected| {
+        let store = GraphStore::open(&db).unwrap();
+        let read = id(&store, caller, "Shelf::read");
+        for file in [target, caller] {
+            let jar = store
+                .symbol_by_id(id(&store, file, "Jar::size"))
+                .unwrap()
+                .unwrap();
+            let hits = store.edges_to(jar.id, Some(EdgeKind::Calls)).unwrap();
+            let plan = pixel_graph::rename::plan(&store, &root, &jar, "capacity").unwrap();
+            let edits: Vec<_> = plan
+                .files
+                .get(caller)
+                .into_iter()
+                .flatten()
+                .map(|e| e.line)
+                .filter(|l| *l == 4)
+                .collect();
+            if expected == Some(file) {
+                assert_eq!(hits.len(), 1);
+                let edge = &hits[0];
+                assert_eq!(
+                    (edge.src_id, edge.site_line, edge.tier),
+                    (read, 4, Tier::Exact)
+                );
+                assert_eq!(edits, [4]);
+            } else {
+                assert!(hits.is_empty());
+                assert!(edits.is_empty());
+            }
+            assert!(!plan.files.contains_key(lib));
+        }
+    };
+    check(Some(target));
+    let change = |file, content: &str, expected| {
+        fs::write(root.join(file), content).unwrap();
+        update_file(&root, &db, file).unwrap();
+        check(expected);
+    };
+    change(
+        lib,
+        &LIB.replace("use paths::Jar", "use store::Jar"),
+        Some(caller),
+    );
+    change(lib, LIB, Some(target));
+    change(
+        target,
+        &format!("{TARGET}impl Jar {{ pub fn size(&self) -> u8 {{ 33 }} }}"),
+        None,
+    );
+    change(target, TARGET, Some(target));
+    change(caller, &CALLER.replace("self.jar.size()", "0"), None);
+    change(caller, CALLER, Some(target));
+}

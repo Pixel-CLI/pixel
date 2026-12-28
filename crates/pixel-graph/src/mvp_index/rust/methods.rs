@@ -1451,6 +1451,27 @@ impl Index<'_> {
                     _ => None,
                 }
             }
+            Receiver::SelfField(name) => {
+                let Res::Found(Def::Item(file, item)) = self.self_type(pos, 0) else {
+                    return None;
+                };
+                let ItemKind::Struct { fields, .. } = self.files[file].item_kind(item)? else {
+                    return None;
+                };
+                let mut named = fields.iter().filter(|(field, _)| field == name);
+                let (_, ty) = named.next()?;
+                if named.next().is_some() {
+                    return None;
+                }
+                // The field's imports belong to the declaration. Method
+                // candidates still use the traits in scope at the call.
+                let at = Pos {
+                    file,
+                    scope: ty.scope,
+                    module: self.sole_instance(file, ty.scope)?,
+                };
+                self.type_ref(at, ty)
+            }
             Receiver::Type(ty) => self.type_ref(pos, ty),
             Receiver::Ctor {
                 scope,
@@ -1957,7 +1978,7 @@ impl Index<'_> {
                     _ => return Some(Res::Unknown),
                 }
             }
-            Receiver::Unknown => return Some(Res::Unknown),
+            Receiver::SelfField(_) | Receiver::Unknown => return Some(Res::Unknown),
         };
         // The trait's arguments are inferred here, from a turbofish,
         // another argument or the type the call must have, not defaulted:

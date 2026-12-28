@@ -162,7 +162,7 @@ use crate::mvp_index::codec;
 use crate::mvp_index::lang::{Extraction, Rules, World};
 
 /// Bumped by any change to the grammar or these rules.
-pub const VERSION: u32 = 18;
+pub const VERSION: u32 = 19;
 
 pub struct Rust;
 
@@ -279,6 +279,8 @@ pub enum Receiver {
     MutSelf,
     /// A direct method call on the shorthand receiver `&self`.
     RefSelf,
+    /// A named field directly on an ordinary self receiver.
+    SelfField(String),
     /// A local or parameter whose binding states its type.
     Type(TypeRef),
     /// `T::f(…)`, as the receiver or the value of the local's `let`: the
@@ -481,6 +483,8 @@ pub struct Item {
 pub enum ItemKind {
     Fn,
     Struct {
+        /// Unconditional named fields with a readable type in this scope.
+        fields: Vec<(String, TypeRef)>,
         /// A tuple or unit struct: its name is also a value.
         value: bool,
         derives: Vec<String>,
@@ -826,6 +830,7 @@ impl Receiver {
             Receiver::SelfValue => vec!["self".to_owned()],
             Receiver::RefSelf => vec!["ref_self".to_owned()],
             Receiver::MutSelf => vec!["mut_self".to_owned()],
+            Receiver::SelfField(name) => vec!["field".to_owned(), name.clone()],
             Receiver::Type(ty) => vec!["type".to_owned(), ty.encode()],
             Receiver::Ctor {
                 scope,
@@ -859,6 +864,7 @@ impl Receiver {
             "self" => Receiver::SelfValue,
             "ref_self" => Receiver::RefSelf,
             "mut_self" => Receiver::MutSelf,
+            "field" => Receiver::SelfField(field(1)?.to_owned()),
             "type" => Receiver::Type(TypeRef::decode(field(1)?)?),
             "ctor" => Receiver::Ctor {
                 scope: number(field(1)?)?,
@@ -1170,12 +1176,18 @@ impl Facts {
                     value,
                     derives,
                     plain_default,
-                } => record.extend([
-                    "struct".to_owned(),
-                    flag(*value),
-                    codec::record(derives),
-                    flag(*plain_default),
-                ]),
+                    fields,
+                } => {
+                    record.extend([
+                        "struct".to_owned(),
+                        flag(*value),
+                        codec::record(derives),
+                        flag(*plain_default),
+                    ]);
+                    for (name, ty) in fields {
+                        record.extend([name.clone(), ty.encode()]);
+                    }
+                }
                 ItemKind::Enum {
                     derives,
                     plain_default,
@@ -1394,6 +1406,12 @@ fn decode_item(record: &[String]) -> Option<Item> {
         // A record without the flag reads as no plain `Default`, which
         // proves less.
         "struct" => ItemKind::Struct {
+            fields: record
+                .get(10..)
+                .unwrap_or_default()
+                .chunks(2)
+                .map(|pair| Some((pair[0].clone(), TypeRef::decode(pair.get(1)?)?)))
+                .collect::<Option<_>>()?,
             value: !field(7)?.is_empty(),
             derives: list(8)?,
             plain_default: field(9).is_some_and(|flag| !flag.is_empty()),
@@ -1909,6 +1927,7 @@ mod contract_tests {
                     uid: "#B#struct".to_owned(),
                     vis: Vis::Public,
                     kind: ItemKind::Struct {
+                        fields: Vec::new(),
                         value: true,
                         derives: vec!["Debug".to_owned(), "Default".to_owned()],
                         plain_default: true,
