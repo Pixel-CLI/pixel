@@ -588,6 +588,41 @@ impl Index<'_> {
         found
     }
 
+    /// Exclude local or competing wildcards even when an earlier opaque
+    /// import caused strict lookup to stop before examining the others.
+    pub(super) fn single_external_glob(&self, pos: Pos) -> bool {
+        let source = &self.files[pos.file];
+        let mut current = Some(pos.scope);
+        let mut found = false;
+        while let Some(scope) = current {
+            let Some(entry) = source.facts.scopes.get(scope as usize) else {
+                return false;
+            };
+            if let Some(globs) = source.globs.get(&scope) {
+                let [leaf] = globs.as_slice() else {
+                    return false;
+                };
+                let declared = &source.facts.uses[*leaf as usize];
+                let Some(first) = declared.path.first() else {
+                    return false;
+                };
+                if found
+                    || self.extern_crate(pos.module, first) != Res::External
+                    || self.use_path(Pos { scope, ..pos }, &declared.path, Ns::Type, 1)
+                        != Res::External
+                {
+                    return false;
+                }
+                found = true;
+            }
+            if matches!(entry.kind, ScopeKind::File | ScopeKind::Module { .. }) {
+                break;
+            }
+            current = entry.parent;
+        }
+        found
+    }
+
     /// A path written in code at `pos` (see `resolve`), its last segment in
     /// `ns`.
     pub fn path(&self, pos: Pos, path: &[String], ns: Ns, depth: u32) -> Res {

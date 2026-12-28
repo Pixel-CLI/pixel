@@ -27,6 +27,31 @@ pub struct Store {
 }
 
 impl Store {
+    /// Possible callers by target UID. Kept apart from every Graph edge query.
+    pub fn possible_callers(&self, dst: &str) -> Result<Vec<mvp_model::CallHint>, StoreError> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT s.uid, h.line, h.evidence, h.witness FROM call_hints h JOIN symbols s ON s.id=h.src
+             WHERE h.dst=(SELECT id FROM symbols WHERE uid=?1) ORDER BY h.line, s.uid, h.evidence, h.witness",
+        )?;
+        let rows = stmt.query_map([dst], |r| {
+            Ok(mvp_model::CallHint {
+                src: r.get(0)?,
+                dst: dst.to_owned(),
+                line: r.get(1)?,
+                evidence: match r.get::<_, String>(2)?.as_str() {
+                    crate::schema::HINT_MACRO => mvp_model::CallEvidence::Macro,
+                    crate::schema::HINT_PEER => mvp_model::CallEvidence::SameLocal(r.get(3)?),
+                    crate::schema::HINT_ROOT => mvp_model::CallEvidence::CrateRoot(r.get(3)?),
+                    crate::schema::HINT_WILDCARD => {
+                        mvp_model::CallEvidence::ExternPrelude(r.get(3)?)
+                    }
+                    _ => return Err(rusqlite::Error::InvalidQuery),
+                },
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
     /// Opens the index of the repository at `root` for reading. The file is
     /// checked whole first (`schema::shape`), unless this version of it is
     /// stamped as checked (`checked`), so a damaged page or value is
@@ -234,6 +259,7 @@ mod tests {
                 drop: Vec::new(),
                 add,
                 redirect: Vec::new(),
+                call_hints: None,
                 stale: Vec::new(),
                 files: files.iter().map(|(path, _)| row(path)).collect(),
                 stats: Vec::new(),

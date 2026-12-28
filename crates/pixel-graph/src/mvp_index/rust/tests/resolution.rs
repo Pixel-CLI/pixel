@@ -1775,3 +1775,219 @@ fn alias() { use crate::fetch as other; pass(&other); }
         ]
     );
 }
+
+#[test]
+fn opposite_cfg_methods_require_the_callers_own_guard_and_first_receiver() {
+    let source = "generate!(); struct Dir;
+impl Dir {
+    #[cfg(not(windows))] fn link_dir(&self) {}
+    #[cfg(windows)] fn link_dir(&self) {}
+    #[cfg(not(windows))] fn unix_like(&self) { self.link_dir(); }
+    #[cfg(windows)] fn windows_only(&self) { self.link_dir(); }
+    fn shared(&self) { self.link_dir(); }
+    #[cfg(windows)] fn borrow(&mut self) { self.link_dir(); }
+}";
+    let resolve = |body: &str| calls(&[("Cargo.toml", APP), ("src/lib.rs", body)]);
+    assert_eq!(
+        resolve(source),
+        [
+            edge(
+                "Dir::unix_like",
+                "self.link_dir",
+                Some("src/lib.rs#Dir::link_dir#method")
+            ),
+            edge(
+                "Dir::windows_only",
+                "self.link_dir",
+                Some("src/lib.rs#Dir::link_dir#method~2")
+            ),
+            edge("Dir::shared", "self.link_dir", None),
+            edge("Dir::borrow", "self.link_dir", None),
+        ]
+    );
+    // An independent predicate can be true alongside windows. A third
+    // declaration or a rewriting attribute invalidates the proof too.
+    for variant in [
+        source.replacen("not(windows)", "test", 1),
+        source.replacen("not(windows)", "not(test)", 1),
+        source.replacen("not(windows)", "all(not(windows),test)", 1),
+        source.replacen(
+            "impl Dir {",
+            "impl Dir { #[cfg(extra)] fn link_dir(&self) {}",
+            1,
+        ),
+        source.replacen("fn link_dir", "#[rewrite] fn link_dir", 1),
+    ] {
+        let edges = resolve(&variant);
+        assert_eq!(edges.len(), 4);
+        assert!(edges.iter().all(|e| e.2.is_none()), "{variant}: {edges:?}");
+    }
+}
+
+#[test]
+fn c10_rust_bare_module_paths_need_a_declaration_and_a_unique_file() {
+    const SOURCE: &str = "mod api; use api::work as perform;
+pub fn run() { perform(); api::work(); crate::api::work(); }
+pub fn pass() { take(api::work); }
+";
+    let files = [
+        ("driver.rs", SOURCE),
+        ("api.rs", "pub fn work() {}"),
+        ("other/api.rs", "pub fn work() {}"),
+    ];
+    let target = Some("api.rs#work#function");
+    assert_eq!(
+        calls(&files),
+        [
+            edge("run", "perform", target),
+            edge("run", "api::work", target),
+            edge("run", "crate::api::work", target),
+            edge("pass", "take", None),
+        ]
+    );
+    assert_eq!(imports(&files), [edge("driver.rs", "api::work", target)]);
+    assert_eq!(references(&files), [edge("pass", "api::work", target)]);
+    let missing = SOURCE.replace("mod api;", "");
+    let mut cases = files.to_vec();
+    cases[0].1 = &missing;
+    for extra in [
+        ("api/mod.rs", "pub fn work() {}"),
+        ("other.rs", "#[path = \"driver.rs\"] mod alternate;"),
+        ("other.rs", "include!(\"driver.rs\");"),
+        ("other.rs", "#[make_modules] struct S;"),
+        ("Cargo.toml", APP),
+    ] {
+        let mut blocked = files.to_vec();
+        blocked.push(extra);
+        assert!(
+            link(&blocked).iter().all(|edge| edge.dst.is_none()),
+            "{extra:?}"
+        );
+    }
+    assert!(link(&cases).iter().all(|edge| edge.dst.is_none()));
+}
+
+#[test]
+fn c10_rust_bare_module_choice_is_independent_of_entry_order() {
+    // A standalone driver finds api.rs, a mod driver in another crate
+    // finds driver/api.rs. Both can compile, so neither target is exact.
+    let mut files = [
+        (
+            "driver.rs",
+            "mod api;\nuse self::api::work;\npub fn run() { work(); }",
+        ),
+        ("api.rs", "pub fn work() {}"),
+        ("driver/api.rs", "pub fn work() {}"),
+        ("other.rs", "mod driver;"),
+    ];
+    for _ in 0..2 {
+        assert_eq!(calls(&files), [edge("run", "work", None)]);
+        assert_eq!(
+            imports(&files),
+            [edge("driver.rs", "self::api::work", None)]
+        );
+        files.reverse();
+    }
+}
+
+#[test]
+fn c10_rust_bare_module_limit_never_selects_only_the_first_roots() {
+    use super::super::modules::MAX_BARE_ENTRIES;
+
+    let names: Vec<_> = (0..MAX_BARE_ENTRIES)
+        .map(|i| format!("root{i}.rs"))
+        .collect();
+    let mut files: Vec<_> = names.iter().map(|s| (s.as_str(), "mod api;")).collect();
+    files[0].1 = "mod api; pub fn run() { api::work(); }";
+    files.push(("api.rs", "pub fn work() {}"));
+    assert_eq!(
+        calls(&files),
+        [edge("run", "api::work", Some("api.rs#work#function"))]
+    );
+    // The last file makes root0 a submodule. Even if outside the walk
+    // budget it cannot be ignored when deciding which api.rs is meant.
+    files.push(("last.rs", "mod root0;"));
+    files.push(("root0/api.rs", "pub fn work() {}"));
+    assert_eq!(calls(&files), [edge("run", "api::work", None)]);
+}
+
+#[test]
+fn tuple_variant_receivers_require_a_direct_unconditional_constructor() {
+    // Choice::Pick(2) constructs the variant even with a function named Pick.
+    // A unit variant can instead dereference to a function returning Other.
+    for (variant, extra, expr, proven) in [
+        ("Pick(u8)", "", "Choice::Pick(2)", true),
+        (
+            "Pick(u8)",
+            "fn Pick(_:u8) -> Other { Other }",
+            "Choice::Pick(2)",
+            true,
+        ),
+        (
+            "Pick(u8)",
+            "fn unwrap(self) -> Other { Other }",
+            "Choice::Pick(2).unwrap()",
+            false,
+        ),
+        (
+            "#[cfg(on)] Pick(u8), Unit",
+            "fn Pick(_:u8) -> Other { Other }",
+            "Choice::Pick(2)",
+            false,
+        ),
+        ("Pick", "", "Choice::Pick(2)", false),
+        ("Pick { value:u8 }", "", "Choice::Pick(2)", false),
+    ] {
+        let src = format!(
+            "enum Choice {{ {variant} }}
+struct Other;
+impl Choice {{ fn score(&self) -> u8 {{ 11 }} {extra} }}
+impl Other {{ fn score(&self) -> u8 {{ 22 }} }}
+fn run() -> u8 {{ {expr}.score() }}"
+        );
+        let scores: Vec<_> = calls(&[("Cargo.toml", APP), ("src/lib.rs", &src)])
+            .into_iter()
+            .filter(|(_, name, _)| name.ends_with(".score"))
+            .collect();
+        assert_eq!(
+            scores,
+            [edge(
+                "run",
+                &format!("{expr}.score"),
+                proven.then_some("src/lib.rs#Choice::score#method")
+            )],
+            "{src}"
+        );
+    }
+}
+
+#[test]
+fn c10_workspace_members_do_not_supply_a_crate_or_dependencies_to_a_loose_driver() {
+    const DRIVER: &str = "mod api; use api::work;
+pub fn run() { work(); app::foreign(); }";
+    // Put the loose file first. Its index must not double as the package
+    // number of the only library in the repository.
+    let mut files = vec![
+        ("driver.rs", DRIVER),
+        ("api.rs", "pub fn work() {}"),
+        ("member/Cargo.toml", APP),
+        ("member/src/lib.rs", "pub fn foreign() {}"),
+    ];
+    for _ in 0..2 {
+        assert_eq!(
+            calls(&files),
+            [
+                edge("run", "work", Some("api.rs#work#function")),
+                edge("run", "app::foreign", None),
+            ]
+        );
+        files.reverse();
+    }
+    files.push(("Cargo.toml", "[workspace]\nmembers = [\"member\"]"));
+    assert_eq!(
+        imports(&files),
+        [edge("driver.rs", "api::work", Some("api.rs#work#function"))]
+    );
+    files[3].1 = "#[path = \"../../driver.rs\"] mod alternate;";
+    assert!(calls(&files).iter().all(|e| e.2.is_none()));
+}

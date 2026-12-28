@@ -251,7 +251,20 @@ pub const EXTRACTOR_VERSION_KEY: &str = "extractor_version";
 /// 64: store required Rust trait methods as typed call targets (#1349).
 /// 65: resolve first-step Rust self calls across matching impl headers (#1349).
 /// 66: preserve Rust item references in borrowed arguments (#1349).
-pub const EXTRACTOR_VERSION: &str = "66";
+/// 67: resolve Rust self calls guarded by one of two opposite cfg options and keep guarded self call offsets (#1349).
+/// 68: keep Rust method hints separate from proven calls in the companion index (#1349).
+/// 69: include Rust methods that an external derive could shadow in probable caller hints (#1349).
+/// 70: carry the Result-only map_err projection through Rust constructor lookup (#1349).
+/// 71: preserve declared Rust field types for method lookup on self.field (#1349).
+/// 72: follow explicit module declarations in a manifestless Rust index (#1349).
+/// 73: label probable Rust callers by the crate root that selects the target (#1349).
+/// 74: retain ordered Rust self field paths for nested method receivers (#1349).
+/// 75: identify tuple variant constructors as Rust method receivers (#1349).
+/// 76: track a Rust local's binding for query-only method hints (#1349).
+/// 77: follow standalone Rust modules alongside Cargo packages (#1349).
+/// 78: resolve calls through named fields of typed Rust parameters (#1349).
+/// 79: refresh Rust caller hints for crate paths behind external globs (#1349).
+pub const EXTRACTOR_VERSION: &str = "79";
 
 /// A full build alone chooses the Rust resolver. The unavailable marker
 /// cannot distinguish a missing Cargo.toml from a failed index refresh

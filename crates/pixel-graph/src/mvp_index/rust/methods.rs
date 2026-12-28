@@ -25,7 +25,8 @@ use super::modules::ModId;
 use super::resolve::{DEPTH, Def, Impl, InScope, Index, NamedImpls, Ns, Pick, Pos, Res, TraitOf};
 use super::types::{POINTERS, is_param};
 use super::{
-    Argument, Assoc, AssocKind, ItemKind, Layer, Receiver, ScopeKind, SelfKind, TypeRef, Vis,
+    Argument, Assoc, AssocKind, ItemKind, Layer, Projection, Receiver, ScopeKind, SelfKind,
+    TypeRef, Vis,
 };
 
 /// Methods a `Box`, `Rc` or `Arc` has itself, inherent or through a std
@@ -1198,7 +1199,7 @@ impl Index<'_> {
     /// `ty`, or an impl on an alias of `ty` the rules cannot expand exactly
     /// is not attached (D43, D20).
     fn unprobed(&self, pos: Pos, ty: (usize, u32)) -> bool {
-        self.macro_probe(pos) || self.foreign_derive(ty) || self.aliased.contains(&ty)
+        self.macro_probe(pos, Some(ty)) || self.aliased.contains(&ty)
     }
 
     /// The method the probe picks over `steps`: at each, an inherent method
@@ -1340,8 +1341,40 @@ impl Index<'_> {
             }
             _ => return None,
         };
-        let &[target] = source.assocs_named(provider, name) else {
-            return None;
+        let target = match *source.assocs_named(provider, name) {
+            [only]
+                if cfg::carried_by(
+                    &self.assoc(pos.file, only).cfg,
+                    &scopes[owner as usize].cfg,
+                ) =>
+            {
+                only
+            }
+            // At the first receiver step an inherent method in this
+            // impl wins even over generated trait methods. Both guards
+            // must be complementary and the caller must select one.
+            [a, b]
+                if first.is_some()
+                    && provider == owner
+                    && matches!(scopes[owner as usize].kind, ScopeKind::Impl { .. }) =>
+            {
+                let left = &self.assoc(pos.file, a).cfg;
+                let right = &self.assoc(pos.file, b).cfg;
+                if !cfg::opposite_options(left, right) {
+                    return None;
+                }
+                self.sensitive.set(true);
+                let caller = self.caller.borrow();
+                match (
+                    cfg::carried_by(left, &caller.0),
+                    cfg::carried_by(right, &caller.0),
+                ) {
+                    (true, false) => a,
+                    (false, true) => b,
+                    _ => return None,
+                }
+            }
+            _ => return None,
         };
         let item = self.assoc(pos.file, target);
         let AssocKind::Fn { receiver, body, .. } = item.kind else {
@@ -1351,9 +1384,7 @@ impl Index<'_> {
         if !body && !matches!(scopes[owner as usize].kind, ScopeKind::Trait { .. }) {
             return None;
         }
-        if first.is_some_and(|kind| receiver != kind)
-            || !cfg::carried_by(&item.cfg, &scopes[owner as usize].cfg)
-        {
+        if first.is_some_and(|kind| receiver != kind) {
             return None;
         }
         // A procedural attribute could rewrite the enclosing item or a method.
@@ -1375,6 +1406,132 @@ impl Index<'_> {
         Some(Def::Assoc(pos.file, target))
     }
 
+    /// Rust Reference, "Scopes" and "Method-call expressions". Two
+    /// methods on one untyped binding may suggest a visible type. A
+    /// dependency can implement the same pair, so this never proves a call.
+    pub(super) fn local_hints(&self) -> Vec<mvp_model::CallHint> {
+        use super::{Context, Form};
+        use mvp_model::{CallEvidence, CallHint, EdgeKind, SymbolKind};
+        let mut unique = HashMap::default();
+        for (i, symbol) in self.world.symbols.iter().enumerate() {
+            if symbol.kind == SymbolKind::Method && self.by_path.contains_key(symbol.file.as_str())
+            {
+                unique
+                    .entry(mvp_model::leaf(&symbol.name))
+                    .and_modify(|slot| *slot = None)
+                    .or_insert(Some(i));
+            }
+        }
+        let mut groups = HashMap::default();
+        for edge in self.world.edges {
+            if edge.kind != EdgeKind::Call || !edge.context.starts_with("local") {
+                continue;
+            }
+            let Some(Context {
+                scope,
+                cfg,
+                form:
+                    Form::Method {
+                        name,
+                        local: Some(at),
+                        ..
+                    },
+            }) = Context::decode(&edge.context)
+            else {
+                continue;
+            };
+            let Some((local, _)) = edge.target.rsplit_once('.') else {
+                continue;
+            };
+            if local.starts_with('…') {
+                continue;
+            }
+            let Some(&Some(i)) = unique.get(name.as_str()) else {
+                continue;
+            };
+            let target = &self.world.symbols[i];
+            let Some((owner, _)) = target.name.rsplit_once("::") else {
+                continue;
+            };
+            let Some(&src) = self.symbols.get(edge.src.as_str()) else {
+                continue;
+            };
+            let Some(&file) = self.by_path.get(self.world.symbols[src].file.as_str()) else {
+                continue;
+            };
+            let Some(module) = self.sole_instance(file, scope) else {
+                continue;
+            };
+            let pos = Pos {
+                file,
+                scope,
+                module,
+            };
+            let caller = cfg::union(&cfg, &self.tree.modules[module].cfg);
+            if cfg::is_false(&caller) {
+                continue;
+            }
+            let ty = self.as_caller(caller, || self.visible_owner(pos, owner, &name, i));
+            if let Some(ty) = ty {
+                groups
+                    .entry((&edge.src, at, local, cfg))
+                    .or_insert_with(Vec::new)
+                    .push((ty, edge, target, name));
+            }
+        }
+        let mut hints = Vec::new();
+        for group in groups.values_mut() {
+            if group.len() < 2 {
+                continue;
+            }
+            // Keep the witness stable when incremental updates reorder sites.
+            group.sort_unstable_by(|a, b| a.3.cmp(&b.3));
+            let first = &group[0];
+            if group.iter().any(|row| row.0 != first.0) {
+                continue;
+            }
+            let Some(second) = group.iter().find(|row| row.3 != first.3) else {
+                continue;
+            };
+            for (_, edge, target, name) in &*group {
+                let peer = if name == &first.3 {
+                    &second.3
+                } else {
+                    &first.3
+                };
+                hints.push(CallHint {
+                    src: edge.src.clone(),
+                    dst: target.uid.clone(),
+                    line: edge.line,
+                    evidence: CallEvidence::SameLocal(peer.clone()),
+                });
+            }
+        }
+        hints
+    }
+
+    fn visible_owner(
+        &self,
+        pos: Pos,
+        owner: &str,
+        name: &str,
+        target: usize,
+    ) -> Option<(usize, u32)> {
+        let Res::Found(Def::Item(f, t)) = self.path(pos, &[owner.to_owned()], Ns::Type, 0) else {
+            return None;
+        };
+        let ty = (f, t);
+        if !self.is_type(ty) {
+            return None;
+        }
+        let Res::Found(found) =
+            self.method_on(pos, ty, name, false, &Receiver::Unknown, &Args::Unknown)
+        else {
+            return None;
+        };
+        (self.symbol(found) == Some(target)).then_some(ty)
+    }
+
     /// A method call: the receiver's type, then its method.
     pub fn method_call(&self, pos: Pos, receiver: &Receiver, name: &str) -> Res {
         if let Some(target) = self.first_self_method(pos, receiver, name) {
@@ -1382,7 +1539,7 @@ impl Index<'_> {
         }
         // An impl a macro writes may take the call (D23): an inherent
         // method of the receiver's type, a trait's, or one on `dyn Tr`.
-        if self.macro_probe(pos) {
+        if self.macro_probe(pos, None) {
             return Res::Unknown;
         }
         match self.receiver_type(pos, receiver) {
@@ -1420,18 +1577,33 @@ impl Index<'_> {
                     _ => None,
                 }
             }
+            Receiver::SelfField(path) => {
+                let Res::Found(Def::Item(file, item)) = self.self_type(pos, 0) else {
+                    return None;
+                };
+                self.fields_type((file, item), path)
+            }
+            Receiver::ParameterField(ty, path) => {
+                let Recv::Type {
+                    ty, pointer: false, ..
+                } = self.type_ref(pos, ty)?
+                else {
+                    return None;
+                };
+                self.fields_type(ty, path)
+            }
             Receiver::Type(ty) => self.type_ref(pos, ty),
             Receiver::Ctor {
                 scope,
                 path,
                 method,
-                unwrapped,
+                projection,
             } => {
                 let at = Pos {
                     scope: *scope,
                     ..pos
                 };
-                self.constructed(at, path, method, *unwrapped)
+                self.constructed(at, path, method, *projection)
                     .map(|(ty, args)| Recv::Type {
                         ty,
                         pointer: false,
@@ -1451,6 +1623,39 @@ impl Index<'_> {
             }
             Receiver::Unknown => None,
         }
+    }
+
+    fn fields_type(&self, mut owner: (usize, u32), path: &[String]) -> Option<Recv> {
+        let (last, parents) = path.split_last()?;
+        for field in parents {
+            let Recv::Type {
+                ty, pointer: false, ..
+            } = self.field_type(owner, field)?
+            else {
+                return None;
+            };
+            owner = ty;
+        }
+        self.field_type(owner, last)
+    }
+
+    /// Resolve each field type in the declaring module. A same-named
+    /// import at the method call must not redirect an intermediate step.
+    fn field_type(&self, (file, item): (usize, u32), name: &str) -> Option<Recv> {
+        let ItemKind::Struct { fields, .. } = self.files[file].item_kind(item)? else {
+            return None;
+        };
+        let mut named = fields.iter().filter(|(field, _)| field == name);
+        let (_, ty) = named.next()?;
+        if named.next().is_some() {
+            return None;
+        }
+        let at = Pos {
+            file,
+            scope: ty.scope,
+            module: self.sole_instance(file, ty.scope)?,
+        };
+        self.type_ref(at, ty)
     }
 
     /// A stated type: its outer path, or, when that is a std pointer, what
@@ -1497,7 +1702,7 @@ impl Index<'_> {
     /// `T::f(…)`: `T` when the function it calls is proven to return `Self`
     /// or `T`, or, for `T::default()`, when a plain `#[derive]` of `T`
     /// names `Default` (one a `cfg_attr` applies may not apply, and
-    /// `default` be another trait's); `unwrapped`, when it is proven to
+    /// `default` be another trait's); unwrapped, when it is proven to
     /// return std's `Result` or `Option` of `Self` or `T`
     /// ([`Index::try_output`]). With the value's generic arguments: those
     /// [`Index::written_args`] gives, unknown when unwrapped from anything
@@ -1507,9 +1712,9 @@ impl Index<'_> {
         pos: Pos,
         path: &[String],
         method: &str,
-        unwrapped: bool,
+        projection: Projection,
     ) -> Option<((usize, u32), Args)> {
-        let (ty, written) = self.constructed_type(pos, path, method, unwrapped)?;
+        let (ty, written) = self.constructed_type(pos, path, method, projection)?;
         let args = if written {
             self.written_args(pos, path)
         } else {
@@ -1526,7 +1731,7 @@ impl Index<'_> {
         pos: Pos,
         path: &[String],
         method: &str,
-        unwrapped: bool,
+        projection: Projection,
     ) -> Option<((usize, u32), bool)> {
         let Res::Found(Def::Item(file, item)) = self.type_def(self.path(pos, path, Ns::Type, 0), 0)
         else {
@@ -1536,13 +1741,31 @@ impl Index<'_> {
         if !self.is_type(ty) {
             return None;
         }
+        // Rust Reference, "Enumerations" and "Call expressions". A
+        // tuple variant constructs its enum even if an associated function
+        // has the same name. A unit value could call through Deref. An
+        // unwrap on the resulting enum can return a different type.
+        if matches!(
+            self.files[file].item_kind(item),
+            Some(ItemKind::Enum { .. })
+        ) {
+            match self.variant(file, item, method).alone(true) {
+                Res::Found(Def::Variant(f, v)) => {
+                    let variant = self.files[f].facts.variants.get(v as usize)?;
+                    return (variant.tuple && projection == Projection::Direct)
+                        .then_some((ty, true));
+                }
+                Res::Absent => {}
+                _ => return None,
+            }
+        }
         let found = self.candidates(pos, ty, method, false, &Args::Unknown);
         if found.macro_made || found.overridden || found.unsure {
             return None;
         }
         let others = found.total() > 1;
         let returns = |res: Res| match res {
-            Res::Found(Def::Assoc(f, a)) => self.returns(f, a, ty, unwrapped).map(|w| (ty, w)),
+            Res::Found(Def::Assoc(f, a)) => self.returns(f, a, ty, projection).map(|w| (ty, w)),
             _ => None,
         };
         let inherent = found.inherent_pick(|_, _| true);
@@ -1562,18 +1785,26 @@ impl Index<'_> {
             )
         );
         match (found.traits.is_empty(), found.hidden.is_empty()) {
-            (true, _) if method == "default" && derived && !unwrapped => Some((ty, true)),
+            (true, _) if method == "default" && derived && projection == Projection::Direct => {
+                Some((ty, true))
+            }
             (false, true) => returns(found.trait_pick(|_, _| true).alone(others)),
             _ => None,
         }
     }
 
     /// Whether an associated function's return type is `ty` (`Self` read in
-    /// its impl), or, when `unwrapped`, std's `Result` or `Option` of `ty`;
+    /// its impl), or, when unwrapped, std's `Result` or `Option` of `ty`;
     /// `Some(true)` when it is, as written, `Self` or a path to `ty`,
     /// `Some(false)` when it is unwrapped from a type written other than
     /// `Self` (whose generic arguments may be other than `Self`'s).
-    fn returns(&self, file: usize, assoc: u32, ty: (usize, u32), unwrapped: bool) -> Option<bool> {
+    fn returns(
+        &self,
+        file: usize,
+        assoc: u32,
+        ty: (usize, u32),
+        projection: Projection,
+    ) -> Option<bool> {
         let declared = self.assoc(file, assoc);
         let AssocKind::Fn {
             returns: Some(layer),
@@ -1591,11 +1822,11 @@ impl Index<'_> {
             module,
         };
         let target = Res::Found(Def::Item(ty.0, ty.1));
-        if !unwrapped {
+        if projection == Projection::Direct {
             return (self.type_def(self.path(pos, &layer.path, Ns::Type, 0), 0) == target)
                 .then_some(true);
         }
-        let (at, output) = self.try_output(pos, layer)?;
+        let (at, output) = self.try_output(pos, layer, projection)?;
         let path = plain_path(&output)?;
         (self.type_def(self.path(at, &path, Ns::Type, 0), 0) == target).then_some(output == "Self")
     }
@@ -1611,8 +1842,8 @@ impl Index<'_> {
     /// dependency's or std's own alias such as `io::Result`, which the
     /// rules do not read), an alias of an alias, one several crates compile
     /// or whose target takes a parameter's default.
-    fn try_output(&self, pos: Pos, layer: &Layer) -> Option<(Pos, String)> {
-        if let Some(arity) = self.std_wrapper(pos, &layer.path) {
+    fn try_output(&self, pos: Pos, layer: &Layer, projection: Projection) -> Option<(Pos, String)> {
+        if let Some(arity) = self.std_wrapper(pos, &layer.path, projection) {
             return (layer.args.len() == arity).then(|| (pos, layer.args[0].clone()));
         }
         let Res::Found(Def::Item(file, item)) = self.path(pos, &layer.path, Ns::Type, 0) else {
@@ -1634,7 +1865,7 @@ impl Index<'_> {
             scope: declared.scope,
             module: self.sole_instance(file, declared.scope)?,
         };
-        let arity = self.std_wrapper(at, &target.path)?;
+        let arity = self.std_wrapper(at, &target.path, projection)?;
         let first = target.args.first().filter(|_| target.args.len() == arity)?;
         match first.strip_prefix('$') {
             Some(k) => {
@@ -1650,10 +1881,10 @@ impl Index<'_> {
     /// scope, glob or crate name binds it, or its path in `std` or `core`
     /// (`std::result::Result`, `::core::option::Option`) where no scope
     /// binds that name and no dependency takes it.
-    fn std_wrapper(&self, pos: Pos, path: &[String]) -> Option<usize> {
+    fn std_wrapper(&self, pos: Pos, path: &[String], projection: Projection) -> Option<usize> {
         let arity = |name: &str| match name {
             "Result" => Some(2),
-            "Option" => Some(1),
+            "Option" if projection != Projection::MapErr => Some(1),
             _ => None,
         };
         let full = |root: &str, module: &str, name: &str| {
@@ -1893,8 +2124,8 @@ impl Index<'_> {
                 scope,
                 path,
                 method,
-                unwrapped,
-            } => match self.constructed(at(*scope), path, method, *unwrapped) {
+                projection,
+            } => match self.constructed(at(*scope), path, method, *projection) {
                 Some(found) => found,
                 None => return Some(Res::Unknown),
             },
@@ -1918,7 +2149,9 @@ impl Index<'_> {
                     _ => return Some(Res::Unknown),
                 }
             }
-            Receiver::Unknown => return Some(Res::Unknown),
+            Receiver::SelfField(_) | Receiver::ParameterField(..) | Receiver::Unknown => {
+                return Some(Res::Unknown);
+            }
         };
         // The trait's arguments are inferred here, from a turbofish,
         // another argument or the type the call must have, not defaulted:

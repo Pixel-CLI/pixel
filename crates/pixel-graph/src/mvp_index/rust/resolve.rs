@@ -153,12 +153,157 @@ use crate::mvp_index::lang::World;
 /// Every site of the generation, decided. A panic in the rules (a bug, as
 /// facts are read defensively) leaves every site unresolved rather than
 /// failing the run, as v1's extraction did for a file (G-4).
-pub fn resolve(world: &World<'_>) -> Vec<Option<usize>> {
+pub fn resolve(
+    world: &World<'_>,
+    hints: Option<&mut Vec<mvp_model::CallHint>>,
+) -> Vec<Option<usize>> {
     std::panic::catch_unwind(AssertUnwindSafe(|| {
         let index = Index::build(world);
-        world.edges.iter().map(|edge| index.decide(edge)).collect()
+        let mut blocked = Vec::new();
+        let proven: Vec<_> = world
+            .edges
+            .iter()
+            .map(|edge| {
+                let answer = index.decide(edge);
+                let probe = index.method_probe.replace(MethodProbe::Strict);
+                if matches!(probe, MethodProbe::Withheld)
+                    && answer.is_none()
+                    && edge.kind == EdgeKind::Call
+                    && hints.is_some()
+                {
+                    blocked.push(edge);
+                }
+                answer
+            })
+            .collect();
+        if let Some(out) = hints {
+            // Optional probes must never change a proven answer, even on panic.
+            if let Ok(found) =
+                std::panic::catch_unwind(AssertUnwindSafe(|| entry_hints(&index, &proven)))
+            {
+                out.extend(found);
+            }
+            if let Ok(found) = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                world
+                    .edges
+                    .iter()
+                    .zip(&proven)
+                    .filter(|(edge, answer)| {
+                        answer.is_none()
+                            && edge.kind == EdgeKind::Call
+                            && edge.context.starts_with("pathcall")
+                    })
+                    .filter_map(|(edge, _)| index.glob_hint(edge))
+                    .collect::<Vec<_>>()
+            })) {
+                out.extend(found);
+            }
+            // Both remaining passes consider only methods visible in the index.
+            index.method_probe.set(MethodProbe::VisibleOnly);
+            if let Ok(found) =
+                std::panic::catch_unwind(AssertUnwindSafe(|| macro_hints(&index, blocked)))
+            {
+                out.extend(found);
+            }
+            if let Ok(found) = std::panic::catch_unwind(AssertUnwindSafe(|| index.local_hints())) {
+                out.extend(found);
+            }
+        }
+        proven
     }))
     .unwrap_or_else(|_| vec![None; world.edges.len()])
+}
+
+/// Rust Reference, "Modules". A source file may be the root of one crate
+/// and a child of another. Keep a witness for each destination only if
+/// every instance resolves the call, with at least two distinct answers.
+fn entry_hints(index: &Index<'_>, proven: &[Option<usize>]) -> Vec<mvp_model::CallHint> {
+    let shared: HashSet<_> = index
+        .tree
+        .at
+        .iter()
+        .filter(|(_, instances)| instances.len() > 1)
+        .map(|(&(file, _), _)| index.files[file].path)
+        .collect();
+    let mut hints = Vec::new();
+    if shared.is_empty() {
+        return hints;
+    }
+    for (edge, answer) in index.world.edges.iter().zip(proven) {
+        if edge.kind != EdgeKind::Call || answer.is_some() {
+            continue;
+        }
+        let Some(&src) = index.symbols.get(edge.src.as_str()) else {
+            continue;
+        };
+        if !shared.contains(index.world.symbols[src].file.as_str()) {
+            continue;
+        }
+        let Some(choices) = index.decisions(edge) else {
+            continue;
+        };
+        let witnesses = choices
+            .map(|(module, dst)| {
+                let target = &index.world.symbols[dst?];
+                if !matches!(target.kind, SymbolKind::Function | SymbolKind::Method) {
+                    return None;
+                }
+                let krate = index.tree.modules[module].krate?;
+                let root = index.tree.crates[krate].root;
+                let path = index.files[index.tree.modules[root].file].path;
+                Some((&target.uid, path))
+            })
+            .collect::<Option<Vec<_>>>();
+        let Some(rows) = witnesses else { continue };
+        if rows.windows(2).any(|w| w[0].0 != w[1].0) {
+            hints.extend(rows.into_iter().map(|(dst, entry)| mvp_model::CallHint {
+                src: edge.src.clone(),
+                dst: dst.clone(),
+                line: edge.line,
+                evidence: mvp_model::CallEvidence::CrateRoot(entry.to_owned()),
+            }));
+        }
+    }
+    hints
+}
+
+/// Rust Reference, "Method-call expressions" and "Derive macros". Item
+/// macros and derives can introduce an earlier method. Retry only withheld
+/// calls after all strict decisions are fixed. Keep local macro marks,
+/// visibility, receiver and ambiguity checks.
+fn macro_hints(index: &Index<'_>, blocked: Vec<&Edge>) -> Vec<mvp_model::CallHint> {
+    let mut hints = Vec::new();
+    for edge in blocked {
+        // The self-specific projection handles borrow order, conditional
+        // definitions and trait overrides. Never bypass its exclusions.
+        if edge
+            .target
+            .rsplit_once('.')
+            .is_some_and(|(r, _)| r == "self")
+        {
+            continue;
+        }
+        if let Some(dst) = index.decide(edge)
+            && index.world.symbols[dst].kind == SymbolKind::Method
+        {
+            hints.push(mvp_model::CallHint {
+                src: edge.src.clone(),
+                dst: index.world.symbols[dst].uid.clone(),
+                line: edge.line,
+                evidence: mvp_model::CallEvidence::Macro,
+            });
+        }
+    }
+    hints
+}
+
+/// During strict lookup, remember whether a macro blocked the current site.
+/// Only the separate hints pass may probe visible methods in that case.
+#[derive(Clone, Copy)]
+pub(super) enum MethodProbe {
+    Strict,
+    Withheld,
+    VisibleOnly,
 }
 
 /// Past this many nested steps (a `use` resolved through another, a glob
@@ -448,6 +593,7 @@ pub struct Index<'w> {
     /// where items go, or a derive or attribute macro of the workspace,
     /// counts in a crate compiled into them (D23).
     pub macro_crates: HashSet<Option<usize>>,
+    pub(super) method_probe: Cell<MethodProbe>,
     /// Whether a workspace trait is in scope where it was asked about, for
     /// a caller.
     pub in_scope: RefCell<HashMap<(TraitAt, u32), InScope>>,
@@ -610,6 +756,7 @@ impl<'w> Index<'w> {
             effective: HashMap::default(),
             aliased: HashSet::default(),
             macro_crates: HashSet::default(),
+            method_probe: Cell::new(MethodProbe::Strict),
             in_scope: RefCell::new(HashMap::default()),
             memo: RefCell::new(HashMap::default()),
             resolving: RefCell::new(HashSet::default()),
@@ -775,39 +922,98 @@ impl<'w> Index<'w> {
         }
     }
 
+    /// Rust Reference, "Extern prelude" and "Glob imports". A wildcard can
+    /// bring a module into scope ahead of a dependency. When the wildcard is
+    /// external, we cannot read it. Show the crate path only as a possibility.
+    fn glob_hint(&self, edge: &Edge) -> Option<mvp_model::CallHint> {
+        let Context {
+            scope,
+            cfg,
+            form: Form::PathCall { path, .. },
+        } = Context::decode(&edge.context)?
+        else {
+            return None;
+        };
+        let [name, _, ..] = path.as_slice() else {
+            return None;
+        };
+        let src = *self.symbols.get(edge.src.as_str())?;
+        let file = *self.by_path.get(self.world.symbols[src].file.as_str())?;
+        let module = self.sole_instance(file, scope)?;
+        let pos = Pos {
+            file,
+            scope,
+            module,
+        };
+        let caller = cfg::union(&cfg, &self.tree.modules[module].cfg);
+        if cfg::is_false(&caller) {
+            return None;
+        }
+        let dst = self.as_caller(caller, || {
+            // Import lookup may pass an unknown glob only at the first
+            // segment. Require it to reach the crate in the extern prelude.
+            let krate = self.extern_crate(module, name);
+            if !matches!(krate, Res::Found(Def::Module(_)))
+                || !self.single_external_glob(pos)
+                || self.lookup(pos, name, Ns::Type, 1, false) != Res::Unknown
+                || self.lookup(pos, name, Ns::Type, 1, true) != krate
+            {
+                return None;
+            }
+            let Res::Found(target) = self.use_path(pos, &path, Ns::Value, 0) else {
+                return None;
+            };
+            self.symbol(target)
+        })?;
+        let target = &self.world.symbols[dst];
+        (target.kind == SymbolKind::Function).then(|| mvp_model::CallHint {
+            src: edge.src.clone(),
+            dst: target.uid.clone(),
+            line: edge.line,
+            evidence: mvp_model::CallEvidence::ExternPrelude(name.clone()),
+        })
+    }
+
     /// The target of one site, or `None` when the rules cannot prove one.
     pub fn decide(&self, edge: &Edge) -> Option<usize> {
+        let mut choices = self.decisions(edge)?;
+        let first = choices.next()?.1?;
+        choices.all(|(_, dst)| dst == Some(first)).then_some(first)
+    }
+
+    fn decisions(&self, edge: &Edge) -> Option<impl Iterator<Item = (ModId, Option<usize>)>> {
         let src = *self.symbols.get(edge.src.as_str())?;
         let file = *self.by_path.get(self.world.symbols[src].file.as_str())?;
         let context = Context::decode(&edge.context)?;
         if context.scope as usize >= self.files[file].facts.scopes.len() {
             return None;
         }
-        let mut answer = None;
-        for &module in self.instances(file, context.scope) {
-            let pos = Pos {
-                file,
-                scope: context.scope,
-                module,
-            };
-            // The site's own conjuncts and its module's: a site in code no
-            // configuration compiles is never resolved.
-            let chain = &self.tree.modules[module].cfg;
-            let caller = if chain.is_empty() {
-                context.cfg.clone()
-            } else {
-                cfg::union(&context.cfg, chain)
-            };
-            if cfg::is_false(&caller) {
-                return None;
-            }
-            let found = self.as_caller(caller, || self.decide_in(pos, &context.form, edge.kind))?;
-            if answer.is_some_and(|a| a != found) {
-                return None;
-            }
-            answer = Some(found);
-        }
-        answer
+        Some(
+            self.instances(file, context.scope)
+                .iter()
+                .copied()
+                .map(move |module| {
+                    let pos = Pos {
+                        file,
+                        scope: context.scope,
+                        module,
+                    };
+                    // The site's own conjuncts and its module's: a site in code no
+                    // configuration compiles is never resolved.
+                    let chain = &self.tree.modules[module].cfg;
+                    let caller = if chain.is_empty() {
+                        context.cfg.clone()
+                    } else {
+                        cfg::union(&context.cfg, chain)
+                    };
+                    let found = if cfg::is_false(&caller) {
+                        None
+                    } else {
+                        self.as_caller(caller, || self.decide_in(pos, &context.form, edge.kind))
+                    };
+                    (module, found)
+                }),
+        )
     }
 
     fn decide_in(&self, pos: Pos, form: &Form, kind: EdgeKind) -> Option<usize> {
@@ -833,7 +1039,7 @@ impl<'w> Index<'w> {
                     rest,
                 },
             ) => self.qualified(pos, ty.as_ref(), *by_ref, (trait_path, trait_args), rest),
-            (EdgeKind::Call, Form::Method { name, receiver }) => {
+            (EdgeKind::Call, Form::Method { name, receiver, .. }) => {
                 self.method_call(pos, receiver, name)
             }
             (EdgeKind::Import, Form::Use { path, leaf }) => self.import(pos, path, *leaf),

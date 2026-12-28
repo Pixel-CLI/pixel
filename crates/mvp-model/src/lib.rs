@@ -37,7 +37,7 @@ mod pick;
 mod rows;
 mod terms;
 
-pub use generation::{Delta, FileRows, Kept};
+pub use generation::{CallEvidence, CallHint, Delta, FileRows, Kept};
 pub use graph::{Diff, DiffFile, Graph, GraphError};
 pub use pick::PluginPick;
 pub use terms::{Language, Lexicon, fold, language, prompt_terms, stem, terms};
