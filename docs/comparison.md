@@ -7,9 +7,7 @@ you can re-run them on your own repository.
 
 Graph comparison refreshed 2026-12-28 on an M5 Pro with Pixel 0.12.9 and
 GitNexus 1.6.12. Earlier work measured 2026-09-21 on an Apple M2 / 16 GiB: pixel 0.4.0, **GitNexus 1.6.12**
-(`737634705`), **semble 0.6.0**, **stacklit** (`6aa0176`); natural-language
-search re-measured on 2026-09-27 on pixel 0.6.0, beside WarpGrep's run of the
-same day. Newer versions may differ. Method and raw data:
+(`737634705`), **semble 0.6.0**, **stacklit** (`6aa0176`); local search repeated on December 28 with Pixel 0.12.9 and semble 0.6.0. Newer versions may differ. Method and raw data:
 [`bench/vs-gitnexus.md`](bench/vs-gitnexus.md) (graph capabilities) and
 [`bench/vs-landscape.md`](bench/vs-landscape.md) (search, map, context cost).
 
@@ -61,15 +59,11 @@ other three implements this.
 idempotent, so an agent that dies mid-operation does not leave a half-committed
 tree. None of the other three implements this.
 
-**The first answer to a plain-English search.** pixel 0.6.0's `search-meaning`
-ranks the right file first for 87 % of 45 doc-comment queries, against 64 % for
-semble and 69 % for WarpGrep, in 0.7 s against 1.6 s and 6.8 s. The queries are
-the code's own doc comments, which favours pixel's symbol-with-comment chunks;
-semble still has more files in its top 10 (below).
-([measurement](bench/vs-landscape.md#natural-language-retrieval--pixel-060-four-arms-45-queries))
-
-**Compact answers.** 3.3× fewer bytes per search result than semble, 2.4× fewer
-than GitNexus on impact. pixel's answers are consistently the cheapest to read.
+**The first answer to a plain-English search.** Pixel 0.12.9 ranked the
+expected file first for 38 of 45 doc-comment queries against 29 for
+semble 0.6.0. Their case medians averaged 447 ms and 2,119 ms.
+The queries favor Pixel's chunks, which include comments alongside
+symbols. [Rows and method](bench/vs-landscape.md#local-retrieval-on-pixel-0129)
 
 **Stated uncertainty.** Every graph answer carries `epistemics`: `closed_world`
 is always `false`, `lower_bound` flags unresolved call sites. This is not
@@ -82,16 +76,11 @@ These are measured, on the same corpora, with the same harnesses.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="bench/charts/retrieval-recall-dark.svg">
-  <img alt="Recall@10 on doc-comment queries, Rust, TypeScript and Ruby: semble 1.00, 1.00, 1.00; pixel search-meaning 1.00, 0.93, 0.93; pixel find-code 0.07, 0.00, 0.07; WarpGrep 0.73, 0.60, 0.80." src="bench/charts/retrieval-recall-light.svg">
+  <img alt="Top ten recall. Only semble found the expected file in all 45 cases." src="bench/charts/retrieval-recall-light.svg">
 </picture>
 
-**Semantic search, the top 10: semble still leads.** Over 45 doc-comment-derived
-queries across Rust, TypeScript and Ruby, semble had the right file in its top
-10 in 100 % of cases against pixel 0.6.0's 96 %: pixel misses one TypeScript
-and one Ruby file that semble ranks first. On pixel 0.4.0 and 0.5.2 the gap was
-100 % against 69 %; #326 to #330 closed most of it. If a candidate list that
-never misses matters more to you than the first answer, semble is the one.
-([measurement](bench/vs-landscape.md#natural-language-retrieval--pixel-060-four-arms-45-queries))
+**Top ten coverage.** On the same queries, semble found all 45 target files.
+Pixel missed one TypeScript and one Ruby file that semble ranked first.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="bench/charts/map-cost-coverage-dark.svg">

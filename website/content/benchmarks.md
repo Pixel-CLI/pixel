@@ -123,7 +123,7 @@ Read volume, estimated tokens, elapsed duration and provider-reported cost are d
 
 ## Where a specialist wins
 
-- **Natural-language search, the top 10:** on 45 plain-English queries, semble has the right file in its top 10 for 100%, Pixel 0.6.0 for 96%. Pixel puts it first more often: 87%, against 64% for semble and 69% for WarpGrep, Morph's search subagent, whose top 10 reaches 71%. Average answer time 0.7 s for Pixel, 1.6 s for semble, 6.8 s for WarpGrep. The queries are each repository's own doc comments, which favours Pixel's chunks, cut along symbols with their comments. WarpGrep's figures are from its one run on the same queries, with Pixel 0.5.2; it is paid per search and sends the lines it reads to Morph's API. [Method and every row](https://github.com/Pixel-CLI/pixel/blob/main/docs/bench/vs-landscape.md#natural-language-retrieval--pixel-060-four-arms-45-queries)
+- **Natural-language search.** On December 28, 2026, semble found the right file in its top 10 on all 45 queries, against 43 for Pixel (96%). Pixel 0.12.9 ranked it first 38 times (84%), against 29 for semble 0.6.0 (64%). Case medians averaged 447 ms for Pixel and 2,119 ms for semble. The queries come from doc comments, which favors Pixel's grouping of symbols with their comments. WarpGrep was excluded because API access was unavailable. [Method and rows](https://github.com/Pixel-CLI/pixel/blob/main/docs/bench/vs-landscape.md#local-retrieval-on-pixel-0129)
 - **Compact repository map:** stacklit covers more directories for fewer tokens on 3 of 4 repositories.
 
 ## Context per turn

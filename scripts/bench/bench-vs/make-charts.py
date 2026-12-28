@@ -182,19 +182,14 @@ def main():
     px = [round(mean(imp[k], "pixel_recall_d1"), 2) for _, k in order]
     gn = [round(mean(imp[k], "gitnexus_recall_d1"), 2) for _, k in order]
 
-    # semble and pixel from the pixel 0.6.0 run; WarpGrep from its own run of
-    # the same queries on the same corpus commits (not re-run: paid per call).
     rfiles = ("retrieval-rust.json", "retrieval-typescript.json",
               "retrieval-ruby-ddtrace.json")
-    ret = {Path(f).stem.replace("retrieval-", ""): load(f"docs/bench/vs-tools/raw/v0.6.0/{f}")
-           for f in rfiles}
-    wgr = {Path(f).stem.replace("retrieval-", ""): load(f"docs/bench/vs-tools/raw/warpgrep/{f}")
+    ret = {Path(f).stem.replace("retrieval-", ""): load(f"docs/bench/vs-tools/raw/v0.12.9/{f}")
            for f in rfiles}
     rorder = [("Rust", "rust"), ("TypeScript", "typescript"), ("Ruby", "ruby-ddtrace")]
     sem = [round(mean(ret[k], "semble_r10"), 2) for _, k in rorder]
     sme = [round(mean(ret[k], "pixel_search_meaning_r10"), 2) for _, k in rorder]
     fic = [round(mean(ret[k], "pixel_find_code_r10"), 2) for _, k in rorder]
-    wgp = [round(mean(wgr[k], "warpgrep_r10"), 2) for _, k in rorder]
 
     maps = {r: load(f"docs/bench/vs-tools/raw/map-{r}.json")
             for r in ("pixel", "alonetone", "dd-trace-rb", "GitNexus")}
@@ -209,10 +204,10 @@ def main():
         "retrieval-recall": lambda t: bar_grouped(
             t, [r[0] for r in rorder],
             [("semble", "s1", sem), ("pixel search-meaning", "s2", sme),
-             ("pixel find-code", "s3", fic), ("WarpGrep", "s4", wgp)],
+             ("pixel find-code", "s3", fic)],
             "Natural-language search: right file in the top 10",
             "recall@10 on 45 queries built from each repo's own doc comments — higher is better",
-            "pixel 0.6.0; WarpGrep from its 2026-09-27 run. semble leads on TypeScript and Ruby, ties on Rust. find-code: a phrase index."),
+            "Pixel 0.12.9 and semble 0.6.0. Both semantic tools found all Rust files. semble also found all TypeScript and Ruby files."),
         "map-cost-coverage": lambda t: scatter(
             t,
             [("stacklit derive", "s1",

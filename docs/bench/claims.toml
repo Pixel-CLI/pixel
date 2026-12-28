@@ -122,14 +122,13 @@ live = true
 tracking = "#1770"
 
 [[claim]]
-id = "benchmarks-nl-search-semble-warpgrep"
+id = "benchmarks-nl-search-semble"
 doc = "website/content/benchmarks.md"
-anchor = "semble has the right file in its top 10 for 100%, Pixel 0.6.0 for 96%"
-version_text = "Pixel 0.6.0"
-protocol = "docs/bench/vs-landscape.md#natural-language-retrieval--pixel-060-four-arms-45-queries"
-binary_version = "0.6.0"
-commit = "3ff58da"
-measured = "2026-09-27"
-command = "python3 scripts/bench/bench-vs/bench-retrieval.py (semble installed; WarpGrep needs a Morph API key)"
+anchor = "semble found the right file in its top 10 on all 45 queries"
+version_text = "Pixel 0.12.9 ranked it first"
+protocol = "docs/bench/vs-landscape.md#local-retrieval-on-pixel-0129"
+binary_version = "0.12.9"
+commit = "fc9992768c20407a26822aaf9cf305910b1e6422"
+measured = "2026-12-28"
+command = "python3 scripts/bench/bench-vs/bench-retrieval.py <repo> <queries.json> <semble> (three local arms, see docs/bench/vs-landscape.md)"
 live = true
-tracking = "#1770"
