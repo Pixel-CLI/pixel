@@ -1333,18 +1333,14 @@ impl Index<'_> {
         let &[target] = source.assocs_named(owner, name) else {
             return None;
         };
-        // Standalone trait signatures have no symbol in the graph
-        // adapter. Keep the ordinary rules for those and for functions
-        // with an additional guard the caller might not carry.
         let item = self.assoc(pos.file, target);
-        let AssocKind::Fn {
-            receiver,
-            body: true,
-            ..
-        } = item.kind
-        else {
+        let AssocKind::Fn { receiver, body, .. } = item.kind else {
             return None;
         };
+        // Only a trait can require a method without supplying a body.
+        if !body && !matches!(scopes[owner as usize].kind, ScopeKind::Trait { .. }) {
+            return None;
+        }
         if first.is_some_and(|kind| receiver != kind)
             || !cfg::carried_by(&item.cfg, &scopes[owner as usize].cfg)
         {

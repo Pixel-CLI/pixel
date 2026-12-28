@@ -164,7 +164,7 @@ fn load_name(store: &GraphStore, name: &str, walled: bool) -> Result<NameEntry, 
     let mut stmt = store.conn().prepare_cached(
         "SELECT s.file_id, s.id, s.kind, s.start_line, s.trait_impl, s.qualified, f.lang, f.path
            FROM symbols s JOIN files f ON f.id = s.file_id
-          WHERE s.name = ?1
+          WHERE s.name = ?1 AND s.trait_signature = 0
           ORDER BY s.id",
     )?;
     let mut rows = stmt.query(params![name])?;

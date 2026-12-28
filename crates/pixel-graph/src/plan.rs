@@ -311,7 +311,7 @@ fn dead_code(
         "SELECT s.id, s.file_id, s.name, s.qualified, s.kind, s.start_line, f.path \
          FROM symbols s \
          JOIN files f ON s.file_id = f.id \
-         WHERE s.kind IN ('function', 'method') AND s.trait_impl = 0 \
+         WHERE s.kind IN ('function', 'method') AND s.trait_impl = 0 AND s.trait_signature = 0 \
          AND NOT EXISTS (SELECT 1 FROM edges e WHERE e.dst_id = s.id AND e.kind IN ('calls', 'references')) \
          ORDER BY s.id",
     )?;
@@ -1991,6 +1991,7 @@ mod tests {
         std::fs::write(
             dir.path().join("lib.rs"),
             "pub struct X;\n\
+             pub trait Reader { fn read(&self); }\n\
              impl std::fmt::Display for X {\n    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { Ok(()) }\n}\n\
              impl X {\n    pub fn inherent(&self) {}\n}\n",
         )

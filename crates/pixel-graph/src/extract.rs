@@ -39,6 +39,9 @@ pub struct RawSymbol {
     /// A method of a trait implementation (`impl Display for X { fn fmt }`):
     /// called through the trait, so a missing direct caller proves nothing.
     pub trait_impl: bool,
+    /// Required Rust trait method. Only typed dispatch can select this
+    /// declaration, and its implementations must be renamed together.
+    pub trait_signature: bool,
     /// An external Rust module declaration (`mod foo;`): it names the file
     /// that holds the module's code instead of defining code in this one, so
     /// an exact-name probe of `foo` must not promote the declaring file (see
@@ -505,6 +508,7 @@ fn extract_inner(lang: &'static str, path_rel: &str, content: &[u8]) -> Option<F
             end_line,
             sig: path_rel.to_string(),
             trait_impl: false,
+            trait_signature: false,
             module_decl: false,
             sig_is_definition: false,
         });
@@ -653,6 +657,7 @@ impl<'a> Walker<'a> {
         }
         self.symbols.push(RawSymbol {
             trait_impl: self.in_trait_impl && kind == SymbolKind::Method,
+            trait_signature: node.kind() == "function_signature_item",
             module_decl,
             sig: self.sig(node),
             sig_is_definition: false,
@@ -1417,6 +1422,19 @@ fn walk_rust(w: &mut Walker, node: Node, depth: usize) {
     let mut pushed = false;
     let outer_trait_impl = w.in_trait_impl;
     match node.kind() {
+        // Rust Reference, "Associated items". The same grammar node
+        // inside an extern block declares a foreign function.
+        "function_signature_item"
+            if node
+                .parent()
+                .and_then(|n| n.parent())
+                .is_some_and(|owner| owner.kind() == "trait_item") =>
+        {
+            if let Some(name) = field_text(w, node, "name") {
+                let qualified = w.qualify(&name, "::");
+                w.push_symbol(name, qualified, SymbolKind::Method, node);
+            }
+        }
         "function_item" => {
             if let Some(name) = field_text(w, node, "name") {
                 let (kind, q) = if w.stack.is_empty() {
@@ -3411,6 +3429,7 @@ mod tests {
             end_line,
             sig: String::new(),
             trait_impl: false,
+            trait_signature: false,
             module_decl: false,
             sig_is_definition: false,
         }

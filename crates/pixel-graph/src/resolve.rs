@@ -337,8 +337,10 @@ impl ResolveIndex {
         let mut containers = HashSet::default();
         let mut carried: HashSet<String> = HashSet::default();
         {
+            // As in batch::load_name, a bare name cannot establish a
+            // trait bound. Only the typed adapter sees required methods.
             let mut stmt = conn.prepare(
-                "SELECT name, file_id, id, kind, start_line, trait_impl, qualified FROM symbols",
+                "SELECT name, file_id, id, kind, start_line, trait_impl, qualified FROM symbols WHERE trait_signature = 0",
             )?;
             let rows = stmt.query_map([], |r| {
                 Ok((

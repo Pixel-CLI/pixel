@@ -805,6 +805,22 @@ impl GraphStore {
         Ok(())
     }
 
+    pub(crate) fn mark_trait_signature(&self, id: i64) -> Result<()> {
+        self.conn.exec_cached(
+            "UPDATE symbols SET trait_signature = 1 WHERE id = ?1",
+            params![id],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn is_trait_signature(&self, id: i64) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT trait_signature FROM symbols WHERE id = ?1",
+            params![id],
+            |r| r.get(0),
+        )?)
+    }
+
     /// Record that `symbol_id` is an external module declaration (`mod foo;`):
     /// it names another file rather than defining code in this one, so
     /// `targets::symbol_hits` must not grant its file the exact-name bonus.
@@ -2049,6 +2065,7 @@ CREATE TABLE IF NOT EXISTS symbols (
   end_line INTEGER NOT NULL,
   sig TEXT NOT NULL DEFAULT '',
   trait_impl INTEGER NOT NULL DEFAULT 0,
+  trait_signature INTEGER NOT NULL DEFAULT 0,
   module_decl INTEGER NOT NULL DEFAULT 0,
   sig_is_definition INTEGER NOT NULL DEFAULT 0,
   -- Unresolved calls the symbol makes to names no symbol carries: counted
@@ -2290,6 +2307,12 @@ fn migrate(conn: &Connection) -> Result<()> {
             [],
         )?;
     }
+    if !has_column("symbols", "trait_signature")? {
+        conn.execute(
+            "ALTER TABLE symbols ADD COLUMN trait_signature INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
     if !has_column("symbols", "unnamed_calls")? {
         conn.execute(
             "ALTER TABLE symbols ADD COLUMN unnamed_calls INTEGER NOT NULL DEFAULT 0",
@@ -2526,6 +2549,7 @@ mod tests {
             .unwrap();
         }
         let store = GraphStore::open(&path).unwrap();
+        assert!(!store.is_trait_signature(1).unwrap());
         let flag = |id: i64| -> i64 {
             store
                 .conn()

@@ -1672,14 +1672,13 @@ fn a_default_method_uses_its_own_trait_bound_at_the_first_receiver_step() {
 }
 
 #[test]
-fn a_default_method_requires_a_stable_first_step_and_an_indexed_body() {
-    // A blanket by-value method can win before the borrow. A trait
-    // signature alone has no corresponding symbol in the graph adapter.
+fn a_default_method_requires_a_stable_first_step_and_matching_guards() {
+    // A blanket by-value method can win before the borrow.
     for items in [
         "fn read(&self) {} fn run(self) where Self: Sized { self.read(); }",
         "fn read(&self) {} fn run(&mut self) { self.read(); }",
         "#[cfg(test)] fn read(&self) {} fn run(&self) { self.read(); }",
-        "fn read(&self); fn run(&self) { self.read(); }",
+        "#[cfg(test)] fn read(&self); fn run(&self) { self.read(); }",
         "#[rewrite] fn read(&self) {} fn run(&self) { self.read(); }",
         "extra!(); fn read(&self) {} fn run(&self) { self.read(); }",
     ] {
