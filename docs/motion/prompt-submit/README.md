@@ -17,6 +17,24 @@ high-quality intermediate, and the WebP encoding is lossless from those
 generated frames. This is not a lossless re-encode of the original recording
 and makes no token-saving or benchmark claim.
 
+## Why the timing was retired
+
+On 2026-12-28 we removed the elapsed times from the README and claims
+registry. This was one recorded pair. Its first frame identifies Codex
+0.162.1, GPT-5.6-Terra (medium, fast) and `requests-3`. The matching
+[question record](../../../eval/brief-gate/prompts-multirepo.jsonl)
+(`mr-013`) pins Requests at `611c6162cbc4ac2020a2f91c7cfa4f3abf9bbb60`.
+
+> give me the lay of the land here, what are the main modules and how do they fit together
+
+The cropped recording cannot verify the checked-out revision or Pixel
+binary. The question record supplies a replay target, but the original
+session configuration and uncropped traces are unavailable here.
+No new timed trial was run. The available Codex CLI (0.179.0) offered
+no dollar limit for the replay. The visible clocks apply only to this clip.
+
+## Rebuild the animation
+
 From the repository root, pass the original recording path and a local MP4
 destination, then extract the cropped 800×1000 frames and encode the README
 asset:
