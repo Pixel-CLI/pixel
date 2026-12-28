@@ -1,1 +1,0 @@
-**plan:** `pixel plan --coverage-lcov hits.info` ranks refactoring candidates using measured line coverage, structural complexity and recent file history. Unmeasured functions remain distinct from zero coverage.

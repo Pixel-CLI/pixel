@@ -1,1 +1,0 @@
-**graph:** `pixel what-changed --tests` reports when unvisited callers remain beyond three hops. `pixel review-gate` skips the missing-test suggestion for that symbol and still checks unrelated changes.
