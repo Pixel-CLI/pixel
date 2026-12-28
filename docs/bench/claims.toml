@@ -111,15 +111,14 @@ live = true
 [[claim]]
 id = "benchmarks-opus-hook-trial"
 doc = "website/content/benchmarks.md"
-anchor = "| Duration | 42.9 s | 47.6 s | +11% |"
-version_text = "the `v0.5.0` worktree tag"
+anchor = "| Wall time | 36.47 s | 31.33 s |"
+version_text = "One arm received Pixel 0.12.9 hooks."
 protocol = "docs/bench/opus-install-hook-trial.md"
-binary_version = "0.5.0"
-commit = ""
-measured = "2026-09"
-command = "REF=v0.5.0 EFFORT=medium docs/motion/scripts/record-demo.sh <out-dir> 11 claude-opus-5-5"
+binary_version = "0.12.9"
+commit = "fc9992768c20407a26822aaf9cf305910b1e6422"
+measured = "2026-12-28"
+command = "claude -p --model claude-opus-5-5 --effort medium --tools Read,Grep,Glob (11 pairs with the settings and stdin in docs/bench/opus-install-hook-trial.md#replay)"
 live = true
-tracking = "#1770"
 
 [[claim]]
 id = "benchmarks-nl-search-semble"

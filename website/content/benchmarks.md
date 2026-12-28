@@ -5,7 +5,7 @@ description: "Every number on the home page, with its method, its sample size an
 
 <!-- Figures come from docs/bench/; every section links its source. crates/pixel/tests/cli/docs_drift.rs reads this page, so every `pixel <command>` quoted here must exist. -->
 
-Figures below link to their available evidence and protocols. The Opus trial's raw runs are not archived; its known setup and limits are stated alongside the result. Losses sit next to wins.
+Figures below link to their available evidence and protocols. The Opus trial includes a sanitized receipt for each session. Losses sit next to wins.
 
 <!-- Each command in this box was run on a fresh clone of a third-party repository (psf/requests) before it was written here: `pixel audit` and `pixel list-signatures` at requests 611c616 with pixel 0.12.9 (re-run 2026-12-28), the others with pixel 0.5.0. Re-run them when an output or a prerequisite changes. -->
 <aside class="measure" aria-labelledby="measure-it-on-your-own-code">
@@ -98,26 +98,21 @@ Pixel found more caller files in four cases and tied on the other 25. GitNexus r
 
 ## On whole agent tasks
 
-An Opus 5.5 medium-effort trial compared 11 runs without Pixel with 11 runs
-using Pixel install hooks on the same low-research scoping task:
+On 2026-12-28 Claude Code 2.1.358 ran one read-only scoping question with
+Opus 5.5 at medium effort, 11 times per arm. Both arms had a prepared
+index and only Read, Grep and Glob. One arm received Pixel 0.12.9 hooks.
 
-| Metric | Without Pixel | With Pixel hooks | Change |
-| --- | ---: | ---: | ---: |
-| Duration | 42.9 s | 47.6 s | +11% |
-| Tokens read | 11,945 | 13,350 | +12% |
-| Provider-reported API cost | $0.283 | $0.372 | +31% |
-| Pixel calls per run | 0 | 0–4 observed | — |
+| Median | Without hooks | With hooks |
+| --- | ---: | ---: |
+| Wall time | 36.47 s | 31.33 s |
+| Tool calls | 11 | 8 |
+| Reported API cost | $0.280 | $0.268 |
 
-No speed gain on this task; the hooks arm was slower and had more read volume
-and higher provider-reported cost. Pixel calls ranged from zero to four per
-hooked run; that range is not a median. This single low-research task does not
-establish a general slowdown, speedup, token or cost result. The raw runs are
-held outside the repository and are not archived, so their date, exact model
-and Pixel versions, sample size and cost, the per-run distributions, the
-exact CLI/harness versions beyond the `v0.5.0` worktree tag, and the
-token-counting method cannot be independently checked. The reported API cost
-is not invoice-verified, and the token count is not necessarily billed-token
-usage. [Known setup and provenance limits](https://github.com/Pixel-CLI/pixel/blob/main/docs/bench/opus-install-hook-trial.md) and the [available protocol note](https://github.com/Pixel-CLI/pixel/blob/main/docs/motion/README.md#the-agent-demo)
+The hooked arm made fewer calls at the median. Wall times overlap and caches
+may carry over between sessions. We checked brief delivery, without scoring
+answer quality or verifying invoices. This trial cannot predict savings on
+other tasks. The older recording allowed shell commands and used different
+hooks. [Protocol, per-run usage and historical result](https://github.com/Pixel-CLI/pixel/blob/main/docs/bench/opus-install-hook-trial.md)
 
 Read volume, estimated tokens, elapsed duration and provider-reported cost are different quantities. Adoption rates of the prompt-submit brief and the `pixel` skill are not quantified here; inspect `pixel action-log` (a [command plugin](../docs/#command-plugins)) on your own sessions.
 
