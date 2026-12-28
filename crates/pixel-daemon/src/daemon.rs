@@ -27,9 +27,7 @@ use fs2::FileExt;
 use notify::{PathOp, RecursiveMode, Watcher};
 
 use crate::api::{Request, Response, ServeError, Service, failure_response};
-use crate::wire::{
-    ReadResult, SERIALIZE_FAILURE, encode_line, read_capped_line, write_line_whole, write_response,
-};
+use crate::wire::{ReadResult, SERIALIZE_FAILURE, encode_line, read_capped_line, write_line_whole};
 
 mod readers;
 
@@ -109,6 +107,8 @@ const IGNORED_DIRS: &[&str] = &[
 /// under 1 KiB.
 const MAX_REQUEST_LINE: usize = 64 * 1024;
 const CONNECTION_DEADLINE: Duration = Duration::from_secs(5);
+/// Sending a reply gets its own budget after the operation has finished.
+const REPLY_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Maximum number of requests served on a single connection before it is
 /// closed. Prevents a single long-lived client from monopolizing the
 /// writer's queue indefinitely.
@@ -1887,7 +1887,38 @@ fn flush_pending(
     *first_pending_at = None;
 }
 
+/// A short write or interruption must not restart the timeout. Let
+/// `write_all` retry with only the time left for this frame.
+struct ReplyWriter<'a> {
+    stream: &'a UnixStream,
+    deadline: Instant,
+}
+
+impl Write for ReplyWriter<'_> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let remaining = self.deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
+        self.stream.set_write_timeout(Some(remaining))?;
+        self.stream.write(bytes)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.stream.flush()
+    }
+}
+
 fn handle_conn(service: &mut dyn Corpus, stream: UnixStream, shutdown: &mut bool) {
+    handle_conn_with_reply_timeout(service, stream, shutdown, REPLY_WRITE_TIMEOUT);
+}
+
+fn handle_conn_with_reply_timeout(
+    service: &mut dyn Corpus,
+    stream: UnixStream,
+    shutdown: &mut bool,
+    reply_timeout: Duration,
+) {
     // On macOS/BSD a socket accepted from a non-blocking listener inherits
     // `O_NONBLOCK`. The listener blocks now, but the reset keeps the reads
     // below independent of how the stream was accepted: a non-blocking one
@@ -1902,18 +1933,27 @@ fn handle_conn(service: &mut dyn Corpus, stream: UnixStream, shutdown: &mut bool
         Ok(s) => s,
         Err(_) => return,
     });
-    let mut writer = stream;
     let mut line: Vec<u8> = Vec::with_capacity(1024);
-    // One frame buffer for the life of the connection: the response is
-    // serialized into it and leaves in a single write.
     let mut frame: Vec<u8> = Vec::with_capacity(1024);
+    let mut send = |response: &Response| {
+        let bytes = if encode_line(&mut frame, response).is_ok() {
+            frame.as_slice()
+        } else {
+            SERIALIZE_FAILURE
+        };
+        let mut writer = ReplyWriter {
+            stream: &stream,
+            deadline: Instant::now() + reply_timeout,
+        };
+        write_line_whole(&mut writer, bytes)
+    };
     let mut request_count: u32 = 0;
     let deadline = Instant::now() + CONNECTION_DEADLINE;
     loop {
         // Cap requests per connection to prevent starvation.
         if request_count >= MAX_REQUESTS_PER_CONN {
             let resp = failure_response("error", "request limit exceeded");
-            let _ = write_response(&mut writer, &mut frame, &resp);
+            let _ = send(&resp);
             break;
         }
         line.clear();
@@ -1924,7 +1964,7 @@ fn handle_conn(service: &mut dyn Corpus, stream: UnixStream, shutdown: &mut bool
             ReadResult::Eof => break,
             ReadResult::TooLong => {
                 let resp = failure_response("error", "request line too long");
-                let _ = write_response(&mut writer, &mut frame, &resp);
+                let _ = send(&resp);
                 break;
             }
             ReadResult::TimedOut | ReadResult::Err => {
@@ -1934,7 +1974,9 @@ fn handle_conn(service: &mut dyn Corpus, stream: UnixStream, shutdown: &mut bool
         request_count += 1;
         let Ok(text) = std::str::from_utf8(&line) else {
             let resp = failure_response("error", "request is not valid UTF-8");
-            let _ = write_response(&mut writer, &mut frame, &resp);
+            if send(&resp).is_err() {
+                break;
+            }
             continue;
         };
         let trimmed = text.trim();
@@ -1952,15 +1994,7 @@ fn handle_conn(service: &mut dyn Corpus, stream: UnixStream, shutdown: &mut bool
                 false,
             ),
         };
-        // A serialization failure (never seen for a `Value`-typed envelope)
-        // still answers with an envelope; a write failure ends the
-        // connection either way.
-        let written = if encode_line(&mut frame, &resp).is_ok() {
-            write_line_whole(&mut writer, &frame).is_ok()
-        } else {
-            write_line_whole(&mut writer, SERIALIZE_FAILURE).is_ok()
-        };
-        if !written {
+        if send(&resp).is_err() {
             break;
         }
         if is_shutdown {
@@ -2089,7 +2123,7 @@ mod tests {
     /// send buffer (8 KiB on macOS), so a short write is observable.
     struct BulkyCorpus(PathBuf);
 
-    const BULKY_PAYLOAD: usize = 262_144; // 256 KiB
+    const BULKY_PAYLOAD: usize = 2_097_152; // 2 MiB, larger than the default socket buffers.
 
     impl Corpus for BulkyCorpus {
         fn root(&self) -> &Path {
@@ -2102,6 +2136,81 @@ mod tests {
             )
         }
         fn apply_change(&mut self, _abs: &Path, _removed: bool) {}
+    }
+
+    #[test]
+    fn reply_writer_should_refuse_a_retry_after_the_frame_deadline() {
+        let (server, mut client) = UnixStream::pair().unwrap();
+        let mut writer = ReplyWriter {
+            stream: &server,
+            deadline: Instant::now() + REPLY_WRITE_TIMEOUT,
+        };
+        writer.write_all(b"prefix").unwrap();
+        // Even a writable socket must stop once the frame runs out of time.
+        writer.deadline = Instant::now();
+        let error = writer.write_all(b"tail").unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        server.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut sent = String::new();
+        BufReader::new(&mut client).read_line(&mut sent).unwrap();
+        assert_eq!(sent, "prefix");
+    }
+
+    #[test]
+    fn handle_conn_should_release_a_stalled_reply_before_the_peer_reads() {
+        use std::io::Read;
+
+        let (server, mut client) = UnixStream::pair().unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        writeln!(client, "{}", serde_json::to_string(&Request::Ping).unwrap()).unwrap();
+        client.shutdown(std::net::Shutdown::Write).unwrap();
+
+        let (done, finished) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let mut corpus = BulkyCorpus(PathBuf::from("/repo"));
+            handle_conn_with_reply_timeout(
+                &mut corpus,
+                server,
+                &mut false,
+                Duration::from_millis(100),
+            );
+            done.send(()).unwrap();
+        });
+
+        // Keep the read half open but idle. Reading before the worker exits
+        // would unblock the very write whose timeout this test must prove.
+        let result = finished.recv_timeout(Duration::from_secs(3));
+        if result.is_err() {
+            drop(client);
+            worker.join().unwrap();
+            panic!("a stalled peer kept its connection thread: {result:?}");
+        }
+        worker.join().unwrap();
+        let mut partial = Vec::new();
+        client.read_to_end(&mut partial).unwrap();
+        assert!(partial.starts_with(b"{"), "the reply must have started");
+        assert!(
+            !partial.contains(&b'\n'),
+            "the peer never drained the full frame"
+        );
+    }
+
+    #[test]
+    fn handle_conn_should_stop_after_a_failed_invalid_utf8_reply() {
+        let (server, mut client) = UnixStream::pair().unwrap();
+        client.write_all(b"\xff\n{\"op\":\"ping\"}\n").unwrap();
+        // Both lines are queued, but the error reply cannot be delivered.
+        drop(client);
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let mut corpus = LogCorpus(Arc::clone(&calls));
+        handle_conn(&mut corpus, server, &mut false);
+        assert_eq!(
+            *calls.lock().unwrap(),
+            Vec::<String>::new(),
+            "a failed error reply must stop dispatch before the queued ping"
+        );
     }
 
     #[test]

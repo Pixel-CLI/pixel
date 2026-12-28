@@ -3,6 +3,7 @@
 
 //! Upgrade control never touches unrelated daemons and never waits indefinitely.
 
+use crate::support::accept_within;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
@@ -99,30 +100,6 @@ impl Fixture {
             std::thread::sleep(Duration::from_millis(10));
         }
         (child.wait_with_output().unwrap(), timed_out)
-    }
-}
-
-/// Accept one client or panic after `deadline`: a blocking `accept()` on a
-/// fake daemon that the upgrade never contacts would hang the test thread
-/// (and the mutation gate) forever instead of failing it.
-fn accept_within(listener: &UnixListener, deadline: Duration) -> std::os::unix::net::UnixStream {
-    listener.set_nonblocking(true).unwrap();
-    let start = Instant::now();
-    loop {
-        match listener.accept() {
-            Ok((stream, _)) => {
-                stream.set_nonblocking(false).unwrap();
-                return stream;
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                assert!(
-                    start.elapsed() < deadline,
-                    "no client connected to the fake daemon within {deadline:?}"
-                );
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            Err(e) => panic!("accept: {e}"),
-        }
     }
 }
 

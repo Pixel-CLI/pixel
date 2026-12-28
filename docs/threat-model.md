@@ -95,7 +95,8 @@ Anyone sharing stdout should first review the aggregates for sensitive patterns.
 
 One NDJSON `Op` per line in, one `Envelope` out (ARCHITECTURE.md, "Daemon and
 wire contract"). In `crates/pixel-daemon/src/daemon.rs`: `MAX_REQUEST_LINE`
-(64 KiB), `CONNECTION_DEADLINE` (5 s per connection), a 1 s read timeout,
+(64 KiB), `CONNECTION_DEADLINE` (5 s for reading requests on a connection),
+a 1 s read timeout, `REPLY_WRITE_TIMEOUT` (5 s per encoded reply),
 `MAX_REQUESTS_PER_CONN` (64), `IDLE_TIMEOUT` (30 min). The socket file is
 set to 0600 after `bind`; on Linux the fallback directory is set to 0700.
 `PROTOCOL_VERSION` (`pixel_daemon::api`, 18) is compared by the CLI's
@@ -662,9 +663,10 @@ boundary it crosses.
   connection threads.
 - **Mitigation**: `MAX_REQUEST_LINE`, `CONNECTION_DEADLINE`, the read
   timeout and `MAX_REQUESTS_PER_CONN` bound what one connection can send;
-  a slow client holds only its own connection thread, and
-  `MAX_CONN_THREADS` (32) bounds those, further connections waiting in the
-  listener's backlog;
+  `REPLY_WRITE_TIMEOUT` bounds stalled writes, including error replies.
+  A write failure releases the connection thread and discards queued input.
+  `MAX_CONN_THREADS` (32) bounds these threads. Further connections wait in
+  the listener's backlog.
   `WatchIngress` coalesces filesystem notifications by path, caps both its
   path map and the loop's debounce buffer at `MAX_WATCHER_PATHS` (4,096), and
   reduces the loop wake queue to one marker. Overflow triggers an authoritative
@@ -673,11 +675,9 @@ boundary it crosses.
   `IDLE_TIMEOUT` ends an unused daemon; the CLI falls back to in-process
   execution when the daemon does not answer.
 - **Status**: Partial.
-- **Residual**: there is no write timeout on replies, and long ops (a sync of
-  several 120 s git calls) block every other client of that root. The shared
-  writer-job queue is still unbounded; this watcher change caps only the
-  ingress and debounce path buffers. Only a same-user client can reach the
-  daemon socket (T1).
+- **Residual**: the reply timeout excludes operation execution. Long ops
+  (a sync of several 120 s git calls) can still delay other work queued on
+  the writer. Only a same-user client can reach the daemon socket (T1).
 
 ### T4. Version skew between CLI and daemon (T, B4)
 
