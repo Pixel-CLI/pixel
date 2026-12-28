@@ -1991,3 +1991,52 @@ pub fn run() { work(); app::foreign(); }";
     files[3].1 = "#[path = \"../../driver.rs\"] mod alternate;";
     assert!(calls(&files).iter().all(|e| e.2.is_none()));
 }
+
+#[test]
+fn loose_caller_hints_never_depend_on_a_truncated_list_of_entries() {
+    use super::super::modules::MAX_BARE_ENTRIES;
+    use mvp_model::{CallEvidence, CallHint};
+
+    let check = |count: usize| {
+        let mut files = Vec::new();
+        let mut symbols = Vec::new();
+        let mut edges = Vec::new();
+        let mut add = |path: &str, src: &str| {
+            let rows = rows(path, Lang::Rust, src.as_bytes());
+            files.push((path.to_owned(), rows.facts));
+            symbols.extend(rows.symbols);
+            edges.extend(rows.edges);
+        };
+        // One valid tree plus independent roots. An unrelated macro prevents
+        // the strict resolver from proving this layout.
+        add("lib.rs", "mod worker; mod service;");
+        add("worker.rs", "pub fn run() { crate::service::launch(); }");
+        add("service.rs", "pub fn launch() {}");
+        add("other.rs", "generate!();");
+        for i in 1..count {
+            add(&format!("pkg{i}/main.rs"), "mod api;");
+            add(&format!("pkg{i}/api.rs"), "");
+        }
+        let world = World {
+            files: &files,
+            symbols: &symbols,
+            edges: &edges,
+            unread: &[],
+        };
+        let mut hints = Vec::new();
+        let strict = Rust.resolve(&world);
+        assert_eq!(Rust.resolve_with_hints(&world, &mut hints), strict);
+        assert!(strict.iter().all(Option::is_none));
+        hints
+    };
+    assert_eq!(
+        check(MAX_BARE_ENTRIES),
+        [CallHint {
+            src: "worker.rs#run#function".into(),
+            dst: "service.rs#launch#function".into(),
+            line: 1,
+            evidence: CallEvidence::CrateRoot("lib.rs".into()),
+        }]
+    );
+    assert!(check(MAX_BARE_ENTRIES + 1).is_empty());
+}

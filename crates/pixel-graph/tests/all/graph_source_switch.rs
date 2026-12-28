@@ -3336,3 +3336,73 @@ impl Flush for Offline { fn flush(&self) {} }
     );
     check("Batch::commit", &[]);
 }
+
+#[test]
+fn loose_workspace_calls_keep_their_entry_witness_out_of_rename() {
+    // An unrelated path override prevents proving which file is the root.
+    // The explicit module tree still explains why this caller may reach launch.
+    const LIB: &str = "mod worker; mod service;\n#[path = \"other.rs\"] mod extra;";
+    let (_dir, root, db) = built(RustSource::Mvp);
+    let lib = "src/lib.rs";
+    let main = "src/main.rs";
+    let caller = "src/worker.rs";
+    let dest = "src/service.rs";
+    fs::write(root.join("Cargo.toml"), "[workspace]\n").unwrap();
+    fs::write(root.join(lib), LIB).unwrap();
+    fs::write(root.join(main), "fn main() {}").unwrap();
+    fs::write(root.join("src/other.rs"), "").unwrap();
+    fs::write(
+        root.join(caller),
+        "use crate::service::launch;\npub fn start() { launch(); }",
+    )
+    .unwrap();
+    fs::write(root.join(dest), "pub fn launch() {}").unwrap();
+    crate::mvp_adapter::git(&root, &["add", "src", "Cargo.toml"]);
+    build_graph_from(&root, &db, RustSource::Mvp).unwrap();
+    let check = |expected: bool| {
+        let store = GraphStore::open(&db).unwrap();
+        let symbol = store
+            .symbol_by_id(id(&store, dest, "launch"))
+            .unwrap()
+            .unwrap();
+        let start = id(&store, caller, "start");
+        let callers =
+            pixel_graph::mvp_adapter::rust_via::indirect_callers(&root, &store, &symbol).unwrap();
+        assert_eq!(callers.len(), usize::from(expected));
+        if expected {
+            let (edge, label) = &callers[0];
+            assert_eq!(label, "crate root src/lib.rs");
+            assert_eq!(
+                (edge.src_id, edge.dst_id, edge.site_line),
+                (start, symbol.id, 2)
+            );
+            assert_eq!(
+                (edge.kind, edge.tier, edge.site_byte),
+                (EdgeKind::Calls, Tier::Probable, None)
+            );
+        }
+        assert!(
+            store
+                .edges_to(symbol.id, Some(EdgeKind::Calls))
+                .unwrap()
+                .is_empty()
+        );
+        let plan = pixel_graph::rename::plan(&store, &root, &symbol, "perform").unwrap();
+        assert!(!plan.files.contains_key(caller));
+    };
+    check(true);
+    // The witness changed, even though neither endpoint did.
+    fs::write(root.join(lib), "mod service;").unwrap();
+    check(false);
+    update_file(&root, &db, lib).unwrap();
+    check(false);
+    fs::write(root.join(lib), LIB).unwrap();
+    update_file(&root, &db, lib).unwrap();
+    check(true);
+    fs::write(root.join(main), "mod worker; fn main() {}").unwrap();
+    update_file(&root, &db, main).unwrap();
+    check(false);
+    fs::write(root.join(main), "fn main() {}").unwrap();
+    update_file(&root, &db, main).unwrap();
+    check(true);
+}

@@ -85,6 +85,9 @@ pub struct Module {
 
 #[derive(Debug, Default)]
 pub struct Tree {
+    /// Conventional entry points worth trying for hints alone when
+    /// bare_entries cannot prove the module layout.
+    pub possible_entries: Vec<usize>,
     pub crates: Vec<Crate>,
     pub modules: Vec<Module>,
     /// The modules a file's module scope is, one per target reaching it.
@@ -291,6 +294,7 @@ struct Builder<'f, 'w> {
 pub fn build(
     files: &[SourceFile<'_>],
     manifests: &[(&str, Manifest)],
+    possible: &[usize],
     dependencies: impl Fn(usize, &mut dyn FnMut(DependencyRef<'_>)),
 ) -> Tree {
     let dirs: HashMap<&str, usize> = manifests
@@ -352,19 +356,27 @@ pub fn build(
     // A virtual workspace supplies no target for its loose source files.
     // Keep the conservative path and macro checks across the whole tree:
     // even a Cargo member could include a loose file under a different parent.
-    let entries = if builder.package_of.contains(&None) {
-        bare_entries(files, &builder.package_of)
+    let mut entries = Vec::new();
+    if possible.is_empty() && builder.package_of.contains(&None) {
+        entries = bare_entries(files, &builder.package_of);
+        if entries.is_empty() {
+            builder.tree.possible_entries = possible_entries(files, &builder.package_of);
+        }
+    }
+    let entries = if possible.is_empty() {
+        entries.as_slice()
     } else {
-        Vec::new()
+        possible
     };
-    for &file in &entries {
+    for &file in entries {
         // Never let an entry inherit a Cargo package's library or dependencies.
         builder.target(manifests.len() + file, Target::Bin, file);
     }
     for index in 0..files.len() {
         // A leaf may also compile alone. Keep its file-local interpretation
         // so a caller cannot silently acquire a parent from another entry.
-        if (!entries.is_empty()
+        if (possible.is_empty()
+            && !entries.is_empty()
             && builder.package_of[index].is_none()
             && entries.binary_search(&index).is_err())
             || !builder.tree.at.contains_key(&(index, 0))
@@ -380,6 +392,33 @@ pub fn build(
 
 /// Limit how many times a shared subtree can be walked without target metadata.
 pub(super) const MAX_BARE_ENTRIES: usize = 32;
+
+/// Rust Reference, "Crates and source files". Even without a package,
+/// a lib.rs or main.rs may anchor explicit file modules. Retain all
+/// such roots or none so the cap cannot hide a competing entry.
+fn possible_entries(files: &[SourceFile<'_>], packages: &[Option<usize>]) -> Vec<usize> {
+    let mut entries = Vec::new();
+    for (i, file) in files.iter().enumerate() {
+        if packages[i].is_none()
+            && matches!(file.path.rsplit('/').next(), Some("lib.rs" | "main.rs"))
+            && file.facts.items.iter().any(|item| {
+                matches!(
+                    item.kind,
+                    ItemKind::Module {
+                        body: None,
+                        path: ModPath::Layout
+                    }
+                )
+            })
+        {
+            if entries.len() == MAX_BARE_ENTRIES {
+                return Vec::new();
+            }
+            entries.push(i);
+        }
+    }
+    entries
+}
 
 /// Rust Reference, "Module source filenames". With no target metadata
 /// a file declaring `mod child;` can itself be the root or be reached

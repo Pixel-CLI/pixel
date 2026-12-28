@@ -220,10 +220,63 @@ pub fn resolve(
             {
                 out.extend(found);
             }
+            if !index.tree.possible_entries.is_empty()
+                && let Ok(found) =
+                    std::panic::catch_unwind(AssertUnwindSafe(|| layout_hints(index, &proven, out)))
+            {
+                out.extend(found);
+            }
         }
         proven
     }))
     .unwrap_or_else(|_| vec![None; world.edges.len()])
+}
+
+/// A virtual workspace can contain files outside every package. A path
+/// override or macro leaves those without a proven parent. Reuse the
+/// ordinary resolver with one proposed layout after all direct decisions
+/// are fixed. Require a single entry witness and preserve prior hints.
+fn layout_hints(
+    index: Index<'_>,
+    proven: &[Option<usize>],
+    prior: &[mvp_model::CallHint],
+) -> Vec<mvp_model::CallHint> {
+    let Index {
+        world, files, tree, ..
+    } = index;
+    let roots = tree.possible_entries;
+    let layout = Index::from_files(world, files, &roots);
+    let known: HashSet<_> = prior.iter().map(|h| (&h.src, h.line, &h.dst)).collect();
+    world
+        .edges
+        .iter()
+        .zip(proven)
+        .filter_map(|(edge, answer)| {
+            if answer.is_some() || edge.kind != EdgeKind::Call {
+                return None;
+            }
+            let src = *layout.symbols.get(edge.src.as_str())?;
+            let file = *layout.by_path.get(world.symbols[src].file.as_str())?;
+            let module = layout.sole_instance(file, 0)?;
+            let krate = layout.tree.modules[module].krate?;
+            let root = layout.tree.modules[layout.tree.crates[krate].root].file;
+            if roots.binary_search(&root).is_err() {
+                return None;
+            }
+            let target = &world.symbols[layout.decide(edge)?];
+            if !matches!(target.kind, SymbolKind::Function | SymbolKind::Method)
+                || known.contains(&(&edge.src, edge.line, &target.uid))
+            {
+                return None;
+            }
+            Some(mvp_model::CallHint {
+                src: edge.src.clone(),
+                dst: target.uid.clone(),
+                line: edge.line,
+                evidence: mvp_model::CallEvidence::CrateRoot(layout.files[root].path.to_owned()),
+            })
+        })
+        .collect()
 }
 
 /// Rust Reference, "Modules". A source file may be the root of one crate
@@ -567,7 +620,7 @@ pub enum TraitOf {
     Other,
 }
 
-/// Everything resolution reads, built once per generation.
+/// Everything resolution reads for one module layout.
 pub struct Index<'w> {
     pub world: &'w World<'w>,
     pub files: Vec<SourceFile<'w>>,
@@ -731,20 +784,31 @@ impl Pick {
 
 impl<'w> Index<'w> {
     pub fn build(world: &'w World<'w>) -> Index<'w> {
-        let mut files = Vec::new();
+        let files = world
+            .files
+            .iter()
+            .filter(|(path, _)| path.ends_with(".rs"))
+            .map(|(path, facts)| SourceFile::new(path, Facts::decode(facts)))
+            .collect();
+        Self::from_files(world, files, &[])
+    }
+
+    fn from_files(
+        world: &'w World<'w>,
+        files: Vec<SourceFile<'w>>,
+        possible: &[usize],
+    ) -> Index<'w> {
         let mut manifests = Vec::new();
         let mut declared = Vec::new();
         for (path, facts) in world.files {
             if super::manifest::is_manifest(path) {
                 manifests.push((path.as_str(), Manifest::decode_package(facts)));
                 declared.push(facts.as_str());
-            } else if path.ends_with(".rs") {
-                files.push(SourceFile::new(path, Facts::decode(facts)));
             }
         }
         // A package's dependencies are read as they are wired, one
         // package at a time: a workspace may declare many.
-        let tree = modules::build(&files, &manifests, |m, each| {
+        let tree = modules::build(&files, &manifests, possible, |m, each| {
             Manifest::each_dependency(declared[m], each)
         });
         let mut index = Index {

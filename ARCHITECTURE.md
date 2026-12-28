@@ -1052,6 +1052,13 @@ envelope talks to the daemon socket directly.
   binding the local. An unbound unit struct name can also identify one
   implementation of a trait method. Earlier explanations take priority.
   Only incoming caller queries use these hints.
+  Rust rule 32 and graph extractor 84 also cover files outside Cargo
+  packages in an indexed workspace. When macros, path overrides or too
+  many possible entries prevent a proven module layout, the same Rust
+  resolver can try explicit file modules from up to 32 conventional
+  `lib.rs` and `main.rs` roots. A caller reached from one such root can
+  appear as probable via that file. More than 32 roots suppress this
+  pass. These hints never supply direct edges or rename edits.
   The graph still uses its fallback when there is no `Cargo.toml` at
   the root, the root is not the top level of a Git worktree, or Git
   tracks `.pixel/`. It keeps this resolver's Rust edges
