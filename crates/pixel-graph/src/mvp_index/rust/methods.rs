@@ -1144,15 +1144,16 @@ impl Index<'_> {
         }
     }
 
-    /// `x.name()` with `x` of type `ty`, or of a pointer to it; `value` when
-    /// `x` is known to be a `ty` itself, not a reference to one.
+    /// `x.name()` with `x` of type `ty` or a pointer to it. When syntax
+    /// establishes the receiver shape, only its own probe order applies
+    /// ([Rust Reference](https://doc.rust-lang.org/reference/expressions/method-call-expr.html)).
     fn method_on(
         &self,
         pos: Pos,
         ty: (usize, u32),
         name: &str,
         pointer: bool,
-        value: bool,
+        receiver: &Receiver,
         args: &Args,
     ) -> Res {
         if self.unprobed(pos, ty)
@@ -1173,10 +1174,12 @@ impl Index<'_> {
         if pointer && found.traits.iter().any(|(_, _, foreign, _)| *foreign) {
             return Res::Unknown;
         }
-        let receivers: &[&[Step]] = if value && !pointer {
-            &[FROM_VALUE]
-        } else {
-            &[FROM_VALUE, FROM_REF, FROM_MUT]
+        let receivers: &[&[Step]] = match receiver {
+            Receiver::Ctor { .. } | Receiver::Literal { .. } if !pointer => &[FROM_VALUE],
+            // Trying &T as well can hit an unrelated forwarding impl
+            // before the inherent method that &mut T reaches first.
+            Receiver::MutSelf => &[FROM_MUT],
+            _ => &[FROM_VALUE, FROM_REF, FROM_MUT],
         };
         let mut answer = None;
         for steps in receivers {
@@ -1282,10 +1285,9 @@ impl Index<'_> {
         if self.macro_probe(pos) {
             return Res::Unknown;
         }
-        let value = matches!(receiver, Receiver::Ctor { .. } | Receiver::Literal { .. });
         match self.receiver_type(pos, receiver) {
             Some(Recv::Type { ty, pointer, args }) => {
-                self.method_on(pos, ty, name, pointer, value, &args)
+                self.method_on(pos, ty, name, pointer, receiver, &args)
             }
             Some(Recv::Trait { tr, pointer }) => {
                 if (pointer && self.pointer_has(name)) || self.blanket.contains_key(name) {
@@ -1300,7 +1302,7 @@ impl Index<'_> {
 
     fn receiver_type(&self, pos: Pos, receiver: &Receiver) -> Option<Recv> {
         match receiver {
-            Receiver::SelfValue => match self.self_type(pos, 0) {
+            Receiver::SelfValue | Receiver::MutSelf => match self.self_type(pos, 0) {
                 Res::Found(Def::Item(file, item)) if self.is_trait((file, item)) => {
                     Some(Recv::Trait {
                         tr: (file, item),
@@ -1798,7 +1800,7 @@ impl Index<'_> {
                 Some(ty) => (ty, self.written_args(at(*scope), path)),
                 None => return Some(Res::Unknown),
             },
-            Receiver::SelfValue => match self.self_type(pos, 0) {
+            Receiver::SelfValue | Receiver::MutSelf => match self.self_type(pos, 0) {
                 // `self` in a trait's body is of a generic type.
                 Res::Found(Def::Item(f, i)) if self.is_trait((f, i)) => {
                     return Some(if (f, i) == tr && kept.is_empty() {

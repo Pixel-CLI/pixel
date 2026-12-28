@@ -152,7 +152,7 @@ use crate::mvp_index::codec;
 use crate::mvp_index::lang::{Extraction, Rules, World};
 
 /// Bumped by any change to the grammar or these rules.
-pub const VERSION: u32 = 4;
+pub const VERSION: u32 = 5;
 
 pub struct Rust;
 
@@ -240,6 +240,8 @@ pub enum Form {
 pub enum Receiver {
     /// `self`: the impl's type, or the trait in its own body.
     SelfValue,
+    /// A direct method call on the shorthand receiver `&mut self`.
+    MutSelf,
     /// A local or parameter whose binding states its type.
     Type(TypeRef),
     /// `T::f(…)`, as the receiver or the value of the local's `let`: the
@@ -779,6 +781,7 @@ impl Receiver {
     fn encode(&self) -> String {
         let fields: Vec<String> = match self {
             Receiver::SelfValue => vec!["self".to_owned()],
+            Receiver::MutSelf => vec!["mut_self".to_owned()],
             Receiver::Type(ty) => vec!["type".to_owned(), ty.encode()],
             Receiver::Ctor {
                 scope,
@@ -805,6 +808,7 @@ impl Receiver {
         let field = |i: usize| fields.get(i).map(String::as_str);
         Some(match field(0)? {
             "self" => Receiver::SelfValue,
+            "mut_self" => Receiver::MutSelf,
             "type" => Receiver::Type(TypeRef::decode(field(1)?)?),
             "ctor" => Receiver::Ctor {
                 scope: number(field(1)?)?,
