@@ -94,7 +94,7 @@ ARCHITECTURE, CONTRIBUTING, `docs/manual-setup.md`, the site's `website/content/
 | `pixel repo-map` | Structural repo map: every indexed file with its symbols. |
 | `pixel pack-context` | Budget-fitted context for a symbol uid |
 | `pixel impact` | Blast radius of a symbol (callers upstream / callees downstream); `--no-refresh` bounds a query against an existing fresh graph without index maintenance |
-| `pixel who-calls` | Direct callers or callees of a symbol |
+| `pixel who-calls` | Callers or direct callees of a symbol. The CLI requests the `uses` role `callers_with_via` for incoming calls. On a hybrid Ruby graph it includes probable indirect callers labelled `via` when an exact call on `X.new` reaches a module wrapper containing `super`. The query checks the wrapper against its indexed content hash and sorts and pages both kinds together. The stored graph, rename, and the `callers` role used by briefs retain only direct calls. |
 | `pixel rename` | IDE-style symbol rename: graph-resolved definition, call, reference, and import sites, each verified against a fresh tree-sitter parse before writing; unresolved same-name sites are reported, never guessed. `--dry-run` prints the edit set without touching files |
 | `pixel call-path` | Call path between two symbols; its `successor` field names the `pixel evaluate path` command that asks the same question with a bounded answer |
 | `pixel evaluate` | Bounded predicate evaluation with a witness: does a path exist between two symbols in the indexed call graph, with the snapshot the answer is about, an exhaustive-traversal absence, or a typed reason for not answering |
@@ -614,12 +614,12 @@ anything, so a request that sat behind a long job costs the next one nothing.
 Nothing is interrupted once it runs: the ops are millisecond-scale and bound
 their own work. The daemon does not run brief probes (they run in the calling
 process, `execution_brief/probes.rs`), so there is no daemon-to-probe hand-off.
-`PROTOCOL_VERSION` 17 carries the member: an older daemon ignores it and
-would run every stale request, so the CLI sends it only to a daemon whose ping
-answered 17. An older client talking to this daemon sends no member and
-behaves as before; a client on 17 meeting a daemon on another version
-shuts down an older one, leaves a newer one alone and reads locally (the
-brief) or in process (a command), and a hook exits 0 whichever route it took.
+Version 17 introduced the deadline. Version 18 adds the caller view
+with `via` because older daemons would silently answer with direct callers
+alone. The CLI sends requests only after a ping confirms the same
+`PROTOCOL_VERSION`. It shuts down an older daemon and leaves a newer
+one alone. The fallback runs locally for a brief and in process for a
+command. Hooks exit 0 on either route.
 
 The envelope:
 
