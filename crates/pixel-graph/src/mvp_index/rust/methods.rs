@@ -1198,7 +1198,7 @@ impl Index<'_> {
     /// `ty`, or an impl on an alias of `ty` the rules cannot expand exactly
     /// is not attached (D43, D20).
     fn unprobed(&self, pos: Pos, ty: (usize, u32)) -> bool {
-        self.macro_probe(pos) || self.foreign_derive(ty) || self.aliased.contains(&ty)
+        self.macro_probe(pos, Some(ty)) || self.aliased.contains(&ty)
     }
 
     /// The method the probe picks over `steps`: at each, an inherent method
@@ -1412,7 +1412,7 @@ impl Index<'_> {
         }
         // An impl a macro writes may take the call (D23): an inherent
         // method of the receiver's type, a trait's, or one on `dyn Tr`.
-        if self.macro_probe(pos) {
+        if self.macro_probe(pos, None) {
             return Res::Unknown;
         }
         match self.receiver_type(pos, receiver) {
