@@ -2452,6 +2452,8 @@ The allocation-budget test bounds allocations while reading request frames.
     In `pixel-recall`, Clippy rejects whole-file reads of repository source.
     The vector and segment stores and the offline model loader have local
     exemptions for their own metadata and assets.
+    In `pixel-setup`, the lint directs settings and profile replacements
+    through `publish_synced`. A failed sync leaves the previous file in place.
   - **MSRV**, **Ranking gates** (the NDCG@10 relevance bench and the
     `m1_latency` service-time bench, both in `--test` mode, so a red lane
     fails the job; the NDCG lane embeds with potion-code-16M-v2 pinned to one

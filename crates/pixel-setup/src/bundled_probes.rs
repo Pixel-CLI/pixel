@@ -109,6 +109,10 @@ fn write_if_changed(path: &Path, content: &str, mode: u32) -> Result<bool> {
     let staged = path.with_extension("pixel-tmp");
     fs::write(&staged, content)?;
     fs::set_permissions(&staged, fs::Permissions::from_mode(mode))?;
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "publishes a replaceable bundled probe"
+    )]
     fs::rename(&staged, path)?;
     Ok(true)
 }
