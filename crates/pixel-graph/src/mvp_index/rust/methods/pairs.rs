@@ -291,6 +291,35 @@ impl Index<'_> {
             .then_some(())
     }
 
+    // A re-export or an alias may name another type entirely. Require
+    // a concrete declaration beside the enum and exactly one field type.
+    pub(super) fn variant_field(
+        &self,
+        pos: super::Pos,
+        path: &[String],
+        field: &str,
+    ) -> Option<(usize, &str)> {
+        use super::{Ns, Res};
+        let Res::Found(Def::Item(f, i)) = self.path(pos, path, Ns::Type, 0) else {
+            return None;
+        };
+        let source = &self.files[f];
+        let item = &source.facts.items[i as usize];
+        if item.scope != 0 || !matches!(item.kind, ItemKind::Enum { .. }) {
+            return None;
+        }
+        let key = format!("variant {} {field}", item.uid);
+        let mut types = source.facts.outputs.iter().filter(|(k, _)| k == &key);
+        let (_, owner) = types.next()?;
+        (types.next().is_none()
+            && source.facts.items.iter().any(|t| {
+                t.scope == 0
+                    && t.name == *owner
+                    && matches!(t.kind, ItemKind::Struct { .. } | ItemKind::Enum { .. })
+            }))
+        .then_some((f, owner.as_str()))
+    }
+
     // Resolve a qualified producer at its binding, including the module
     // path. An unrelated local constructor can have the same leaf name.
     fn projected(
@@ -316,30 +345,10 @@ impl Index<'_> {
         };
         if shape == "field" {
             let field = words.next()?;
-            let Res::Found(Def::Item(f, i)) = self.path(pos, &path, Ns::Type, 0) else {
-                return None;
-            };
-            let source = &self.files[f];
-            let item = &source.facts.items[i as usize];
-            if item.scope != 0 || !matches!(item.kind, ItemKind::Enum { .. }) {
-                return None;
-            }
-            let key = format!("variant {} {field}", item.uid);
-            let mut types = source.facts.outputs.iter().filter(|(k, _)| k == &key);
-            let (_, owner) = types.next()?;
-            if types.next().is_some() {
-                return None;
-            }
+            let (f, owner) = self.variant_field(pos, &path, field)?;
             let target = (*pairs.methods.get(&(owner, name))?)?;
-            // Require a concrete owner and its method beside the enum.
-            // A re-export or an alias may name another type entirely.
-            return (source.path == self.world.symbols[target].file
-                && source.facts.items.iter().any(|t| {
-                    t.scope == 0
-                        && t.name == *owner
-                        && matches!(t.kind, ItemKind::Struct { .. } | ItemKind::Enum { .. })
-                }))
-            .then(|| (target, format!("{written}::{field} -> {owner}")));
+            return (self.files[f].path == self.world.symbols[target].file)
+                .then(|| (target, format!("{written}::{field} -> {owner}")));
         }
         let owner = (*pairs.unique.get(name)?)?;
         let target = (*pairs.methods.get(&(owner, name))?)?;

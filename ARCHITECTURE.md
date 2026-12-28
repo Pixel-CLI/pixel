@@ -1117,6 +1117,11 @@ envelope talks to the daemon socket directly.
   constructor of the same type in the same scope. The existing chain
   check verifies every constructor and intermediate result. Neither
   suggestion creates an editable occurrence.
+  Rust rule 43 and graph extractor 95 also let `who-calls` suggest
+  `Type::from(value)` for a single local implementation of `From`.
+  A matching input type, a named variant field or a shared borrow
+  distinguishes these suggestions from identity conversions. They
+  remain probable and supply no edit location for rename.
   The graph still uses its fallback when there is no `Cargo.toml` at
   the root, the root is not the top level of a Git worktree, or Git
   tracks `.pixel/`. It keeps this resolver's Rust edges

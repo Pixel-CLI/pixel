@@ -4359,3 +4359,79 @@ fn mixed(ok: bool) {
     build_graph_from(&root, &db, RustSource::Mvp).unwrap();
     check(&[]);
 }
+
+#[test]
+fn conversion_callers_keep_identity_and_competing_impls_out_of_rename() {
+    let (_dir, root, db) = built(RustSource::Mvp);
+    let lib = "src/lib.rs";
+    let types = "src/model.rs";
+    let declarations = r#"pub struct Input;
+pub struct Owned;
+pub struct Borrowed;
+pub enum Request { Add { #[arg(long)] value: Input } }
+impl From<Input> for Owned { fn from(_: Input) -> Self { Owned } }
+impl From<&Input> for Borrowed { fn from(_: &Input) -> Self { Borrowed } }
+"#;
+    let callers = r#"mod model;
+use model::{Input, Owned, Borrowed, Request};
+fn convert(input: Input, same: Owned) {
+    Borrowed::from(&input);
+    Owned::from(input);
+    Owned::from(same);
+}
+fn add(req: Request) {
+    match req {
+        Request::Add { value } => { Owned::from(value); }
+    }
+}
+fn load() -> Input { Input }
+fn opaque() { Borrowed::from(&load()); }
+fn keep(same: Owned) -> Owned { same }
+fn identity(same: Owned) { Owned::from(keep(same)); }
+#[cfg(any())]
+fn disabled(value: Input) { Owned::from(value); }
+"#;
+    fs::write(root.join(types), declarations).unwrap();
+    fs::write(root.join(lib), callers).unwrap();
+    crate::mvp_adapter::git(&root, &["add", "src"]);
+    build_graph_from(&root, &db, RustSource::Mvp).unwrap();
+    let check = |owned: &[u32]| {
+        let store = GraphStore::open(&db).unwrap();
+        for (name, expected) in [("Owned::from", owned), ("Borrowed::from", &[4, 14][..])] {
+            let target = store
+                .symbol_by_id(id(&store, types, name))
+                .unwrap()
+                .unwrap();
+            let hits = pixel_graph::mvp_adapter::rust_via::indirect_callers(&root, &store, &target)
+                .unwrap();
+            let mut lines = Vec::new();
+            for (edge, label) in &hits {
+                assert_eq!((edge.tier, edge.site_byte), (Tier::Probable, None));
+                assert!(label.contains("From<"), "{label}");
+                lines.push(edge.site_line);
+            }
+            lines.sort_unstable();
+            assert_eq!(lines, expected, "{name} {hits:?}");
+            assert!(
+                store
+                    .edges_to(target.id, Some(EdgeKind::Calls))
+                    .unwrap()
+                    .is_empty()
+            );
+            let plan = pixel_graph::rename::plan(&store, &root, &target, "convert_from").unwrap();
+            assert!(!plan.files.contains_key(lib));
+        }
+    };
+    check(&[5, 10]);
+    // The local path still names Owned. A second conversion invalidates
+    // the unique implementation witness, including for unchanged callers.
+    let rival = "impl From<u16> for Owned { fn from(_: u16) -> Self { Owned } }";
+    fs::write(root.join(types), format!("{declarations}{rival}")).unwrap();
+    update_file(&root, &db, types).unwrap();
+    check(&[]);
+    build_graph_from(&root, &db, RustSource::Mvp).unwrap();
+    check(&[]);
+    fs::write(root.join(types), declarations).unwrap();
+    update_file(&root, &db, types).unwrap();
+    check(&[5, 10]);
+}

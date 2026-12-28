@@ -2190,7 +2190,7 @@ impl Index<'_> {
         };
         let (refs, receiver) = match first {
             Argument::Generic => return Some(own),
-            Argument::Unknown => return Some(Res::Unknown),
+            Argument::Unknown | Argument::Conversion(_) => return Some(Res::Unknown),
             Argument::Typed { refs, receiver } => (refs.as_slice(), receiver),
         };
         // The references `Self` keeps once `self`'s are taken off: a
