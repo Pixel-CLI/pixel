@@ -438,8 +438,12 @@ fn verify_site(
                     && !in_text_node(*node)
                     && match site.kind {
                         SiteKind::Reference => node.parent().is_some_and(|p| {
-                            p.kind() == "scoped_identifier"
-                                && p.child_by_field_name("name") == Some(*node)
+                            (p.kind() == "scoped_identifier"
+                                && p.child_by_field_name("name") == Some(*node))
+                                || (p.kind() == "reference_expression"
+                                    && p.child_by_field_name("value") == Some(*node)
+                                    && p.parent()
+                                        .is_some_and(|parent| parent.kind() == "arguments"))
                         }),
                         _ => extract::ruby_callee_token(*node),
                     }

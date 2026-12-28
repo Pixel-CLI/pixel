@@ -43,7 +43,7 @@
 //!   | `Call` | `Qualified`: `<T as Tr>::m()` | the path on one line (`<T as Tr>::m`) |
 //!   | `Call` | `Method`: `x.f()`, with what the code states of `x` ([`Receiver`]) | `x.f`, the receiver cut to its last 47 characters past 48 |
 //!   | `Call` | `Binding`: a local bound to an item, resolved in the initializer scope | the local name |
-//!   | `Reference` | `Binding`: the path that supplies a called local | the path, with the last identifier offset stored in context |
+//!   | `Reference` | `Binding`: the path that supplies a called local or a borrowed argument | the path, with the last identifier offset stored in context |
 //!   | `Call` | `Opaque`: a local or a parameter called by name (a closure), a path rooted at a generic parameter | as above |
 //!   | `Reference` | `Path`: a function, constant or constructor passed as an argument (`run(helper)`, `map(Self::wrap)`) | as above |
 //!   | `Import` | `Use`: one per `use` leaf | the leaf path without whitespace (`crate::a::b`, `crate::a::self`, `a::*`) |
@@ -156,7 +156,7 @@ use crate::mvp_index::codec;
 use crate::mvp_index::lang::{Extraction, Rules, World};
 
 /// Bumped by any change to the grammar or these rules.
-pub const VERSION: u32 = 13;
+pub const VERSION: u32 = 14;
 
 pub struct Rust;
 
@@ -209,7 +209,7 @@ pub enum Form {
     /// A path, generic arguments dropped: `["a", "b", "f"]`; `[""]` first
     /// for a leading `::`.
     Path(Vec<String>),
-    /// A called local or its initializer. The byte locates the local at a call,
+    /// A called local, its initializer or a borrowed argument. The byte locates the local at a call,
     /// the item identifier at a reference. Only the latter is renamed.
     Binding { path: Vec<String>, byte: u32 },
     /// `<T as Tr>::rest` (`trait_path` empty for `<T>::rest`).

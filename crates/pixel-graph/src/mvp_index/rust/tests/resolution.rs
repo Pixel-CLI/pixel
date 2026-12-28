@@ -1750,3 +1750,28 @@ fn a_trait_impl_can_use_an_inherent_method_with_the_same_bounds_and_receiver() {
         );
     }
 }
+
+#[test]
+fn borrowing_a_callback_references_the_item_unless_a_local_shadows_it() {
+    let source = "fn fetch() {}
+fn run() {
+    pass(&fetch);
+    pass(&mut fetch);
+    let fetch = || {};
+    pass(&fetch);
+}
+fn inject(fetch: fn()) { pass(&fetch); }
+fn closure() { invoke(|fetch: fn()| pass(&fetch)); }
+fn generic<const fetch: usize>() { pass(&fetch); }
+fn alias() { use crate::fetch as other; pass(&other); }
+";
+    let target = Some("src/lib.rs#fetch#function");
+    assert_eq!(
+        references(&[("Cargo.toml", APP), ("src/lib.rs", source)]),
+        [
+            edge("run", "fetch", target),
+            edge("run", "fetch", target),
+            edge("alias", "other", target),
+        ]
+    );
+}

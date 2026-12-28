@@ -962,6 +962,10 @@ envelope talks to the daemon socket directly.
   unique file-level inherent impl with identical generic parameters and
   self type in the same file. Only a direct first-step receiver match
   with the required guards can use this link across item macros.
+  Rust rule version 14 and graph extractor 66 track an identifier passed
+  as a borrowed argument (`pass(&fetch)`) as a reference. Rename checks
+  the file hash and the identifier at its stored byte, leaving local
+  parameters and other names on the same line intact.
   Where pixel-mvp cannot index (no
   `Cargo.toml` at the root, the root is not the top level of a git work
   tree, a tracked `.pixel/`), the graph keeps this resolver's Rust edges
