@@ -247,10 +247,37 @@ pub const EXTRACTOR_VERSION_KEY: &str = "extractor_version";
 /// 60: Rust distinguishes attributes on sibling items from those on an impl (#1349).
 /// 61: Rust resolves Self::function paths within the same inherent impl (#1349).
 /// 62: resolve matching first-step self calls in Rust trait defaults (#1349).
-pub const EXTRACTOR_VERSION: &str = "62";
+/// 63: track Cargo manifests and the Rust source selected at the root (#1349).
+pub const EXTRACTOR_VERSION: &str = "63";
+
+/// A full build alone chooses the Rust resolver. The unavailable marker
+/// cannot distinguish a missing Cargo.toml from a failed index refresh
+/// with a manifest present. Keep the actual input to that choice.
+const RUST_ROOT_KEY: &str = "rust_root_manifest";
+
+fn rust_root_changed(root: &Path, store: &GraphStore) -> Result<bool, StoreError> {
+    // An explicit v1 graph never switches on the strength of a manifest.
+    if store.meta_get(mvp_adapter::GRAPH_SOURCE_KEY)?.is_none() {
+        return Ok(false);
+    }
+    let built = store.meta_get(RUST_ROOT_KEY)?;
+    Ok(built.and_then(|value| value.parse::<bool>().ok()) != Some(mvp_adapter::crate_root(root)))
+}
+
+/// Whether the graph can serve this root or be brought up to date by a
+/// delta. A different Rust resolver requires a full build even if the
+/// source files are unchanged.
+///
+/// # Errors
+///
+/// Returns an error if the graph metadata cannot be read.
+pub fn can_update(root: &Path, store: &GraphStore) -> Result<bool, BoxErr> {
+    Ok(extractor_is_current(store)? && !rust_root_changed(root, store)?)
+}
 
 /// True iff the graph's rows were written by the current extractor, from
-/// the Rust and Ruby sources the switches ask for now
+/// the Rust and Ruby sources the switches ask for now. This checks stored
+/// settings only. Use [`can_update`] when checking the working tree
 /// (`mvp_adapter::RustSource`, `ruby_switch::RubySource`).
 pub fn extractor_is_current(store: &GraphStore) -> Result<bool, BoxErr> {
     Ok(
@@ -475,12 +502,14 @@ pub fn indexability(root: &Path, rel: &str) -> Indexability {
 /// while no watcher ran makes the graph stale, and the delta that applies it
 /// re-resolves every Ruby import. A `tsconfig*.json` and a `package.json`
 /// are hashed the same way for the TS/JS imports their `paths`, `baseUrl`,
-/// `name`, `exports` and dependencies bind.
+/// `name`, `exports` and dependencies bind. Cargo manifests select crate
+/// roots and dependencies even when no Rust source file changes.
 pub fn is_graph_candidate(rel: &str) -> bool {
     lang_of(rel).is_some()
         || is_binstub_candidate(rel)
         || is_lockfile(rel)
         || js_projects::is_manifest(rel)
+        || crate::mvp_index::rust::is_manifest(rel)
 }
 
 /// `Gemfile.lock`, at the root or in any directory: the companion
@@ -847,7 +876,9 @@ fn build_graph_batched(
     ruby_switch::forget(&store)?;
     // pixel-mvp's index, read after the walk above. Rust needs a crate root
     // (`crate_root`); the Ruby merge does not.
-    let wants_rust = rust == RustSource::Mvp && mvp_adapter::crate_root(root);
+    let has_manifest = mvp_adapter::crate_root(root);
+    store.meta_set(RUST_ROOT_KEY, &has_manifest.to_string())?;
+    let wants_rust = rust == RustSource::Mvp && has_manifest;
     let index = if wants_rust || ruby == RubySource::Hybrid {
         mvp_adapter::refresh(root, &pixel_git::sidecar::dir(root)).ok()
     } else {
@@ -1585,7 +1616,7 @@ fn tree_delta_with(
     let Some(stored) = store.meta_get(FRESHNESS_KEY)? else {
         return Ok(None);
     };
-    if !extractor_is_current(&store)? {
+    if !can_update(root, &store)? {
         return Ok(None);
     }
     let current = hashes(root);
@@ -1691,7 +1722,7 @@ pub fn is_fresh(root: &Path, db_path: &Path) -> bool {
     let Ok(Some(stored)) = store.meta_get(FRESHNESS_KEY) else {
         return false;
     };
-    extractor_is_current(&store).unwrap_or(false) && stored == freshness_signature(root)
+    can_update(root, &store).unwrap_or(false) && stored == freshness_signature(root)
 }
 
 /// Whether an incremental update published a freshness signature.
@@ -1895,6 +1926,16 @@ fn update_files_in_one_transaction(
     let batch = final_actions(files);
     let mut store = GraphStore::open(db_path)?;
     store.begin_write()?;
+    // A delta can outlive the root it was computed against. A direct
+    // update (including task verification on a scratch copy) must also
+    // fail before writing any rows under the wrong resolver.
+    if rust_root_changed(root, &store)? {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Interrupted,
+            "Rust crate root changed, rebuild the graph",
+        )
+        .into());
+    }
     let changed = changed_actions(root, &store, &batch)?;
     write_rows(root, &mut store, &changed)?;
     probe();

@@ -149,6 +149,7 @@ mod uses;
 mod tests;
 
 pub(crate) use extract::calls_local_item;
+pub(crate) use manifest::is_manifest;
 use mvp_model::Lang;
 
 use crate::mvp_index::codec;
