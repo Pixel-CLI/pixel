@@ -63,7 +63,7 @@ search-history` (`search-history.md`), `excavate` is `pixel dig-history`.
 
 ## Protocol version
 
-`PROTOCOL_VERSION` (`pixel_daemon::api`, 17 on this head) versions the socket
+`PROTOCOL_VERSION` (`pixel_daemon::api`, 18 on this head) versions the socket
 contract and travels in the `ping` result as `protocol_version`. It moves
 whenever an older daemon could not safely serve a newer CLI (a new op, a new
 request field the daemon must honour). The CLI compares it with its own after a

@@ -1,0 +1,85 @@
+{
+  "mvp_commit": "e91e8da",
+  "sites": {
+    "resolved": 987,
+    "abstained": 11889,
+    "mixed": 0,
+    "no_site": 788
+  },
+  "calls": {
+    "v1": 2920,
+    "hybrid": 2919,
+    "both": 787,
+    "raised_to_exact": 109,
+    "v1_replaced": 20,
+    "v1_kept": 2113,
+    "mvp_at_unresolved": 19,
+    "mvp_at_mixed": 0,
+    "mvp_only_site": 0
+  },
+  "routes": {
+    "v1": 75,
+    "hybrid": 96,
+    "both": 75,
+    "raised_to_exact": 0,
+    "v1_replaced": 0,
+    "v1_kept": 0,
+    "mvp_at_unresolved": 0,
+    "mvp_at_mixed": 0,
+    "mvp_only_site": 21
+  },
+  "associations": {
+    "v1": 22,
+    "hybrid": 22,
+    "both": 22,
+    "raised_to_exact": 0,
+    "v1_replaced": 0,
+    "v1_kept": 0,
+    "mvp_at_unresolved": 0,
+    "mvp_at_mixed": 0,
+    "mvp_only_site": 0
+  },
+  "references": {
+    "v1": 356,
+    "hybrid": 507,
+    "both": 46,
+    "raised_to_exact": 0,
+    "v1_replaced": 0,
+    "v1_kept": 310,
+    "mvp_at_unresolved": 0,
+    "mvp_at_mixed": 0,
+    "mvp_only_site": 151
+  },
+  "unresolved": {
+    "v1": 10617,
+    "hybrid": 10618
+  },
+  "dropped_no_target": 40,
+  "dropped_no_caller": 0,
+  "examples": {
+    "v1_replaced": [
+      "Opengraph::Metadata#sanitize_fields -> User#title (app/models/opengraph/metadata.rb:18)",
+      "Opengraph::Metadata#sanitize_fields -> ActionText::Attachment::OpengraphEmbed#description (app/models/opengraph/metadata.rb:19)",
+      "Opengraph::Metadata#sanitize_fields -> ActionText::Attachment::OpengraphEmbed#description= (app/models/opengraph/metadata.rb:19)",
+      "Opengraph::Metadata#ensure_valid_image_url -> Sound#image (app/models/opengraph/metadata.rb:23)",
+      "Opengraph::Metadata#ensure_valid_image_url -> Sound#image (app/models/opengraph/metadata.rb:24)",
+      "render -> Room::MessagePusher#message (app/helpers/messages/attachment_presentation.rb:7)",
+      "render_preview -> Room::MessagePusher#message (app/helpers/messages/attachment_presentation.rb:24)",
+      "render_preview -> Room::MessagePusher#message (app/helpers/messages/attachment_presentation.rb:26)",
+      "video_preview_tag -> Room::MessagePusher#message (app/helpers/messages/attachment_presentation.rb:38)",
+      "video_poster_url -> Room::MessagePusher#message (app/helpers/messages/attachment_presentation.rb:45)"
+    ],
+    "mvp_added": [
+      "message_attachment_presentation -> initialize (app/helpers/messages_helper.rb:136)",
+      "message_attachment_presentation -> render (app/helpers/messages_helper.rb:136)",
+      "render_link -> filename (app/helpers/messages/attachment_presentation.rb:90)",
+      "download_link -> filename (app/helpers/messages/attachment_presentation.rb:101)",
+      "share_button -> filename (app/helpers/messages/attachment_presentation.rb:107)",
+      "WebhookTest#test_payload -> Webhook#deliver (test/models/webhook_test.rb:16)",
+      "WebhookTest#test_delivery -> Webhook#deliver (test/models/webhook_test.rb:22)",
+      "WebhookTest#test_delivery_with_OK_text_reply -> Webhook#deliver (test/models/webhook_test.rb:28)",
+      "WebhookTest#test_delivery_with_OK_attachment_reply -> Webhook#deliver (test/models/webhook_test.rb:36)",
+      "WebhookTest#test_delivery_with_error_reply -> Webhook#deliver (test/models/webhook_test.rb:45)"
+    ]
+  }
+}

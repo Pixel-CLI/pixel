@@ -1,0 +1,72 @@
+{
+  "mvp_commit": "e91e8da",
+  "calls": {
+    "v1": 2848,
+    "mvp": 1796,
+    "both": 1409,
+    "v1_only": 1439,
+    "mvp_only": 387,
+    "v1_exact": 902,
+    "v1_probable": 1946,
+    "v1_only_by": {
+      "exact": 241,
+      "probable": 1198,
+      "into_other_language": 0,
+      "method_receiver": 1203,
+      "path_receiver": 202,
+      "no_receiver": 34,
+      "mvp_abstains": 1293,
+      "mvp_resolves_elsewhere": 57,
+      "mvp_has_no_site": 89
+    }
+  },
+  "references": {
+    "v1": 450,
+    "mvp": 158,
+    "both": 20,
+    "v1_only": 430,
+    "mvp_only": 138
+  },
+  "imports": {
+    "rows": 885,
+    "v1_resolved": 216,
+    "mvp_resolved": 478,
+    "same": 209,
+    "v1_only": 7,
+    "mvp_only": 269,
+    "different_file": 0
+  },
+  "unresolved": {
+    "v1": 3939,
+    "mvp": 4726
+  },
+  "dropped_no_caller": 2211,
+  "dropped_no_target": 8,
+  "into_rust_from_other_languages": 1,
+  "examples": {
+    "v1_only": [
+      "Core::new -> Searcher::multi_line_with_matcher (crates/searcher/src/searcher/core.rs:65)",
+      "Core::find -> io::Error::error_message (crates/searcher/src/searcher/core.rs:132)",
+      "Core::shortest_match -> io::Error::error_message (crates/searcher/src/searcher/core.rs:149)",
+      "Core::roll -> Config::max_context (crates/searcher/src/searcher/core.rs:186)",
+      "Core::roll -> LineTerminator::as_byte (crates/searcher/src/searcher/core.rs:200)",
+      "Core::detect_binary -> Core::binary_data (crates/searcher/src/searcher/core.rs:231)",
+      "Core::detect_binary -> BinaryDetection::quit_byte (crates/searcher/src/searcher/core.rs:221)",
+      "Core::detect_binary -> BinaryDetection::quit_byte (crates/searcher/src/searcher/core.rs:234)",
+      "Core::before_context_by_line -> LineTerminator::as_byte (crates/searcher/src/searcher/core.rs:255)",
+      "Core::before_context_by_line -> LineTerminator::as_byte (crates/searcher/src/searcher/core.rs:261)"
+    ],
+    "mvp_only": [
+      "example -> RegexMatcher::new (crates/searcher/examples/search-stdin.rs:24)",
+      "Core::detect_binary -> Match::start (crates/searcher/src/searcher/core.rs:229)",
+      "Core::before_context_by_line -> Match::new (crates/searcher/src/searcher/core.rs:248)",
+      "Core::before_context_by_line -> Match::new (crates/searcher/src/searcher/core.rs:259)",
+      "Core::before_context_by_line -> Match::start (crates/searcher/src/searcher/core.rs:252)",
+      "Core::before_context_by_line -> Match::start (crates/searcher/src/searcher/core.rs:262)",
+      "Core::before_context_by_line -> Match::end (crates/searcher/src/searcher/core.rs:259)",
+      "Core::before_context_by_line -> Match::end (crates/searcher/src/searcher/core.rs:263)",
+      "Core::before_context_by_line -> Match::is_empty (crates/searcher/src/searcher/core.rs:249)",
+      "Core::after_context_by_line -> Match::new (crates/searcher/src/searcher/core.rs:285)"
+    ]
+  }
+}

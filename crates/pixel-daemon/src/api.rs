@@ -64,7 +64,9 @@ pub const GRAPH_DB_FILE: &str = "graph.v2.db";
 /// being wanted; the daemon runs nothing for a queued request past it. An
 /// older daemon ignores the member and runs the request to the end, so the
 /// CLI sends it only to a daemon that answered a ping on this version.
-pub const PROTOCOL_VERSION: u64 = 17;
+/// 18: the caller view can label indirect results with `via`. An older
+/// daemon silently treats that role as a direct-only caller request.
+pub const PROTOCOL_VERSION: u64 = 18;
 
 /// Rows a `search` returns when the request names no `limit`.
 pub const SEARCH_DEFAULT_ROWS: usize = 100;
@@ -3432,8 +3434,17 @@ impl Service {
             "callees" => (store.edges_from(sym.id, Some(EdgeKind::Calls)), false),
             _ => (store.edges_to(sym.id, Some(EdgeKind::Calls)), true),
         };
-        let mut edges = edges.map_err(|e| e.to_string())?;
-        edges.sort_by(|a, b| {
+        let mut edges: Vec<_> = edges
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .map(|edge| (edge, None))
+            .collect();
+        if role == pixel_proto::op::CALLERS_WITH_VIA {
+            let forwarded = pixel_graph::mvp_adapter::ruby_via::via_super(&self.root, store, &sym)
+                .map_err(|e| e.to_string())?;
+            edges.extend(forwarded.into_iter().map(|(edge, via)| (edge, Some(via))));
+        }
+        edges.sort_by(|(a, _), (b, _)| {
             a.site_line
                 .cmp(&b.site_line)
                 .then(a.src_id.cmp(&b.src_id))
@@ -3443,14 +3454,19 @@ impl Service {
         let total_edges = edges.len();
         let offset = offset.unwrap_or(0).min(total_edges);
         let mut arr = Vec::with_capacity(total_edges.min(EDGE_LIMIT));
-        for e in edges.iter().skip(offset).take(EDGE_LIMIT) {
+        for (e, via) in edges.iter().skip(offset).take(EDGE_LIMIT) {
             let other_id = if other_is_src { e.src_id } else { e.dst_id };
             let other = store.symbol_by_id(other_id).map_err(|e| e.to_string())?;
-            arr.push(json!({
+            let mut item = json!({
                 "symbol": other.as_ref().map(|s| files.symbol(s)).transpose()?,
                 "tier": e.tier.as_str(),
                 "site_line": e.site_line,
-            }));
+            });
+            if let Some(wrapper) = via {
+                item["via"] = json!(wrapper);
+                item["tier"] = json!(pixel_graph::Tier::Probable);
+            }
+            arr.push(item);
         }
         let mut envelope = json!(
             store
