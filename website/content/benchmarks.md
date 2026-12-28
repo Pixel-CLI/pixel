@@ -7,7 +7,7 @@ description: "Every number on the home page, with its method, its sample size an
 
 Figures below link to their available evidence and protocols. The Opus trial's raw runs are not archived; its known setup and limits are stated alongside the result. Losses sit next to wins.
 
-<!-- Each command in this box was run on a fresh clone of a third-party repository (psf/requests) before it was written here: `pixel audit` and `pixel list-signatures` at requests 611c616 with pixel 0.8.0 (re-run 2026-10-18, same counts as 0.5.1), the others with pixel 0.5.0. Re-run them when an output or a prerequisite changes. -->
+<!-- Each command in this box was run on a fresh clone of a third-party repository (psf/requests) before it was written here: `pixel audit` and `pixel list-signatures` at requests 611c616 with pixel 0.12.9 (re-run 2026-12-28), the others with pixel 0.5.0. Re-run them when an output or a prerequisite changes. -->
 <aside class="measure" aria-labelledby="measure-it-on-your-own-code">
 
 ## Measure it on your own code
@@ -20,15 +20,15 @@ Four checks, quickest first. Each needs `pixel` on your PATH ([install](../docs/
 pixel audit
 ```
 
-On Requests (commit `611c616`, with pixel 0.8.0), a first run on a fresh clone built the graph and read 95,693 tokens for the twenty files whole against 11,447 for their outlines (−88%): 89% saved on the median file, from 61% to 98%. It left `docs/conf.py` out, a Sphinx configuration with no function or class to outline, rather than count an empty outline as a saving. `--top N` measures more files and `--json` prints every count; nothing leaves your machine.
+On Requests (commit `611c616`, with pixel 0.12.9), a first run on a fresh clone built the graph and read 95,693 tokens for the twenty files whole against 11,973 for their outlines (−87%): 89% saved on the median file, from 61% to 98%. It left `docs/conf.py` out, a Sphinx configuration with no function or class to outline, rather than count an empty outline as a saving. `--top N` measures more files and `--json` prints every count; nothing leaves your machine.
 
-**One large file, the same count.** `pixel list-signatures` prints the file's outline, then a report on stderr that compares it with reading the whole file, counted as below (bytes divided by four, rounded down):
+**One large file, the same count.** Count the outline bytes on stdout and divide by four, rounding down. Redirecting stderr keeps diagnostics out of the count.
 
 ```bash
-pixel list-signatures path/to/a/large/file.py
+pixel list-signatures src/requests/models.py 2>/dev/null | wc -c
 ```
 
-On Requests' `src/requests/models.py` (1,184 lines) the report's last row read `full read 10365 tok, pixel answer 641 tok (-94%)`, in well under a second: the same two counts as that file's row in `pixel audit`. The two counts are `wc -c` of the file and of the outline, divided by four; the report itself is left out of them.
+On Requests at `611c616`, the 1,184 lines of `models.py` take an estimated 10,365 tokens. Its 57 signatures take 734 tokens, a 93% reduction. The counts agree with the corresponding row in `pixel audit`.
 
 **Your agent's local operations, after a few days.** `pixel token-savings` (a [command plugin](../docs/#command-plugins)) reads `.pixel/actions.jsonl`: measured output volumes and versioned token/workflow estimates, each labelled. It does not observe all agent reads, provider usage, billed cost or end-to-end agent time:
 
@@ -62,11 +62,11 @@ These are file/answer volumes, not an invoice or an end-to-end task comparison. 
 
 ### Well-known files
 
-The same measurement on large files of popular projects, each pinned to a commit: the whole file against `pixel list-signatures` on it, with pixel 0.8.0 in October 2026. The home page's token wall shows the Transformers row: read whole, that one file takes {{% read-savings "window" %}}, before the agent has written anything. The signatures output is {{% read-savings "summary" %}} in estimated tokens (UTF-8 bytes ÷ 4, rounded down); the files with the most signatures per line (VS Code's text model, CPython's `typing.py`) save the least.
+The same measurement on large files of popular projects, each pinned to a commit: the whole file against `pixel list-signatures` on it, with pixel 0.12.9 in December 2026. The home page's token wall shows the Transformers row: read whole, that one file takes {{% read-savings "window" %}}, before the agent has written anything. The signatures output is {{% read-savings "summary" %}} in estimated tokens (UTF-8 bytes ÷ 4, rounded down); the files with the most signatures per line (VS Code's text model, CPython's `typing.py`) save the least.
 
 {{% read-savings %}}
 
-React's work loop is left out of the range: it is written in Flow, and the JavaScript grammar lists 20 of its 125 top-level functions, so its 99.4% measures a parse failure, not a saving. The Signatures column is the check for that on every row: signature counts provide a coarse coverage check, not proof of complete parsing; the Python counts are compared with module- and class-level definitions (Transformers: 90 for 89 `def` and `class` lines). Re-run it with `scripts/bench/bench-read-savings.sh`. [Method and raw output](https://github.com/Pixel-CLI/pixel/blob/main/docs/bench/read-savings.md)
+React's work loop is left out of the range: it is written in Flow, and the JavaScript grammar returns only 26 signatures for 125 top-level functions. Incomplete parsing inflates the apparent saving to 99.2%. The Signatures column is the check for that on every row: signature counts provide a coarse coverage check, not proof of complete parsing; the Python counts are compared with module- and class-level definitions (Transformers: 90 for 89 `def` and `class` lines). Re-run it with `scripts/bench/bench-read-savings.sh`. [Method and raw output](https://github.com/Pixel-CLI/pixel/blob/main/docs/bench/read-savings.md)
 
 ## Cold start on a large repository
 
