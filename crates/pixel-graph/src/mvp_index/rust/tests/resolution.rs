@@ -1823,3 +1823,90 @@ impl Dir {
         assert!(edges.iter().all(|e| e.2.is_none()), "{variant}: {edges:?}");
     }
 }
+
+#[test]
+fn c10_rust_bare_module_paths_need_a_declaration_and_a_unique_file() {
+    const SOURCE: &str = "mod api; use api::work as perform;
+pub fn run() { perform(); api::work(); crate::api::work(); }
+pub fn pass() { take(api::work); }
+";
+    let files = [
+        ("driver.rs", SOURCE),
+        ("api.rs", "pub fn work() {}"),
+        ("other/api.rs", "pub fn work() {}"),
+    ];
+    let target = Some("api.rs#work#function");
+    assert_eq!(
+        calls(&files),
+        [
+            edge("run", "perform", target),
+            edge("run", "api::work", target),
+            edge("run", "crate::api::work", target),
+            edge("pass", "take", None),
+        ]
+    );
+    assert_eq!(imports(&files), [edge("driver.rs", "api::work", target)]);
+    assert_eq!(references(&files), [edge("pass", "api::work", target)]);
+    let missing = SOURCE.replace("mod api;", "");
+    let mut cases = files.to_vec();
+    cases[0].1 = &missing;
+    for extra in [
+        ("api/mod.rs", "pub fn work() {}"),
+        ("other.rs", "#[path = \"driver.rs\"] mod alternate;"),
+        ("other.rs", "include!(\"driver.rs\");"),
+        ("other.rs", "#[make_modules] struct S;"),
+        ("Cargo.toml", APP),
+    ] {
+        let mut blocked = files.to_vec();
+        blocked.push(extra);
+        assert!(
+            link(&blocked).iter().all(|edge| edge.dst.is_none()),
+            "{extra:?}"
+        );
+    }
+    assert!(link(&cases).iter().all(|edge| edge.dst.is_none()));
+}
+
+#[test]
+fn c10_rust_bare_module_choice_is_independent_of_entry_order() {
+    // A standalone driver finds api.rs, a mod driver in another crate
+    // finds driver/api.rs. Both can compile, so neither target is exact.
+    let mut files = [
+        (
+            "driver.rs",
+            "mod api;\nuse self::api::work;\npub fn run() { work(); }",
+        ),
+        ("api.rs", "pub fn work() {}"),
+        ("driver/api.rs", "pub fn work() {}"),
+        ("other.rs", "mod driver;"),
+    ];
+    for _ in 0..2 {
+        assert_eq!(calls(&files), [edge("run", "work", None)]);
+        assert_eq!(
+            imports(&files),
+            [edge("driver.rs", "self::api::work", None)]
+        );
+        files.reverse();
+    }
+}
+
+#[test]
+fn c10_rust_bare_module_limit_never_selects_only_the_first_roots() {
+    use super::super::modules::MAX_BARE_ENTRIES;
+
+    let names: Vec<_> = (0..MAX_BARE_ENTRIES)
+        .map(|i| format!("root{i}.rs"))
+        .collect();
+    let mut files: Vec<_> = names.iter().map(|s| (s.as_str(), "mod api;")).collect();
+    files[0].1 = "mod api; pub fn run() { api::work(); }";
+    files.push(("api.rs", "pub fn work() {}"));
+    assert_eq!(
+        calls(&files),
+        [edge("run", "api::work", Some("api.rs#work#function"))]
+    );
+    // The last file makes root0 a submodule. Even if outside the walk
+    // budget it cannot be ignored when deciding which api.rs is meant.
+    files.push(("last.rs", "mod root0;"));
+    files.push(("root0/api.rs", "pub fn work() {}"));
+    assert_eq!(calls(&files), [edge("run", "api::work", None)]);
+}
