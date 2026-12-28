@@ -2633,3 +2633,70 @@ pub fn connect() -> Client { Client }";
     );
     change(pool, POOL, true);
 }
+
+#[test]
+fn virtual_workspace_keeps_the_loose_call_and_the_member_call_separate() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let db = root.join(".pixel/graph.db");
+    let lib = "helper/src/lib.rs";
+    let api = "helper/src/api.rs";
+    let competitor = "helper/src/api/mod.rs";
+    let member = "member/src/lib.rs";
+    let target = "pub fn work() {}";
+    let loose = "mod api; use api::work;\npub fn start() { work(); }";
+    crate::mvp_adapter::git(&root, &["init", "-q"]);
+    fs::create_dir(root.join(".pixel")).unwrap();
+    for (file, src) in [
+        ("Cargo.toml", "[workspace]\nmembers = [\"member\"]"),
+        ("member/Cargo.toml", "[package]\nname = \"app\""),
+        (member, "mod api; pub fn run() { api::work(); }"),
+        ("member/src/api.rs", target),
+        (lib, loose),
+        (api, target),
+    ] {
+        let path = root.join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, src).unwrap();
+    }
+    crate::mvp_adapter::git(&root, &["add", "Cargo.toml", "member", "helper"]);
+    build_graph_from(&root, &db, RustSource::Mvp).unwrap();
+    let check = |expected: bool| {
+        let store = GraphStore::open(&db).unwrap();
+        let calls = |file, name| {
+            store
+                .edges_from(id(&store, file, name), Some(EdgeKind::Calls))
+                .unwrap()
+                .into_iter()
+                .map(|e| (e.dst_id, e.tier))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            calls(member, "run"),
+            [(id(&store, "member/src/api.rs", "work"), Tier::Exact)]
+        );
+        if expected {
+            assert_eq!(
+                calls(lib, "start"),
+                [(id(&store, api, "work"), Tier::Exact)]
+            );
+        } else {
+            assert!(calls(lib, "start").is_empty());
+        }
+    };
+    check(true);
+    let change = |file: &str, src: &str, expected| {
+        fs::write(root.join(file), src).unwrap();
+        update_file(&root, &db, file).unwrap();
+        check(expected);
+    };
+    change(lib, "pub fn start() { work(); }", false);
+    change(lib, loose, true);
+    change(api, "pub fn gone() {}", false);
+    change(api, target, true);
+    fs::create_dir(root.join("helper/src/api")).unwrap();
+    fs::write(root.join(competitor), target).unwrap();
+    crate::mvp_adapter::git(&root, &["add", competitor]);
+    update_file(&root, &db, competitor).unwrap();
+    check(false);
+}
