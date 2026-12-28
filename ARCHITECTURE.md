@@ -1046,6 +1046,12 @@ envelope talks to the daemon socket directly.
   A literal `#[path]` on a file module can supply a possible parent for
   `use super::*` or a qualified dependency. This leaves the module tree,
   direct calls and rename unchanged. The label shows the stated path.
+  Rust rule version 31 and graph extractor 83 pair the type of a field,
+  a shared accessor or a named result with a unique method body. A
+  free function in another file needs a resolved import in the block
+  binding the local. An unbound unit struct name can also identify one
+  implementation of a trait method. Earlier explanations take priority.
+  Only incoming caller queries use these hints.
   The graph still uses its fallback when there is no `Cargo.toml` at
   the root, the root is not the top level of a Git worktree, or Git
   tracks `.pixel/`. It keeps this resolver's Rust edges

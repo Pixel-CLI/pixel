@@ -162,7 +162,7 @@ use crate::mvp_index::codec;
 use crate::mvp_index::lang::{Extraction, Rules, World};
 
 /// Bumped by any change to the grammar or these rules.
-pub const VERSION: u32 = 30;
+pub const VERSION: u32 = 31;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LocalBinding {
@@ -367,7 +367,8 @@ pub enum Leaf {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Facts {
     /// Function spelling and result name. A leading dot denotes a method,
-    /// a trailing question mark the payload of Result or Option.
+    /// a trailing question mark the payload of Result or Option. An ampersand
+    /// marks an additional shared accessor for the result pair lookup.
     pub outputs: Vec<(String, String)>,
     /// Scope 0 is the file.
     pub scopes: Vec<Scope>,

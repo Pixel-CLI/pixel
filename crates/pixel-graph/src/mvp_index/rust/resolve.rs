@@ -215,6 +215,11 @@ pub fn resolve(
             {
                 out.extend(found);
             }
+            if let Ok(found) =
+                std::panic::catch_unwind(AssertUnwindSafe(|| index.pair_hints(&proven, out)))
+            {
+                out.extend(found);
+            }
         }
         proven
     }))

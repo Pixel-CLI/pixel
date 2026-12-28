@@ -19,6 +19,7 @@
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use std::cell::Cell;
 
+mod pairs;
 mod stated;
 
 use super::args::{Args, Effective, Fit};
