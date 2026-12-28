@@ -162,7 +162,7 @@ use crate::mvp_index::codec;
 use crate::mvp_index::lang::{Extraction, Rules, World};
 
 /// Bumped by any change to the grammar or these rules.
-pub const VERSION: u32 = 38;
+pub const VERSION: u32 = 39;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LocalBinding {
@@ -271,6 +271,14 @@ pub enum Form {
     /// Nothing an item could be: a local or parameter called by name, a path
     /// rooted at a generic parameter, a callee shape the rules do not read.
     Opaque,
+    /// An otherwise opaque generic call. Only incoming queries may
+    /// follow its declared bound to the trait contract.
+    Bound {
+        scope: u32,
+        bound: String,
+        projection: String,
+        name: String,
+    },
     /// One `use` leaf: the path it names (without the trailing `self` or
     /// `*`) and what it binds.
     Use { path: Vec<String>, leaf: Leaf },
@@ -1044,6 +1052,20 @@ impl Context {
                 "guarded",
                 vec![name.clone(), receiver.encode(), byte.to_string()],
             ),
+            Form::Bound {
+                scope,
+                bound,
+                projection,
+                name,
+            } => (
+                "bound",
+                vec![
+                    scope.to_string(),
+                    bound.clone(),
+                    projection.clone(),
+                    name.clone(),
+                ],
+            ),
             Form::Opaque => ("opaque", Vec::new()),
             Form::Use { path, leaf } => ("use", vec![join(path), leaf.encode().to_owned()]),
         };
@@ -1119,6 +1141,12 @@ impl Context {
                 },
                 name: field(3)?.to_owned(),
                 receiver: Receiver::decode(field(4)?)?,
+            },
+            "bound" => Form::Bound {
+                scope: number(field(3)?)?,
+                bound: field(4)?.to_owned(),
+                projection: field(5)?.to_owned(),
+                name: field(6)?.to_owned(),
             },
             "opaque" => Form::Opaque,
             "use" => Form::Use {

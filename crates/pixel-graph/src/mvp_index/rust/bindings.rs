@@ -921,3 +921,69 @@ pub fn declared_bounds(src: &[u8], item: Node) -> Vec<Vec<String>> {
         out
     }
 }
+
+// Rust Reference, "Trait bounds". The signature can identify a trait
+// for caller discovery even when the concrete dispatch is unknowable.
+pub(super) fn parameter_bound(w: &Walker, value: Node) -> Option<String> {
+    if value.kind() != "identifier" {
+        return None;
+    }
+    let var = text(w.src, value);
+    let (_, owner) = local_until(w, value, &var, false)?;
+    if owner.kind() != "function_item" {
+        return None;
+    }
+    let params = named_children(owner.child_by_field_name("parameters")?);
+    let param = params.into_iter().find(|p| {
+        p.child_by_field_name("pattern")
+            .is_some_and(|pat| pat.kind() == "identifier" && text(w.src, pat) == var)
+    })?;
+    let (_, ty) = types::references(param.child_by_field_name("type")?);
+    if ty.kind() != "type_identifier" {
+        return None;
+    }
+    let (scope, bound) = generic_bound(w, owner, &text(w.src, ty))?;
+    Some(format!("bound {scope} {bound}"))
+}
+
+pub(super) fn projected_bound(w: &Walker, func: Node) -> Option<super::Form> {
+    let path = segments(w.src, func)?;
+    let [param, projection, name] = path.as_slice() else {
+        return None;
+    };
+    let owner =
+        std::iter::successors(func.parent(), Node::parent).find(|n| n.kind() == "function_item")?;
+    let (scope, bound) = generic_bound(w, owner, param)?;
+    Some(super::Form::Bound {
+        scope,
+        bound,
+        projection: projection.clone(),
+        name: name.clone(),
+    })
+}
+
+fn generic_bound(w: &Walker, owner: Node, param: &str) -> Option<(u32, String)> {
+    let implementation = owner.parent()?.parent().filter(|n| n.kind() == "impl_item");
+    for item in std::iter::once(owner).chain(implementation) {
+        let (params, predicates) = own_parameters(item);
+        let Some((_, own)) = params.iter().find(|(id, _)| text(w.src, *id) == param) else {
+            continue;
+        };
+        let (bounds, other) = bound_texts(
+            w.src,
+            param,
+            *own,
+            &predicates,
+            false,
+            &generics_at(w.src, item),
+        );
+        let [bound] = bounds.as_slice() else {
+            return None;
+        };
+        if other || !bound.chars().all(|c| c.is_alphanumeric() || c == '_') {
+            return None;
+        }
+        return Some((w.scope_at(item), bound.clone()));
+    }
+    None
+}

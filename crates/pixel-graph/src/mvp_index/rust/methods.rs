@@ -673,7 +673,7 @@ impl Index<'_> {
         )
     }
 
-    fn is_trait(&self, tr: (usize, u32)) -> bool {
+    pub(super) fn is_trait(&self, tr: (usize, u32)) -> bool {
         matches!(
             self.files[tr.0].item_kind(tr.1),
             Some(ItemKind::Trait { .. })

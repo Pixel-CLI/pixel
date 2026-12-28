@@ -979,6 +979,21 @@ impl<'a> Walker<'a> {
                     .iter()
                     .any(|p| !matches!(p.kind(), "lifetime_parameter" | "lifetime"))
             });
+        if let Some(body) = node.child_by_field_name("body") {
+            for ty in named_children(body) {
+                if ty.kind() == "associated_type"
+                    && attribute_items(ty).is_empty()
+                    && let Some(field) = self.field(ty, "name")
+                    && let Some(bounds) = ty.child_by_field_name("bounds")
+                    && let [bound] = named_children(bounds).as_slice()
+                    && bound.kind() == "type_identifier"
+                {
+                    self.facts
+                        .outputs
+                        .push((format!("bound {uid} {field}"), text(self.src, *bound)));
+                }
+            }
+        }
         let item = self.push_item(name, uid, vis, ItemKind::Trait { generic });
         self.open(node, ScopeKind::Trait { item });
         self.owned(def, node, depth);
@@ -1513,6 +1528,9 @@ impl<'a> Walker<'a> {
             }
             "scoped_identifier" => {
                 let form = match self.path_form(function) {
+                    Form::Opaque => {
+                        bindings::projected_bound(self, function).unwrap_or(Form::Opaque)
+                    }
                     Form::Path(path) => Form::PathCall {
                         path,
                         first: self.first_argument(call),
@@ -1549,7 +1567,10 @@ impl<'a> Walker<'a> {
                             .and_then(|v| bindings::chain(self, v))
                             .map(String::into_boxed_str),
                         payload: witness
-                            .and_then(|v| bindings::payload::witness(self, v))
+                            .and_then(|v| {
+                                bindings::payload::witness(self, v)
+                                    .or_else(|| bindings::parameter_bound(self, v))
+                            })
                             .unwrap_or_default(),
                         producer,
                         local,

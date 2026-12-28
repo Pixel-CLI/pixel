@@ -188,6 +188,11 @@ pub fn resolve(
             {
                 out.extend(found);
             }
+            if let Ok(found) =
+                std::panic::catch_unwind(AssertUnwindSafe(|| bound_hints(&index, &proven)))
+            {
+                out.extend(found);
+            }
             let mut chains = method_hints(&index, &proven, blocked, out);
             if (!index.tree.possible_entries.is_empty() || !index.tree.sibling_entries.is_empty())
                 && let Ok(found) = std::panic::catch_unwind(AssertUnwindSafe(|| {
@@ -207,6 +212,107 @@ pub fn resolve(
         proven
     }))
     .unwrap_or_else(|_| vec![None; world.edges.len()])
+}
+
+/// The trait declaration explains the call. A concrete impl may override
+/// a default, so it must never inherit these sites for rename.
+fn bound_hints(index: &Index<'_>, proven: &[Option<usize>]) -> Vec<mvp_model::CallHint> {
+    index
+        .world
+        .edges
+        .iter()
+        .zip(proven)
+        .filter_map(|(edge, answer)| {
+            if answer.is_some()
+                || edge.kind != EdgeKind::Call
+                || !(edge.context.starts_with("bound") || edge.context.contains("bound "))
+            {
+                return None;
+            }
+            let context = Context::decode(&edge.context)?;
+            let (scope, bound, projection, name) = match context.form {
+                Form::Bound {
+                    scope,
+                    bound,
+                    projection,
+                    name,
+                } => (scope, bound, projection, name),
+                Form::Method { payload, name, .. } => {
+                    let (scope, ty) = payload.strip_prefix("bound ")?.split_once(' ')?;
+                    (scope.parse().ok()?, ty.to_owned(), String::new(), name)
+                }
+                _ => return None,
+            };
+            let caller = &index.world.symbols[*index.symbols.get(edge.src.as_str())?];
+            let file = *index.by_path.get(caller.file.as_str())?;
+            let module = index.sole_instance(file, scope)?;
+            let cfg = cfg::union(&context.cfg, &index.tree.modules[module].cfg);
+            if cfg::is_false(&cfg) {
+                return None;
+            }
+            index.as_caller(cfg, || {
+                let at = Pos {
+                    file,
+                    scope,
+                    module,
+                };
+                let Res::Found(Def::Item(f, i)) =
+                    index.path(at, std::slice::from_ref(&bound), Ns::Type, 0)
+                else {
+                    return None;
+                };
+                if !index.is_trait((f, i)) {
+                    return None;
+                }
+                let (tr, label) = if projection.is_empty() {
+                    ((f, i), bound)
+                } else {
+                    let facts = &index.files[f].facts;
+                    let item = &facts.items[i as usize];
+                    let key = format!("bound {} {projection}", item.uid);
+                    let mut declared = facts.outputs.iter().filter(|(k, _)| k == &key);
+                    let (_, ty) = declared.next()?;
+                    if declared.next().is_some() {
+                        return None;
+                    }
+                    let pos = Pos {
+                        file: f,
+                        scope: item.scope,
+                        module: index.sole_instance(f, item.scope)?,
+                    };
+                    let Res::Found(Def::Item(g, j)) =
+                        index.path(pos, std::slice::from_ref(ty), Ns::Type, 0)
+                    else {
+                        return None;
+                    };
+                    if f != g || !index.is_trait((g, j)) {
+                        return None;
+                    }
+                    ((g, j), format!("{bound}::{projection}: {ty}"))
+                };
+                let Res::Found(Def::Assoc(f, a)) =
+                    index.trait_item(tr, &name, projection.is_empty())
+                else {
+                    return None;
+                };
+                let super::AssocKind::Fn { receiver, .. } =
+                    index.files[f].facts.assocs[a as usize].kind
+                else {
+                    return None;
+                };
+                if projection.is_empty() == (receiver == SelfKind::None) {
+                    return None;
+                }
+                let id = index.symbol(Def::Assoc(f, a))?;
+                Some(mvp_model::CallHint {
+                    src: edge.src.clone(),
+                    dst: index.world.symbols[id].uid.clone(),
+                    line: edge.line,
+                    evidence: mvp_model::CallEvidence::UniqueMethod(format!("trait bound {label}")),
+                })
+            })
+        })
+        .collect()
 }
 
 fn glob_hints(index: &Index<'_>, proven: &[Option<usize>]) -> Vec<mvp_model::CallHint> {
@@ -371,6 +477,7 @@ fn project_layout(
     } else {
         Vec::new()
     };
+    methods.extend(bound_hints(&layout, &answers));
     let chains = method_hints(&layout, &answers, blocked, &mut methods);
     // Keep an existing chain explanation even when the inferred root
     // provides another way to reach the same method.

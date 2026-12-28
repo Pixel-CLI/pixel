@@ -3993,3 +3993,94 @@ fn loose_sibling_leaf_crates_do_not_need_a_macro_or_a_module_declaration() {
     crate::mvp_adapter::git(&root, &["add", "crates/client/Cargo.toml"]);
     assert_eq!(count(), 0);
 }
+
+#[test]
+fn generic_bounds_explain_a_trait_contract_without_guessing_an_implementation() {
+    const API: &str = "pub trait Report { fn send(&self) {} }
+pub trait Failure { fn fail() {} }
+pub trait Channel { type Error: Failure; }
+pub struct Local;
+impl Report for Local { fn send(&self) {} }
+pub trait Alternate { fn fail() {} }
+";
+    const CODE: &str = "mod api; mod rival;
+use api::{Report as Output, Channel, Failure};
+pub fn report<T>(v: &T) where T: Output { v.send(); }
+pub fn relay<T: Channel>() { T::Error::fail(); }
+pub fn shadow<T: Output>(v: T) { let v = unknown(); v.send(); }
+pub fn loose<T>(v: T) { v.send(); }
+pub fn competing<T: Output + Clone>(v: T) { v.send(); }
+pub fn unrelated<T: Output>(v: T, other: api::Local) { other.send(); }
+";
+    let (_dir, root, db) = built(RustSource::Mvp);
+    let path = "src/lib.rs";
+    let api = "src/api.rs";
+    fs::write(root.join(api), API).unwrap();
+    fs::write(root.join(path), CODE).unwrap();
+    crate::mvp_adapter::git(&root, &["add", "src"]);
+    build_graph_from(&root, &db, RustSource::Mvp).unwrap();
+    let check = |report: bool, failure: bool| {
+        let store = GraphStore::open(&db).unwrap();
+        for (target, caller, line, expected) in [
+            ("Report::send", "report", 3, report),
+            ("Failure::fail", "relay", 4, failure),
+        ] {
+            let symbol = store
+                .symbol_by_id(id(&store, api, target))
+                .unwrap()
+                .unwrap();
+            let hits = pixel_graph::mvp_adapter::rust_via::indirect_callers(&root, &store, &symbol)
+                .unwrap();
+            assert_eq!(hits.len(), usize::from(expected), "{target}");
+            if expected {
+                let (edge, label) = &hits[0];
+                assert_eq!(
+                    (edge.src_id, edge.site_line, edge.dst_id),
+                    (id(&store, path, caller), line, symbol.id)
+                );
+                assert_eq!((edge.tier, edge.site_byte), (Tier::Probable, None));
+                assert!(label.contains("bound"), "{label}");
+            }
+            assert!(
+                store
+                    .edges_to(symbol.id, Some(EdgeKind::Calls))
+                    .unwrap()
+                    .is_empty()
+            );
+            let plan = pixel_graph::rename::plan(&store, &root, &symbol, "changed").unwrap();
+            assert!(!plan.files.contains_key(path));
+        }
+    };
+    check(true, true);
+    // A competing trait in a different module must not change the
+    // declaration selected by the signature's explicit use.
+    let rival = "src/rival.rs";
+    fs::write(root.join(rival), "pub trait Report { fn send(&self) {} }").unwrap();
+    crate::mvp_adapter::git(&root, &["add", rival]);
+    update_file(&root, &db, rival).unwrap();
+    check(true, true);
+    // The projected bound itself can be conditionally replaced.
+    let hidden = API.replace(
+        "type Error: Failure;",
+        "#[cfg(any())] type Error: Failure; #[cfg(not(any()))] type Error;",
+    );
+    fs::write(root.join(api), hidden).unwrap();
+    update_file(&root, &db, api).unwrap();
+    check(true, false);
+    fs::write(
+        root.join(api),
+        API.replace("Error: Failure", "Error: Alternate"),
+    )
+    .unwrap();
+    update_file(&root, &db, api).unwrap();
+    check(true, false);
+    fs::write(
+        root.join(path),
+        CODE.replace("where T: Output", "where T: Clone"),
+    )
+    .unwrap();
+    update_file(&root, &db, path).unwrap();
+    check(false, false);
+    build_graph_from(&root, &db, RustSource::Mvp).unwrap();
+    check(false, false);
+}
