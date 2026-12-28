@@ -1340,8 +1340,8 @@ impl Index<'_> {
             }
             _ => return None,
         };
-        let target = match source.assocs_named(provider, name) {
-            &[only]
+        let target = match *source.assocs_named(provider, name) {
+            [only]
                 if cfg::carried_by(
                     &self.assoc(pos.file, only).cfg,
                     &scopes[owner as usize].cfg,
@@ -1352,7 +1352,7 @@ impl Index<'_> {
             // At the first receiver step an inherent method in this
             // impl wins even over generated trait methods. Both guards
             // must be complementary and the caller must select one.
-            &[a, b]
+            [a, b]
                 if first.is_some()
                     && provider == owner
                     && matches!(scopes[owner as usize].kind, ScopeKind::Impl { .. }) =>
