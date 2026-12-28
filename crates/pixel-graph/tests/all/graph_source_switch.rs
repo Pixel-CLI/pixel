@@ -2786,3 +2786,100 @@ impl Jar { pub fn size(&self) -> u8 { 22 } }";
     }
     change(lib, LIB, Some(storage));
 }
+
+#[test]
+fn glob_import_can_shadow_a_dependency_so_only_suggest_its_qualified_calls() {
+    const LIB: &str = "use foreign::prelude::*;\npub fn start() { support::api::run(); }\n";
+    const DEP: &str = "pub mod api { pub fn run() {} }";
+    const MANIFEST: &str = "[package]\nname='app'\nversion='1.0.0'\nedition='2024'\n[dependencies]\nforeign='1'\nsupport={path='support'}\n";
+    let (_dir, root, db) = built(RustSource::Mvp);
+    let lib = "src/lib.rs";
+    let dep = "support/src/lib.rs";
+    fs::create_dir_all(root.join("support/src")).unwrap();
+    fs::write(
+        root.join("support/Cargo.toml"),
+        "[package]\nname='support'\nversion='1.0.0'\nedition='2024'\n",
+    )
+    .unwrap();
+    fs::write(root.join("Cargo.toml"), MANIFEST).unwrap();
+    fs::write(root.join(dep), DEP).unwrap();
+    fs::write(root.join(lib), LIB).unwrap();
+    build_graph_from(&root, &db, RustSource::Mvp).unwrap();
+    let check = |hint: bool, direct: bool| {
+        let store = GraphStore::open(&db).unwrap();
+        let caller = id(&store, lib, "start");
+        let uid = id(&store, dep, "run");
+        let target = store.symbol_by_id(uid).unwrap().unwrap();
+        let via =
+            pixel_graph::mvp_adapter::rust_via::indirect_callers(&root, &store, &target).unwrap();
+        let hits = store.edges_to(uid, Some(EdgeKind::Calls)).unwrap();
+        assert_eq!(hits.len(), usize::from(direct));
+        assert_eq!(via.len(), usize::from(hint));
+        if hint {
+            let (edge, label) = &via[0];
+            assert_eq!(
+                (
+                    edge.src_id,
+                    edge.dst_id,
+                    edge.site_line,
+                    edge.tier,
+                    edge.site_byte
+                ),
+                (caller, uid, 2, Tier::Probable, None)
+            );
+            assert_eq!(label, "extern prelude support (glob may shadow)");
+            let plan = pixel_graph::rename::plan(&store, &root, &target, "replacement").unwrap();
+            assert!(!plan.files.contains_key(lib));
+        }
+    };
+    check(true, false);
+    let change = |text: &str, hint, direct| {
+        fs::write(root.join(lib), text).unwrap();
+        update_file(&root, &db, lib).unwrap();
+        check(hint, direct);
+    };
+    fs::write(root.join(lib), LIB.replace("run();", "")).unwrap();
+    check(false, false);
+    change(&LIB.replace("support::", "::support::"), false, true);
+    change(&LIB.replace("use foreign::prelude::*;", ""), false, true);
+    change(
+        &LIB.replace("support::api::run();", "let _ = support::api::run;"),
+        false,
+        false,
+    );
+    change(&LIB.replace("support::api::run();", "run();"), false, false);
+    change(&format!("mod support {{ {DEP} }}\n{LIB}"), false, false);
+    change(&format!("use foreign::*;\n{LIB}"), false, false);
+    change(
+        &LIB.replace("foreign::prelude", "crate::missing"),
+        false,
+        false,
+    );
+    change(
+        &LIB.replace("pub fn start", "#[cfg(any())] pub fn start"),
+        false,
+        false,
+    );
+    change(
+        &format!("mod local {{ pub mod support {{ {DEP} }} }}\nuse local::*;\n{LIB}"),
+        false,
+        false,
+    );
+    change(LIB, true, false);
+    fs::write(root.join(dep), "pub mod api { pub fn other() {} }").unwrap();
+    update_file(&root, &db, dep).unwrap();
+    let store = GraphStore::open(&db).unwrap();
+    let other = store
+        .symbol_by_id(id(&store, dep, "other"))
+        .unwrap()
+        .unwrap();
+    assert!(
+        pixel_graph::mvp_adapter::rust_via::indirect_callers(&root, &store, &other)
+            .unwrap()
+            .is_empty()
+    );
+    drop(store);
+    fs::write(root.join(dep), DEP).unwrap();
+    update_file(&root, &db, dep).unwrap();
+    check(true, false);
+}

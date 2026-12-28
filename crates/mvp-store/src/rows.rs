@@ -271,7 +271,7 @@ pub(crate) fn unreadable(conn: &Connection) -> rusqlite::Result<Option<String>> 
             _ => return Ok(Some(format!("symbols row {}", shown(row.get_ref(0)?)))),
         };
     }
-    let mut stmt = conn.prepare("SELECT dst, src, line, entry, peer FROM call_hints")?;
+    let mut stmt = conn.prepare("SELECT dst, src, line, evidence, witness FROM call_hints")?;
     let mut rows = stmt.query([])?;
     while let Some(row) = rows.next()? {
         if !matches!(row.get_ref(0)?, ValueRef::Integer(id) if ids.contains(&id))
@@ -279,8 +279,11 @@ pub(crate) fn unreadable(conn: &Connection) -> rusqlite::Result<Option<String>> 
             || !line(row, 2)?
             || !text(row, 3)?
                 .zip(text(row, 4)?)
-                .is_some_and(|(entry, peer)| {
-                    entry.is_empty() || (peer.is_empty() && paths.contains(entry))
+                .is_some_and(|(tag, value)| match tag {
+                    crate::schema::HINT_MACRO => value.is_empty(),
+                    crate::schema::HINT_ROOT => !value.is_empty() && paths.contains(value),
+                    crate::schema::HINT_PEER | crate::schema::HINT_WILDCARD => !value.is_empty(),
+                    _ => false,
                 })
         {
             return Ok(Some("call_hints row".to_owned()));

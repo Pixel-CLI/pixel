@@ -666,13 +666,16 @@ fn every_publish_keeps_each_files_latest_stat() {
 #[test]
 fn c19_a_row_the_store_cannot_read_back_is_refused_then_rebuilt() {
     for damage in [
-        "INSERT INTO call_hints VALUES (0,1,1,'','')",
-        "INSERT INTO call_hints VALUES (1,0,1,'','')",
-        "INSERT INTO call_hints VALUES (1,2,-1,'','')",
-        "INSERT INTO call_hints VALUES (1,2,1,'missing.rs','')",
+        "INSERT INTO call_hints VALUES (0,1,1,'macro','')",
+        "INSERT INTO call_hints VALUES (1,0,1,'macro','')",
+        "INSERT INTO call_hints VALUES (1,2,-1,'macro','')",
+        "INSERT INTO call_hints VALUES (1,2,1,'root','missing.rs')",
         "INSERT INTO call_hints VALUES (1,2,1,x'FF','')",
-        "INSERT INTO call_hints VALUES (1,2,1,'',x'FF')",
-        "INSERT INTO call_hints VALUES (1,2,1,'a.rs','read')",
+        "INSERT INTO call_hints VALUES (1,2,1,'peer',x'FF')",
+        "INSERT INTO call_hints VALUES (1,2,1,'unknown','read')",
+        "INSERT INTO call_hints VALUES (1,2,1,'macro','read')",
+        "INSERT INTO call_hints VALUES (1,2,1,'wildcard','')",
+        "INSERT INTO call_hints VALUES (1,2,1,'peer','')",
         "UPDATE files SET lang = 'python' WHERE path = 'b.rs'",
         // ADR-0022 §2: a stat is whole or absent; half of one is damage.
         "UPDATE files SET stat_len = 3 WHERE path = 'a.rs'",
@@ -1718,7 +1721,17 @@ fn hints_follow_relinks_even_when_no_proven_edge_moves() {
         evidence: mvp_model::CallEvidence::SameLocal("read".to_owned()),
         ..hint.clone()
     };
-    let expected = [hint.clone(), local.clone(), rooted("a.rs"), rooted("b.rs")];
+    let wildcard = mvp_model::CallHint {
+        evidence: mvp_model::CallEvidence::ExternPrelude("read".to_owned()),
+        ..hint.clone()
+    };
+    let expected = [
+        hint.clone(),
+        local.clone(),
+        rooted("a.rs"),
+        rooted("b.rs"),
+        wildcard.clone(),
+    ];
     let files = &["a.rs", "b.rs"];
     let mut first = delta(
         "first",
@@ -1735,6 +1748,7 @@ fn hints_follow_relinks_even_when_no_proven_edge_moves() {
         rooted("a.rs"),
         hint,
         local,
+        wildcard,
     ]);
     let mut writer = Writer::open(dir.path(), None).unwrap();
     writer.publish(&first).unwrap();

@@ -43,6 +43,8 @@ pub enum CallEvidence {
     Macro,
     CrateRoot(String),
     SameLocal(String),
+    /// A named crate which an external wildcard import might shadow.
+    ExternPrelude(String),
 }
 
 /// The next generation, as changes to the current one. The store applies
