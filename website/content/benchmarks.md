@@ -70,14 +70,15 @@ React's work loop is left out of the range: it is written in Flow, and the JavaS
 
 ## Cold start on a large repository
 
-The first Pixel command on a repository builds everything from nothing: the text index from the committed files, then the code graph. On a private Rails application of 18,782 tracked files, from a fresh clone with an empty cache, Apple M2, September 2026, median of three runs:
+Pixel 0.12.9 on Apple M5 Pro prepared a private Rails application with 18,782 tracked files in December 2026. Each run used a fresh clone and an empty Pixel cache. The table shows the median of three runs.
 
-| Cold, from nothing | Time |
+| Cold start | Time |
 | --- | --- |
-| Text index | **2.0 s** |
-| Text index and code graph (59,609 symbols) | **12 s** |
+| Text index | **1.34 s** |
+| Code graph | **4.52 s** |
+| Text index and code graph (93,697 symbols) | **6.75 s** |
 
-Later commands reuse the index and read only what changed. One repository on one machine: re-run the command on yours. [Method and raw runs](https://github.com/Pixel-CLI/pixel/blob/main/docs/bench/cold-index.md)
+The total includes preparation outside the two phases. Later commands reuse the index and read only what changed. Timing varies with the repository and machine. [Method and raw runs](https://github.com/Pixel-CLI/pixel/blob/main/docs/bench/cold-index.md)
 
 ## Against GitNexus
 
