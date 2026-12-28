@@ -183,7 +183,22 @@ pub fn resolve(
             {
                 out.extend(found);
             }
-            // Both optional passes consider only methods visible in the index.
+            if let Ok(found) = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                world
+                    .edges
+                    .iter()
+                    .zip(&proven)
+                    .filter(|(edge, answer)| {
+                        answer.is_none()
+                            && edge.kind == EdgeKind::Call
+                            && edge.context.starts_with("pathcall")
+                    })
+                    .filter_map(|(edge, _)| index.glob_hint(edge))
+                    .collect::<Vec<_>>()
+            })) {
+                out.extend(found);
+            }
+            // Both remaining passes consider only methods visible in the index.
             index.method_probe.set(MethodProbe::VisibleOnly);
             if let Ok(found) =
                 std::panic::catch_unwind(AssertUnwindSafe(|| macro_hints(&index, blocked)))
@@ -905,6 +920,58 @@ impl<'w> Index<'w> {
             [module] => Some(*module),
             _ => None,
         }
+    }
+
+    /// Rust Reference, "Extern prelude" and "Glob imports". A wildcard can
+    /// bring a module into scope ahead of a dependency. When the wildcard is
+    /// external, we cannot read it. Show the crate path only as a possibility.
+    fn glob_hint(&self, edge: &Edge) -> Option<mvp_model::CallHint> {
+        let Context {
+            scope,
+            cfg,
+            form: Form::PathCall { path, .. },
+        } = Context::decode(&edge.context)?
+        else {
+            return None;
+        };
+        let [name, _, ..] = path.as_slice() else {
+            return None;
+        };
+        let src = *self.symbols.get(edge.src.as_str())?;
+        let file = *self.by_path.get(self.world.symbols[src].file.as_str())?;
+        let module = self.sole_instance(file, scope)?;
+        let pos = Pos {
+            file,
+            scope,
+            module,
+        };
+        let caller = cfg::union(&cfg, &self.tree.modules[module].cfg);
+        if cfg::is_false(&caller) {
+            return None;
+        }
+        let dst = self.as_caller(caller, || {
+            // Import lookup may pass an unknown glob only at the first
+            // segment. Require it to reach the crate in the extern prelude.
+            let krate = self.extern_crate(module, name);
+            if !matches!(krate, Res::Found(Def::Module(_)))
+                || !self.single_external_glob(pos)
+                || self.lookup(pos, name, Ns::Type, 1, false) != Res::Unknown
+                || self.lookup(pos, name, Ns::Type, 1, true) != krate
+            {
+                return None;
+            }
+            let Res::Found(target) = self.use_path(pos, &path, Ns::Value, 0) else {
+                return None;
+            };
+            self.symbol(target)
+        })?;
+        let target = &self.world.symbols[dst];
+        (target.kind == SymbolKind::Function).then(|| mvp_model::CallHint {
+            src: edge.src.clone(),
+            dst: target.uid.clone(),
+            line: edge.line,
+            evidence: mvp_model::CallEvidence::ExternPrelude(name.clone()),
+        })
     }
 
     /// The target of one site, or `None` when the rules cannot prove one.

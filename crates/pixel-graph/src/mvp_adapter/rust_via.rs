@@ -106,6 +106,9 @@ fn add_index_hints(
             mvp_model::CallEvidence::SameLocal(peer) => {
                 format!("same local as .{}()", peer.escape_debug())
             }
+            mvp_model::CallEvidence::ExternPrelude(name) => {
+                format!("extern prelude {} (glob may shadow)", name.escape_debug())
+            }
             mvp_model::CallEvidence::CrateRoot(entry) => {
                 if !fresh.contains(&entry) {
                     let Some(file) = store.file_by_path(&entry)? else {

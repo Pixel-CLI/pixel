@@ -1019,6 +1019,11 @@ envelope talks to the daemon socket directly.
   in the signature, each field in its declaring module and the method
   at the call. A shadowing binding, an attributed parameter list or an
   earlier statement macro in an enclosing block prevents this lookup.
+  Rust rule version 27 and graph extractor 79 add a probable caller
+  for a qualified free function when a single external wildcard import
+  could shadow its crate name. Import lookup must reach the same crate
+  as the extern prelude. Companion schema 13 tags each hint with its
+  evidence kind and witness. Only `who-calls` reads these possibilities.
   The graph still uses its fallback when there is no `Cargo.toml` at
   the root, the root is not the top level of a Git worktree, or Git
   tracks `.pixel/`. It keeps this resolver's Rust edges

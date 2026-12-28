@@ -26,12 +26,20 @@ use crate::rows;
 /// 10: possible call targets separate from resolved edges.
 /// 11: keep the crate root that justifies each possible call.
 /// 12: store the corroborating method name for a local receiver.
-pub const SCHEMA_VERSION: i64 = 12;
+/// 13: tag the evidence for each possible caller, including a crate name.
+pub const SCHEMA_VERSION: i64 = 13;
 
 /// The version of the full check of [`shape`], named in every stamp
 /// (`checked`): bumped whenever the check gets stricter, so that no build
 /// trusts a stamp a laxer check recorded.
-pub const CHECK_VERSION: u32 = 5;
+pub const CHECK_VERSION: u32 = 6;
+
+// Evidence tags also determine which explanation appears first for
+// duplicate caller lines. Keep macro, peer and root in their original order.
+pub(crate) const HINT_MACRO: &str = "macro";
+pub(crate) const HINT_PEER: &str = "peer";
+pub(crate) const HINT_ROOT: &str = "root";
+pub(crate) const HINT_WILDCARD: &str = "wildcard";
 
 /// `PRAGMA application_id`: "PXMV". A SQLite file without it is not ours.
 pub const APPLICATION_ID: i64 = 0x5058_4d56;
@@ -84,9 +92,9 @@ CREATE TABLE call_hints (
   dst INTEGER NOT NULL,
   src INTEGER NOT NULL,
   line INTEGER NOT NULL,
-  entry TEXT NOT NULL,
-  peer TEXT NOT NULL,
-  PRIMARY KEY (dst, src, line, entry, peer)
+  evidence TEXT NOT NULL,
+  witness TEXT NOT NULL,
+  PRIMARY KEY (dst, src, line, evidence, witness)
 ) WITHOUT ROWID;
 CREATE TABLE meta (
   key TEXT PRIMARY KEY,
