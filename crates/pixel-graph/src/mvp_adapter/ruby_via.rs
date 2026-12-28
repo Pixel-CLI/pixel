@@ -108,7 +108,7 @@ fn forwards(path: &str, bytes: &[u8], wrapper: &SymbolRow) -> bool {
         {
             if found.is_some()
                 || node.has_error()
-                || !std::iter::successors(node.parent(), |n| n.parent())
+                || !std::iter::successors(node.parent(), tree_sitter::Node::parent)
                     .find(|n| {
                         matches!(
                             n.kind(),
