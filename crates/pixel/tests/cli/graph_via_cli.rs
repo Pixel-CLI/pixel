@@ -224,3 +224,99 @@ fn deep() { hop(other); }
     .unwrap();
     assert_eq!(get(&query)["edges"][0]["via"], "pass(cb)");
 }
+
+#[test]
+fn view_delegation_survives_an_unpaired_generated_method_without_widening_rename() {
+    // Anonymous block forwarding can leave the older parser with a
+    // top-level function and no generated delegate. The Ruby index still
+    // sees the exact call to the presenter's own generated method.
+    const PRESENTER: &str = r#"class Messages::Presenter
+  attr_reader :context
+  delegate :link_to, :preview_tag, to: :context
+  def render
+    preview_tag("thumb")
+    preview_tag("full")
+  end
+  def html(x, y, &)
+    tag.div class: "t", &
+  end
+  def links(&)
+    link_to image, data: { x: 1 }, &
+  end
+end
+"#;
+    const TARGET: &str = "app/helpers/images_helper.rb#ImagesHelper#preview_tag#method";
+    let dir = Scratch::for_test("graph-via", "delegate");
+    let helpers = dir.join("app/helpers");
+    std::fs::create_dir_all(helpers.join("messages")).unwrap();
+    let file = helpers.join("messages/presenter.rb");
+    std::fs::write(&file, PRESENTER).unwrap();
+    std::fs::write(
+        helpers.join("images_helper.rb"),
+        "module ImagesHelper\n  def preview_tag(image)\n    image_tag(image)\n  end\nend\n",
+    )
+    .unwrap();
+    git(&dir, &["init", "-q"]);
+    git(&dir, &["add", "app"]);
+    git(&dir, &["commit", "-qm", "presenter"]);
+    let get = |args: &[&str]| {
+        let out = pixel_command()
+            .current_dir(&*dir)
+            .env("PIXEL_GRAPH_SOURCE_RUBY", "hybrid")
+            .env("PIXEL_DAEMON_AUTO_START", "0")
+            .args(args)
+            .args(["--metrics", "off", "--json"])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    let callers = || get(&["who-calls", TARGET]);
+    let hits = callers();
+    assert_eq!(hits["total_edges"], 2, "{hits}");
+    for (i, line) in [5, 6].into_iter().enumerate() {
+        let hit = &hits["edges"][i];
+        assert_eq!(hit["site_line"], line);
+        assert_eq!(
+            hit["symbol"]["uid"],
+            "app/helpers/messages/presenter.rb#render#function"
+        );
+        assert_eq!(hit["tier"], "probable");
+        assert_eq!(hit["via"], "Messages::Presenter#preview_tag → context");
+    }
+    let preview = get(&[
+        "rename",
+        "preview_tag",
+        "new_tag",
+        "--uid",
+        TARGET,
+        "--dry-run",
+    ]);
+    assert_eq!(preview["edit_count"], 1, "{preview}");
+    assert_eq!(preview["edits"][0]["path"], "app/helpers/images_helper.rb");
+
+    // Rebuild incrementally with the same spelling and a different receiver.
+    std::fs::write(&file, PRESENTER.replace("to: :context", "to: :record")).unwrap();
+    assert_eq!(callers()["total_edges"], 0);
+    // Two co-located calls could bind to different objects. The Ruby
+    // index has no byte offset to distinguish them.
+    std::fs::write(
+        &file,
+        PRESENTER.replace("preview_tag(\"thumb\")", "preview_tag(1); preview_tag(2)"),
+    )
+    .unwrap();
+    let ambiguous = callers();
+    // The merge leaves both older guesses in place on that line.
+    assert_eq!(ambiguous["total_edges"], 3, "{ambiguous}");
+    for hit in &ambiguous["edges"].as_array().unwrap()[..2] {
+        assert_eq!(hit["site_line"], 5);
+        assert!(hit.get("via").is_none());
+    }
+    assert_eq!(ambiguous["edges"][2], hits["edges"][1]);
+    std::fs::write(&file, PRESENTER).unwrap();
+    assert_eq!(callers()["edges"], hits["edges"]);
+}

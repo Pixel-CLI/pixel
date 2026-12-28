@@ -1,0 +1,1 @@
+On hybrid Ruby graphs, `who-calls` can show probable Rails helper callers through a view delegate even when the generated method is missing from the main graph. The `via` label identifies the delegate and receiver. Rename edits stay unchanged.
