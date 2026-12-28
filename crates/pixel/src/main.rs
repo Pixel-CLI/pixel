@@ -494,7 +494,7 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Callers or direct callees of a symbol. Ruby callers marked via may reach it through super.
+    /// Callers or direct callees of a symbol. A via result may reach it through Ruby super or a Rust callback.
     WhoCalls {
         uid_or_name: String,
         #[arg(default_value = ".")]

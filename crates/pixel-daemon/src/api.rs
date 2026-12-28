@@ -3440,8 +3440,13 @@ impl Service {
             .map(|edge| (edge, None))
             .collect();
         if role == pixel_proto::op::CALLERS_WITH_VIA {
-            let forwarded = pixel_graph::mvp_adapter::ruby_via::via_super(&self.root, store, &sym)
-                .map_err(|e| e.to_string())?;
+            let mut forwarded =
+                pixel_graph::mvp_adapter::ruby_via::via_super(&self.root, store, &sym)
+                    .map_err(|e| e.to_string())?;
+            forwarded.extend(
+                pixel_graph::mvp_adapter::rust_via::via_callback(&self.root, store, &sym)
+                    .map_err(|e| e.to_string())?,
+            );
             edges.extend(forwarded.into_iter().map(|(edge, via)| (edge, Some(via))));
         }
         edges.sort_by(|(a, _), (b, _)| {

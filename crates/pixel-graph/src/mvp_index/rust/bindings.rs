@@ -45,6 +45,17 @@ pub enum Bound {
 /// last one winning), pattern and closure up to the function's parameters;
 /// `None` when no local binds it, and it is an item's name.
 pub fn local(w: &Walker, site: Node, ident: &str) -> Option<Bound> {
+    local_until(w, site, ident, false)
+}
+
+/// A query following a parameter already knows its declaration. Only a
+/// binding between the use and that parameter can intercept the value.
+pub(super) fn local_until(
+    w: &Walker,
+    site: Node,
+    ident: &str,
+    before_params: bool,
+) -> Option<Bound> {
     let at = site.start_byte();
     let mut node = site;
     while let Some(parent) = node.parent() {
@@ -63,6 +74,7 @@ pub fn local(w: &Walker, site: Node, ident: &str) -> Option<Bound> {
                     return bound;
                 }
             }
+            "function_item" if before_params => return None,
             "function_item" | "closure_expression" => {
                 let params = parent.child_by_field_name("parameters");
                 if let Some(binding) = params.and_then(|p| params_binding(w, p, ident)) {

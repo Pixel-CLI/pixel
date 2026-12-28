@@ -116,3 +116,111 @@ end
     std::fs::write(file, WRAPPER.replace("around { super }", "super()")).unwrap();
     assert_eq!(get(&report)["edges"][0]["via"], "Tracking::Wrapper#perform");
 }
+
+#[test]
+fn rust_callback_callers_follow_the_supplied_parameter_without_renaming_it() {
+    const SOURCE: &str = "fn fetch() {}
+fn other() {}
+fn leaf(fetch: &dyn Fn()) {
+    fetch();
+    let fetch = || {};
+    fetch();
+}
+fn pass(unused: fn(), cb: &dyn Fn()) { leaf(cb); }
+fn run() {
+    pass(other, &fetch);
+    pass(other, &fetch);
+    fetch();
+}
+fn alternate() {
+    let fetch = || {};
+    pass(other, &fetch);
+}
+fn reassign(mut fetch: fn()) { fetch = || {}; fetch(); }
+fn unused() { reassign(other); }
+fn hop(fetch: fn()) { pass(other, &fetch); }
+fn deep() { hop(other); }
+";
+    let dir = Scratch::for_test("graph-via", "rust");
+    std::fs::create_dir(dir.join("src")).unwrap();
+    let file = dir.join("src/lib.rs");
+    std::fs::write(&file, SOURCE).unwrap();
+    std::fs::write(
+        dir.join("Cargo.toml"),
+        "[package]\nname='demo'\nversion='0.1.0'\nedition='2021'\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join(".gitignore"), ".pixel/\n").unwrap();
+    git(&dir, &["init", "-q"]);
+    git(&dir, &["add", "."]);
+    git(&dir, &["commit", "-qm", "baseline"]);
+    let get = |args: &[&str]| {
+        let out = pixel_command()
+            .current_dir(&*dir)
+            .env("PIXEL_GRAPH_SOURCE_RUST", "mvp")
+            .env("PIXEL_DAEMON_AUTO_START", "0")
+            .args(args)
+            .args(["--metrics", "off", "--json"])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    let query = ["who-calls", "src/lib.rs#fetch#function"];
+    let result = get(&query);
+    assert_eq!(result["total_edges"], 2, "{result}");
+    let hit = &result["edges"][0];
+    assert_eq!(hit["site_line"], 4);
+    assert_eq!(hit["symbol"]["uid"], "src/lib.rs#leaf#function");
+    assert_eq!(hit["via"], "pass(cb) -> leaf(fetch)");
+    assert_eq!(hit["tier"], "probable");
+    assert_eq!(result["edges"][1]["site_line"], 12);
+    assert_eq!(result["edges"][1]["tier"], "exact");
+    // The unused slot, reassigned parameter and third hop are not evidence.
+    assert_eq!(get(&["who-calls", "other"])["total_edges"], 0);
+    assert_eq!(
+        get(&["who-calls", "leaf", "--role", "callees"])["total_edges"],
+        0
+    );
+    let rename = get(&["rename", "fetch", "read", "--uid", query[1], "--dry-run"]);
+    let lines: Vec<_> = rename["edits"][0]["edits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|edit| edit["line"].as_u64().unwrap())
+        .collect();
+    assert_eq!(lines, [1, 10, 11, 12]);
+    std::fs::write(
+        &file,
+        SOURCE.replace(
+            "pass(other, &fetch);\n    pass(other, &fetch);",
+            "pass(other, &other);",
+        ),
+    )
+    .unwrap();
+    let changed = get(&query);
+    assert_eq!(changed["total_edges"], 1, "{changed}");
+    assert_eq!(changed["edges"][0]["tier"], "exact");
+    assert_eq!(
+        get(&["who-calls", "other"])["edges"][0]["via"],
+        "pass(cb) -> leaf(fetch)"
+    );
+
+    std::fs::write(
+        &file,
+        SOURCE.replace("leaf(cb);", "let cb = || {}; leaf(&cb);"),
+    )
+    .unwrap();
+    assert_eq!(get(&query)["total_edges"], 1);
+    // MVP retains unresolved names with a symbol in the graph.
+    std::fs::write(
+        &file,
+        format!("{}fn cb() {{}}\n", SOURCE.replace("leaf(cb);", "cb();")),
+    )
+    .unwrap();
+    assert_eq!(get(&query)["edges"][0]["via"], "pass(cb)");
+}

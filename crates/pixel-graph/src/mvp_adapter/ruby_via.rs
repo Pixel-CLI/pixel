@@ -8,7 +8,6 @@
 
 use std::path::Path;
 
-use crate::build::{content_oid, read_source_file};
 use crate::extract::parse_file;
 use crate::store::{EdgeKind, EdgeRow, GraphStore, StoreError, SymbolKind, SymbolRow, Tier};
 
@@ -58,20 +57,10 @@ pub fn via_super(
         if !wrapper.qualified.ends_with(&format!("#{name}")) {
             continue;
         }
-        if Path::new(&file.path)
-            .components()
-            .any(|c| !matches!(c, std::path::Component::Normal(_)))
-        {
-            continue;
-        }
-        let path = root.join(&file.path);
-        if !path.canonicalize().is_ok_and(|p| p.starts_with(root)) {
-            continue;
-        }
-        let Some(bytes) = read_source_file(&path) else {
+        let Some(bytes) = super::indexed_source(root, &file) else {
             continue;
         };
-        if content_oid(&bytes) != file.blob_oid || !forwards(&file.path, &bytes, &wrapper) {
+        if !forwards(&file.path, &bytes, &wrapper) {
             continue;
         }
         for edge in store.edges_to(wrapper.id, Some(EdgeKind::Calls))? {
