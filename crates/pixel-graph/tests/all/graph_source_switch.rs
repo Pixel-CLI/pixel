@@ -625,6 +625,12 @@ fn outside_a_git_work_tree_the_switch_keeps_this_resolver_and_says_so() {
     );
     assert_eq!(edges(&db), edges(&own));
     assert_eq!(edges(&db).len(), 1, "a -> b");
+    if RustSource::from_env() == RustSource::Mvp {
+        assert!(
+            tree_delta(&root, &db).unwrap().unwrap().fresh,
+            "a manifest with no usable Git index must not loop over full builds"
+        );
+    }
 }
 
 #[test]
@@ -1072,4 +1078,128 @@ add!();
         edited.replace_range(edit.start_byte..edit.end_byte, "fetch");
     }
     assert_eq!(edited, SOURCE.replace("read", "fetch"));
+}
+
+#[test]
+fn a_root_manifest_transition_must_not_sign_rows_from_the_previous_resolver() {
+    use pixel_graph::build::{is_fresh, update_files};
+
+    if RustSource::from_env() != RustSource::Mvp {
+        return;
+    }
+    let (_dir, root, db) = built(RustSource::Mvp);
+    let path = root.join("Cargo.toml");
+    let manifest = fs::read(&path).unwrap();
+    let original = decisions(&db);
+    for removed in [true, false] {
+        if removed {
+            fs::remove_file(&path).unwrap();
+        } else {
+            fs::write(&path, &manifest).unwrap();
+        }
+        let reference = root.join(".pixel/clean.db");
+        build_graph(&root, &reference).unwrap();
+        assert_ne!(edges(&db), edges(&reference), "a different set of callers");
+        assert!(!is_fresh(&root, &db));
+        assert!(tree_delta(&root, &db).unwrap().is_none());
+        assert_eq!(
+            update_files(&root, &db, &[("Cargo.toml", removed)])
+                .unwrap_err()
+                .downcast::<std::io::Error>()
+                .unwrap()
+                .kind(),
+            std::io::ErrorKind::Interrupted
+        );
+        assert!(tree_delta(&root, &db).unwrap().is_none());
+        build_graph(&root, &db).unwrap();
+        assert_eq!(decisions(&db), decisions(&reference));
+        assert!(is_fresh(&root, &db));
+    }
+    assert_eq!(decisions(&db), original);
+}
+
+#[test]
+fn a_manifest_edit_can_move_a_crate_root_without_a_source_edit() {
+    use pixel_graph::build::{TreeHashCache, tree_delta_cached};
+
+    if RustSource::from_env() != RustSource::Mvp {
+        return;
+    }
+    let (_dir, root, db) = built(RustSource::Mvp);
+    let original = edges(&db);
+    let path = root.join("Cargo.toml");
+    let manifest = fs::read_to_string(&path).unwrap();
+    fs::write(
+        &path,
+        format!("{manifest}\n[lib]\npath = \"src/paths.rs\"\n"),
+    )
+    .unwrap();
+    let delta = tree_delta_cached(&root, &db, &mut TreeHashCache::default())
+        .unwrap()
+        .unwrap();
+    assert_eq!(delta.changed.len(), 1);
+    assert_eq!(delta.changed[0].0, "Cargo.toml");
+    apply_tree_delta(&root, &db, &delta).unwrap();
+    let reference = root.join(".pixel/clean.db");
+    build_graph(&root, &reference).unwrap();
+    assert_ne!(edges(&reference), original);
+    assert_eq!(decisions(&db), decisions(&reference));
+    assert!(tree_delta(&root, &db).unwrap().unwrap().fresh);
+}
+
+#[test]
+fn an_explicit_v1_graph_keeps_its_callers_when_the_manifest_disappears() {
+    use pixel_graph::build::{Publication, update_files};
+
+    let (_dir, root, db) = built(RustSource::V1);
+    let original = edges(&db);
+    fs::remove_file(root.join("Cargo.toml")).unwrap();
+    assert_eq!(
+        update_files(&root, &db, &[("Cargo.toml", true)]).unwrap(),
+        Publication::Signed
+    );
+    assert_eq!(edges(&db), original);
+    assert_eq!(
+        GraphStore::open(&db)
+            .unwrap()
+            .meta_get(GRAPH_SOURCE_KEY)
+            .unwrap(),
+        None
+    );
+}
+
+#[test]
+fn a_member_manifest_save_updates_callers_in_an_unchanged_workspace() {
+    use pixel_graph::build::Publication;
+
+    let (_dir, root, db) = built(RustSource::Mvp);
+    fs::create_dir(root.join("member")).unwrap();
+    fs::rename(root.join("src"), root.join("member/src")).unwrap();
+    let manifest = root.join("member/Cargo.toml");
+    fs::rename(root.join("Cargo.toml"), &manifest).unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"member\"]\n",
+    )
+    .unwrap();
+    crate::mvp_adapter::git(&root, &["add", "-A", "Cargo.toml", "src", "member"]);
+    build_graph_from(&root, &db, RustSource::Mvp).unwrap();
+    let old = edges(&db);
+    let package = fs::read_to_string(&manifest).unwrap();
+    fs::write(
+        &manifest,
+        format!("{package}\n[lib]\npath = \"src/paths.rs\"\n"),
+    )
+    .unwrap();
+    assert_eq!(
+        update_file(&root, &db, "member/Cargo.toml").unwrap(),
+        Publication::Signed
+    );
+    let reference = root.join(".pixel/member.db");
+    build_graph_from(&root, &reference, RustSource::Mvp).unwrap();
+    assert_ne!(edges(&reference), old);
+    assert_eq!(decisions(&db), decisions(&reference));
+    if RustSource::from_env() == RustSource::Mvp {
+        assert!(tree_delta(&root, &db).unwrap().unwrap().fresh);
+    }
 }

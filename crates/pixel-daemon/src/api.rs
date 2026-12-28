@@ -1336,7 +1336,7 @@ impl Service {
                 // rebuild path so `ensure_graph` / `graph --if-stale` rebuilds.
                 let incompatible = GraphStore::open_read_only(&db)
                     .ok()
-                    .and_then(|store| pixel_graph::build::extractor_is_current(&store).ok())
+                    .and_then(|store| pixel_graph::build::can_update(&self.root, &store).ok())
                     == Some(false);
                 if !incompatible {
                     let updated = bridge::update_files_gated(
@@ -13573,6 +13573,45 @@ mod tests {
         service.note_watcher_error("overflow");
         assert_eq!(service.git_state.effective_dirty_ttl(), SNAPSHOT_CACHE_TTL);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn refresh_files_rebuilds_after_cargo_changes_the_rust_resolver() {
+        use pixel_graph::mvp_adapter::{GRAPH_SOURCE_KEY, MVP_UNAVAILABLE, RustSource, mvp_source};
+
+        if RustSource::from_env() != RustSource::Mvp {
+            return;
+        }
+        let (_scratch, root) = tmpdir("manifest-transition");
+        std::fs::create_dir(root.join("src")).unwrap();
+        std::fs::write(root.join("src/lib.rs"), "pub fn work() {}\n").unwrap();
+        git(&root, &["init", "-q"]);
+        git(&root, &["add", "."]);
+        git(&root, &["commit", "-qm", "init"]);
+        let mut service = Service::open(&root).unwrap();
+        let initial = service.handle(Request::Graph { if_stale: true });
+        assert!(initial.ok, "{initial:?}");
+        for removed in [false, true] {
+            let path = root.join("Cargo.toml");
+            if removed {
+                std::fs::remove_file(path).unwrap();
+            } else {
+                std::fs::write(path, "[package]\nname = \"fx\"\nversion = \"0.1.0\"\n").unwrap();
+            }
+            service.refresh_files(&[("Cargo.toml", removed)]);
+            assert!(service.graph.is_none());
+            assert!(service.verified_signature.is_none());
+            let response = service.handle(Request::Graph { if_stale: true });
+            assert!(response.ok, "{response:?}");
+            assert_eq!(response.data()["build"]["mode"], "full");
+            let store = GraphStore::open_read_only(&service.graph_db_path()).unwrap();
+            let expected = if removed {
+                MVP_UNAVAILABLE.to_owned()
+            } else {
+                mvp_source()
+            };
+            assert_eq!(store.meta_get(GRAPH_SOURCE_KEY).unwrap(), Some(expected));
+        }
     }
 
     #[test]

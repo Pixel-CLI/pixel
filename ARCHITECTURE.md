@@ -957,7 +957,14 @@ envelope talks to the daemon socket directly.
   `Cargo.toml` at the root, the root is not the top level of a git work
   tree, a tracked `.pixel/`), the graph keeps this resolver's Rust edges
   and records `rust=v1, pixel-mvp unavailable`, which counts as current
-  while the switch is on. Every other language keeps this resolver; Ruby
+  while the switch is on and root manifest presence is unchanged.
+  Graph extractor 63 hashes Cargo manifests as walked files. Editing a
+  manifest refreshes the Rust index even without an edit to a Rust file.
+  A full build records root manifest presence in `rust_root_manifest`.
+  Adding or removing that manifest with the switch on invalidates the
+  resolver choice. The watcher drops its graph handle and the next open
+  rebuilds. An explicit v1 selection keeps its resolver.
+  Every other language keeps this resolver; Ruby
   too, unless the Ruby switch below merges. Known limits of the Rust
   source, kept here until pixel-mvp fixes them:
   - Rust test code (`#[test]` functions, `#[cfg(test)]` modules) has no
