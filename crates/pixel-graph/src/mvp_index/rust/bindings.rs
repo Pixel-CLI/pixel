@@ -330,6 +330,21 @@ pub fn pattern_binds(src: &[u8], pattern: Node, ident: &str) -> bool {
 pub fn receiver(w: &Walker, call: Node, value: Node) -> Receiver {
     match value.kind() {
         "self" => self_receiver(w, call),
+        "field_expression"
+            if value
+                .child_by_field_name("value")
+                .is_some_and(|v| v.kind() == "self")
+                && matches!(
+                    self_receiver(w, call),
+                    Receiver::SelfValue | Receiver::RefSelf | Receiver::MutSelf
+                ) =>
+        {
+            value
+                .child_by_field_name("field")
+                .map_or(Receiver::Unknown, |field| {
+                    Receiver::SelfField(text(w.src, field))
+                })
+        }
         "identifier" => match local(w, call, &text(w.src, value)) {
             Some(Bound::Typed(receiver, _)) => receiver,
             _ => Receiver::Unknown,

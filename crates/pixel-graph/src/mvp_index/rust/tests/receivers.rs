@@ -129,7 +129,6 @@ fn a_local_without_a_stated_type_is_unknown() {
         "fn wrapped_param(Wrapper(runner): Wrapper) { runner.current_branch(); }",
         "fn shorthand(runner: &GitRunner) { let Pair { runner, .. } = p; runner.current_branch(); }",
         "fn generic<R: Branch>(runner: R) { runner.current_branch(); }",
-        "fn field(&self) { self.runner.current_branch(); }",
     ]
     .join("\n");
     // v1 kept the expression (`.runner`); the MVP records nothing known. Two
@@ -143,7 +142,27 @@ fn a_local_without_a_stated_type_is_unknown() {
             line
         })
         .collect();
-    assert_eq!(unknown, (1..=15).collect::<Vec<u32>>());
+    assert_eq!(unknown, (1..=14).collect::<Vec<u32>>());
+}
+
+#[test]
+fn only_a_direct_self_field_keeps_its_name_for_lookup_in_the_struct() {
+    let source = [
+        "fn field(&self) { self.runner.current_branch(); }",
+        "fn nested(&self) { self.other.runner.current_branch(); }",
+        "fn other(&self, x: X) { x.runner.current_branch(); }",
+        "fn boxed(self: Box<Self>) { self.runner.current_branch(); }",
+    ]
+    .join("\n");
+    assert_eq!(
+        receivers(&source, "current_branch"),
+        [
+            (1, Receiver::SelfField("runner".to_owned())),
+            (2, Receiver::Unknown),
+            (3, Receiver::Unknown),
+            (4, Receiver::Unknown),
+        ]
+    );
 }
 
 #[test]

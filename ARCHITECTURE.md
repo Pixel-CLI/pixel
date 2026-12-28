@@ -975,6 +975,11 @@ envelope talks to the daemon socket directly.
   through `T::f(…).map_err(…)?` only when the return type resolves to
   the standard `Result` of `Self` or `T`, including a proven local alias.
   A trait on `Option` can give `map_err` a different success type.
+  Rust rule version 19 and graph extractor 71 retain named field types
+  on file-level structs. For `self.field.method()` the struct's module
+  resolves the field type and the caller's scope supplies the traits.
+  Fields with attributes, fields typed by a generic parameter and
+  nested accesses stay outside this rule.
   Where pixel-mvp cannot index (no
   `Cargo.toml` at the root, the root is not the top level of a git work
   tree, a tracked `.pixel/`), the graph keeps this resolver's Rust edges

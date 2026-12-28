@@ -904,6 +904,37 @@ impl<'a> Walker<'a> {
         self.close();
     }
 
+    /// Rust Reference, "Field access expressions" and "Attribute macros".
+    /// A top-level struct has no enclosing item that can rewrite it.
+    /// A derive may add items but cannot replace the input struct.
+    fn declared_fields(&self, node: Node) -> Vec<(String, TypeRef)> {
+        let Some(body) = node.child_by_field_name("body") else {
+            return Vec::new();
+        };
+        if body.kind() != "field_declaration_list"
+            || !node.parent().is_some_and(|p| p.kind() == "source_file")
+            || !attribute_items(node).into_iter().all(|item| {
+                applied(self.src, item).is_some_and(|attrs| {
+                    attrs.iter().all(|a| {
+                        inert(&a.path) || matches!(a.path.as_slice(), [name] if name == "derive")
+                    })
+                })
+            })
+        {
+            return Vec::new();
+        }
+        let generics = generics_at(self.src, node);
+        named_children(body)
+            .into_iter()
+            .filter(|f| f.kind() == "field_declaration" && attribute_items(*f).is_empty())
+            .filter_map(|f| {
+                let name = self.field(f, "name")?;
+                let layers = types::layers(self.src, f.child_by_field_name("type")?, &generics);
+                (!layers.is_empty()).then_some((name, TypeRef { scope: 0, layers }))
+            })
+            .collect()
+    }
+
     fn structure(&mut self, node: Node, depth: usize) {
         let Some(name) = self.field(node, "name") else {
             return;
@@ -915,6 +946,7 @@ impl<'a> Walker<'a> {
         let (derives, plain_default) = self.derives(node);
         let vis = self.vis(node);
         let kind = ItemKind::Struct {
+            fields: self.declared_fields(node),
             value,
             derives,
             plain_default,
