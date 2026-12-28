@@ -1,0 +1,17 @@
+mode,command,query,relevant_file,returned,more,rank,ndcg10
+v1,who-calls,app/sidekiq/create_global_sales_tax_summary_report_job.rb#CreateGlobalSalesTaxSummaryReportJob#perform#method,spec/sidekiq/create_global_sales_tax_summary_report_job_spec.rb,20,True,1,1.0
+v1,search-content,CreateGlobalSalesTaxSummaryReportJob,app/sidekiq/create_global_sales_tax_summary_report_job.rb,9,False,1,1.0
+v1,who-calls,app/sidekiq/create_us_states_sales_summary_report_job.rb#CreateUsStatesSalesSummaryReportJob#perform#method,spec/sidekiq/create_us_states_sales_summary_report_job_spec.rb,12,False,1,1.0
+v1,search-content,CreateUsStatesSalesSummaryReportJob,app/sidekiq/create_us_states_sales_summary_report_job.rb,8,False,1,1.0
+v1,who-calls,app/sidekiq/upload_us_states_sales_tax_to_taxjar_job.rb#UploadUsStatesSalesTaxToTaxjarJob#perform#method,spec/sidekiq/upload_us_states_sales_tax_to_taxjar_job_spec.rb,20,True,1,1.0
+v1,search-content,UploadUsStatesSalesTaxToTaxjarJob,app/sidekiq/upload_us_states_sales_tax_to_taxjar_job.rb,22,False,1,1.0
+v1,who-calls,app/sidekiq/perform_daily_instant_payouts_worker.rb#PerformDailyInstantPayoutsWorker#perform#method,spec/sidekiq/perform_daily_instant_payouts_worker_spec.rb,1,False,1,1.0
+v1,search-content,PerformDailyInstantPayoutsWorker,app/sidekiq/perform_daily_instant_payouts_worker.rb,9,False,1,1.0
+hybrid,who-calls,app/sidekiq/create_global_sales_tax_summary_report_job.rb#CreateGlobalSalesTaxSummaryReportJob#perform#method,spec/sidekiq/create_global_sales_tax_summary_report_job_spec.rb,2,False,2,0.63093
+hybrid,search-content,CreateGlobalSalesTaxSummaryReportJob,app/sidekiq/create_global_sales_tax_summary_report_job.rb,9,False,1,1.0
+hybrid,who-calls,app/sidekiq/create_us_states_sales_summary_report_job.rb#CreateUsStatesSalesSummaryReportJob#perform#method,spec/sidekiq/create_us_states_sales_summary_report_job_spec.rb,4,False,2,0.63093
+hybrid,search-content,CreateUsStatesSalesSummaryReportJob,app/sidekiq/create_us_states_sales_summary_report_job.rb,8,False,1,1.0
+hybrid,who-calls,app/sidekiq/upload_us_states_sales_tax_to_taxjar_job.rb#UploadUsStatesSalesTaxToTaxjarJob#perform#method,spec/sidekiq/upload_us_states_sales_tax_to_taxjar_job_spec.rb,4,False,1,1.0
+hybrid,search-content,UploadUsStatesSalesTaxToTaxjarJob,app/sidekiq/upload_us_states_sales_tax_to_taxjar_job.rb,22,False,1,1.0
+hybrid,who-calls,app/sidekiq/perform_daily_instant_payouts_worker.rb#PerformDailyInstantPayoutsWorker#perform#method,spec/sidekiq/perform_daily_instant_payouts_worker_spec.rb,0,False,0,0
+hybrid,search-content,PerformDailyInstantPayoutsWorker,app/sidekiq/perform_daily_instant_payouts_worker.rb,9,False,1,1.0

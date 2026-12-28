@@ -141,5 +141,36 @@ PIXEL_MVP_REFERENCE_REPO="$tree" cargo test --locked -p pixel-graph --lib mvp_in
 The workspace `cargo bench -p pixel-bench --bench ndcg_relevance --locked --no-run`
 executable with `--test` gave ranked NDCG@10 of 0.948 on both Rust
 settings. Its corpus contains only Rust. It gives no evidence about Ruby
-ranking. A Ruby ranking check and a candidate preserving relevant exact
-callers remain necessary before consolidation. No stored rows change in this PR.
+ranking. The focused check below measures that separately.
+
+## Does a user still find the affected spec?
+
+On the Gumroad clones above, take the four jobs whose RSpec links moved.
+For each one, the definition target is its file under app/sidekiq and
+the caller target is its corresponding file under spec/sidekiq. Each spec
+contains a direct described_class.new.perform call. Hold the graph source
+setting fixed at preparation and lookup. With the class name and method
+UID in [the 16 observations](gumroad-ranking.csv), run
+
+```sh
+pixel search-content --scope code --limit 10000 -F "$class" --no-daemon --metrics off --json .
+pixel who-calls "$uid" --no-daemon --metrics off --json .
+```
+
+Keep the first occurrence of each file in response order. Score a single
+target at rank r with 1/log2(r+1) for ranks 1–10 and zero for absence
+(rank 0 in the CSV) or a later hit. Average over four jobs per command.
+Use the first response only. Both paginated responses already put the
+target first. No additional page could improve that rank.
+
+| Query | v1 NDCG@10 | Hybrid NDCG@10 |
+| --- | ---: | ---: |
+| Class → definition file | 1.000 | 1.000 |
+| perform → spec file | 1.000 | 0.565 |
+
+Two specs move from first to second. UploadUsStatesSalesTaxToTaxjarJob
+stays first. PerformDailyInstantPayoutsWorker has no returned caller
+in the hybrid. This is a targeted regression check on known losses,
+so its mean cannot estimate general retrieval quality. It rules out a
+straight switch. Conserve the job-specific callers before unification.
+No stored rows change in this PR.
