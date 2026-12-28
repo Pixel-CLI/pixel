@@ -1069,6 +1069,12 @@ envelope talks to the daemon socket directly.
   A callback parameter or a returned value can supply the type only when
   its function call resolves unambiguously. Callback position and arity
   must agree. These witnesses never supply a rename location.
+  Rust rule 35 and graph extractor 87 retain a constructor path and
+  up to 32 intermediate calls for probable callers. The constructor
+  must return its owner. Each intermediate inherent method must return
+  that type by value or reference, inside a Result only for a matching
+  `?`. Rechecking declarations on each generation retires stale chains
+  without promoting them to direct edges or replacing existing hints.
   The graph still uses its fallback when there is no `Cargo.toml` at
   the root, the root is not the top level of a Git worktree, or Git
   tracks `.pixel/`. It keeps this resolver's Rust edges

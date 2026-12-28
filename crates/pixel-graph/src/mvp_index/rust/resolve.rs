@@ -210,11 +210,10 @@ pub fn resolve(
             {
                 out.extend(found);
             }
-            if let Ok(found) =
+            let (stated, mut chains) =
                 std::panic::catch_unwind(AssertUnwindSafe(|| index.stated_hints(&proven, out)))
-            {
-                out.extend(found);
-            }
+                    .unwrap_or_default();
+            out.extend(stated);
             if let Ok(found) =
                 std::panic::catch_unwind(AssertUnwindSafe(|| index.pair_hints(&proven, out)))
             {
@@ -225,6 +224,13 @@ pub fn resolve(
                     std::panic::catch_unwind(AssertUnwindSafe(|| layout_hints(index, &proven, out)))
             {
                 out.extend(found);
+            }
+            // Keep the existing explanation when another probe already
+            // supplied the same caller, even through a different witness.
+            if !chains.is_empty() {
+                let known: HashSet<_> = out.iter().map(|h| (&h.src, h.line, &h.dst)).collect();
+                chains.retain(|h| !known.contains(&(&h.src, h.line, &h.dst)));
+                out.extend(chains);
             }
         }
         proven

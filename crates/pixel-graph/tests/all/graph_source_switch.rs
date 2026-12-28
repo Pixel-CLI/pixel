@@ -3544,3 +3544,122 @@ fn obtain() -> Option<&'static Job> { todo!() }
     update_file(&root, &db, path).unwrap();
     check(&[]);
 }
+
+#[test]
+fn rust_fluent_calls_need_a_constructor_and_every_intermediate_return() {
+    const API: &str = "pub struct Plan;
+pub struct Other;
+impl Plan {
+    pub fn new() -> Self { todo!() }
+    pub fn change(&mut self) -> &mut Plan { todo!() }
+    pub fn reset(self) -> Self { todo!() }
+    pub fn try_change(&mut self) -> Result<&mut Plan, ()> { todo!() }
+    pub fn replace(self) -> Other { todo!() }
+    pub async fn later(self) -> Self { todo!() }
+    pub fn send(&self) {}
+}
+impl Other { pub fn send(&self) {} }
+";
+    const USER: &str = "mod api;
+use api::Plan;
+fn run() {
+    Plan::new().change().send();
+    let mut p = Plan::new();
+    p.reset().change()
+        .send();
+    Plan::new().replace().send();
+    Plan::new().later().send();
+    unknown::Plan::new().change().send();
+    let p = unknown();
+    p.change().send();
+    Plan::new().try_change()?.send();
+    Plan::new().try_change().send();
+    Plan::new().change()?.send();
+    api::Plan::new().change().send();
+}
+fn generic<Plan>() { Plan::new().change().send(); }
+";
+    let (_dir, root, db) = built(RustSource::Mvp);
+    let path = "src/api.rs";
+    fs::write(root.join(path), API).unwrap();
+    fs::write(root.join("src/lib.rs"), USER).unwrap();
+    build_graph_from(&root, &db, RustSource::Mvp).unwrap();
+    let check = |expected: &[u32]| {
+        let store = GraphStore::open(&db).unwrap();
+        let target = store
+            .symbol_by_id(id(&store, path, "Plan::send"))
+            .unwrap()
+            .unwrap();
+        let mut lines = Vec::new();
+        for (edge, label) in
+            pixel_graph::mvp_adapter::rust_via::indirect_callers(&root, &store, &target).unwrap()
+        {
+            assert_eq!((edge.tier, edge.site_byte), (Tier::Probable, None));
+            assert!(label.contains("Plan::new"), "{label}");
+            lines.push(edge.site_line);
+        }
+        lines.sort_unstable();
+        assert_eq!(lines, expected);
+        assert!(
+            store
+                .edges_to(target.id, Some(EdgeKind::Calls))
+                .unwrap()
+                .is_empty()
+        );
+    };
+    check(&[4, 7, 13, 16]);
+    // A changed return type invalidates all callers in the untouched file.
+    fs::write(root.join(path), API.replace("&mut Plan", "&mut Other")).unwrap();
+    update_file(&root, &db, path).unwrap();
+    check(&[]);
+}
+
+#[test]
+fn rust_fluent_paths_must_distinguish_same_named_builders_and_renamed_imports() {
+    let (_dir, root, db) = built(RustSource::Mvp);
+    let plan = "pub struct Plan;
+impl Plan {
+    pub fn new() -> Self { todo!() }
+    pub fn change(self) -> Self { todo!() }
+    pub fn send(&self) {}
+}
+";
+    for path in ["src/one.rs", "src/two.rs"] {
+        fs::write(
+            root.join(path),
+            format!("{plan}{}", plan.replace("Plan", "Other")),
+        )
+        .unwrap();
+    }
+    fs::write(
+        root.join("src/lib.rs"),
+        "mod one;
+mod two;
+use one::Other as Plan;
+fn run() {
+    one::Plan::new().change().send();
+    two::Plan::new().change().send();
+    Plan::new().change().send();
+}
+",
+    )
+    .unwrap();
+    build_graph_from(&root, &db, RustSource::Mvp).unwrap();
+    let store = GraphStore::open(&db).unwrap();
+    for (path, line) in [("src/one.rs", 5), ("src/two.rs", 6)] {
+        let target = store
+            .symbol_by_id(id(&store, path, "Plan::send"))
+            .unwrap()
+            .unwrap();
+        let hints =
+            pixel_graph::mvp_adapter::rust_via::indirect_callers(&root, &store, &target).unwrap();
+        assert_eq!(
+            hints
+                .iter()
+                .map(|(edge, _)| edge.site_line)
+                .collect::<Vec<_>>(),
+            [line],
+            "{path}"
+        );
+    }
+}

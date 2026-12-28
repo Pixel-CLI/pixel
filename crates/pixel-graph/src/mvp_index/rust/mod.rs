@@ -162,7 +162,7 @@ use crate::mvp_index::codec;
 use crate::mvp_index::lang::{Extraction, Rules, World};
 
 /// Bumped by any change to the grammar or these rules.
-pub const VERSION: u32 = 34;
+pub const VERSION: u32 = 35;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LocalBinding {
@@ -265,6 +265,8 @@ pub enum Form {
         producer: String,
         /// Separate query-only witness for a component of a container.
         payload: String,
+        /// Constructor and intermediate methods, independent of the final payload.
+        chain: Option<Box<str>>,
     },
     /// Nothing an item could be: a local or parameter called by name, a path
     /// rooted at a generic parameter, a callee shape the rules do not read.
@@ -1047,10 +1049,13 @@ impl Context {
         };
         let mut fields = vec![tag.to_owned(), self.scope.to_string(), conjuncts(&self.cfg)];
         fields.extend(form);
-        if let Form::Method { payload, .. } = &self.form
-            && !payload.is_empty()
+        if let Form::Method { payload, chain, .. } = &self.form
+            && (!payload.is_empty() || chain.is_some())
         {
             fields.push(payload.clone());
+            if let Some(key) = chain {
+                fields.push(key.to_string());
+            }
         }
         codec::record(&fields)
     }
@@ -1091,6 +1096,7 @@ impl Context {
                 byte: None,
                 producer: field(7)?.to_owned(),
                 payload: field(8).unwrap_or_default().to_owned(),
+                chain: field(9).map(Into::into),
                 local: Some(LocalBinding {
                     at: number(field(4)?)?,
                     scope: number(field(5)?)?,
@@ -1100,6 +1106,7 @@ impl Context {
             tag @ ("method" | "guarded") => Form::Method {
                 local: None,
                 payload: field(6).unwrap_or_default().to_owned(),
+                chain: field(7).map(Into::into),
                 producer: if tag == "method" {
                     field(5)?.to_owned()
                 } else {
@@ -1892,6 +1899,7 @@ mod contract_tests {
                     local: None,
                     producer: String::new(),
                     payload: String::new(),
+                    chain: None,
                     byte: None,
                     name: "go".to_owned(),
                     receiver: Receiver::Type(TypeRef {
@@ -1918,6 +1926,7 @@ mod contract_tests {
                     local: None,
                     producer: String::new(),
                     payload: String::new(),
+                    chain: None,
                     byte: Some(71),
                     name: "run".to_owned(),
                     receiver: Receiver::Ctor {
