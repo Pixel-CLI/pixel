@@ -25,7 +25,7 @@ on:
     #     not only in its fixtures;
     #   - .agents/skills/release/: prepare.sh, which scripts/test-prepare.py
     #     runs;
-    #   - .agents/skills/pixel-retro/: lead_time.py and its contract test;
+    #   - .agents/skills/pixel-retro/: offline tests and the scripts they exercise;
     #   - .agents/skills/ultima-arena/: ultima_arena.py and its contract test;
     #   - .agents/skills/arena/: arena.sh and its offline protocol test.
     # Every other skill is excluded: no test reads it.
@@ -66,7 +66,7 @@ on:
       - ".agents/skills/rust-guidelines/**"
       # scripts/test-prepare.py and pixel-release's tests read prepare.sh:
       - ".agents/skills/release/**"
-      # test_lead_time.py, test_adherence.py:
+      # Retro contract tests:
       - ".agents/skills/pixel-retro/**"
       - ".agents/skills/ultima-arena/**"
       # offline-protocol-test.py:
@@ -190,6 +190,12 @@ jobs:
             echo "Recorded by $run_url (same UTC day). Nothing re-ran; the next content change re-runs everything."
           } >> "$GITHUB_STEP_SUMMARY"
 
+      # Only PRs have the full history. Validate frozen cases against
+      # the judged trees even after files at HEAD are renamed.
+      - name: Validate Rust benchmark paths at the judged commits
+        if: github.event_name == 'pull_request' && steps.dup.outputs.duplicate != 'true'
+        run: python3 scripts/ci/check-benchmark-paths.py
+
       - name: Classify the diff
         id: diff
         env:
@@ -264,7 +270,7 @@ jobs:
           ^eval/
           ^\.cargo/mutants\.toml$
           (^|/)Cargo\.toml$
-          ^crates/pixel-install/assets/pi-pixel\.ts$
+          ^crates/[^/]+/assets/.*\.[cm]?[jt]s$
           EOF
 
           # Only the dependency graph feeds cargo-deny; osv-scanner.toml and
@@ -514,13 +520,13 @@ jobs:
         if: ${{ needs.changes.outputs.scripts == 'true' }}
         run: python3 scripts/test-agent-ab-harness.py
 
-      - name: Retro lead-time contract (synthetic transcripts, no network)
+      - name: Arena answer scoring (offline)
         if: ${{ needs.changes.outputs.scripts == 'true' }}
-        run: python3 .agents/skills/pixel-retro/test_lead_time.py
+        run: python3 eval/arena/test_rank.py
 
-      - name: Retro adherence contract (synthetic transcripts, no network)
+      - name: Retro contracts (synthetic transcripts and action logs)
         if: ${{ needs.changes.outputs.scripts == 'true' }}
-        run: python3 .agents/skills/pixel-retro/test_adherence.py
+        run: python3 -m unittest discover -s .agents/skills/pixel-retro
 
       - name: Ultima arena contract (fake herdr and pixel, no model, no Herdr)
         if: ${{ needs.changes.outputs.scripts == 'true' }}
@@ -582,6 +588,16 @@ jobs:
       - name: Release symbols split contract (archive as built, shipped copy stripped)
         if: ${{ needs.changes.outputs.scripts == 'true' }}
         run: python3 scripts/test-split-symbols.py
+
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        if: needs.changes.outputs.scripts == 'true'
+        with:
+          node-version: 24
+          package-manager-cache: false
+
+      - name: Pi prompt and history replay (offline)
+        if: needs.changes.outputs.scripts == 'true'
+        run: node scripts/bench/pi-brief-history.mjs
 
       # The brief-gate bench parses `pixel brief` output and scores it against
       # eval/brief-gate/prompts.jsonl; the excerpt and span benches score the

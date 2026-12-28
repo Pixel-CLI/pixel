@@ -2414,6 +2414,8 @@ The allocation-budget test bounds allocations while reading request frames.
   Its pull-request path filter also includes `docs/bench/**` so benchmark
   reports receive the required status checks.
   The classifier reads both sides of renames in the PR's merge-base diff.
+  On PRs this full checkout also validates the Rust benchmark paths
+  against the Git trees pinned by each corpus (`check-benchmark-paths.py`).
   Main pushes use a shallow checkout and select every lane. Changes to
   Clippy configuration select the compile lanes. Changes to
   `scripts/ci/check-advisory-ignores.py` select the dependency checks.
@@ -2432,8 +2434,10 @@ The allocation-budget test bounds allocations while reading request frames.
     nightly diff checkpoints, coverage selection, mutants
     config, action pins, verdict gate, advisory ignores, SPDX headers, clean, CI input selection, cancel-stale sweep, embedding-model pin, release symbols split, public-claims check, harness-grid dispatch input,
     reproducible release build environment, the brief-gate bench, excavation counter and live brief A/B driver self-tests with the `eval/brief-gate/` prompt set's schema check, the `eval/` agent A/B harness against fixture CLIs), the
-    pixel-retro lead-time and adherence contracts
-    (`.agents/skills/pixel-retro/test_lead_time.py`, `test_adherence.py`), the
+    offline Pi prompt and history replay (`scripts/bench/pi-brief-history.mjs`),
+    Arena answer scoring (`eval/arena/test_rank.py`),
+    pixel-retro lead-time, adherence and slow invocation contracts
+    (discovered under `.agents/skills/pixel-retro/`), the
     ultima-arena `--self-test` and Arena's offline protocol test
     (`.agents/skills/arena/offline-protocol-test.py`: a fixture Codex rollout
     through `arena.sh receipt`, `hook_payload`, and `abort` against a fake

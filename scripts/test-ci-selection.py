@@ -84,6 +84,10 @@ class CiSelection(unittest.TestCase):
         self.assertEqual(flags["scripts"], "true")
         self.assertEqual(flags["installer"], "false")
 
+    def test_a_pi_extension_edit_runs_the_offline_replay(self):
+        self.change("crates/pixel-setup/assets/pi-brief.ts")
+        self.assertEqual(self.classify()["scripts"], "true")
+
     def test_installer_inputs_run_the_smoke(self):
         for path in (
             "scripts/release/install.sh",

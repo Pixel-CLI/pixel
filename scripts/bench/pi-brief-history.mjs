@@ -4,7 +4,7 @@
 // node scripts/bench/pi-brief-history.mjs (Node 22.13+). Offline adapter
 // replay with a fake hook. Count only Pixel content bytes, never token cost.
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { stripTypeScriptTypes } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -28,13 +28,27 @@ async function replay(mode) {
   register({ registerMessageRenderer() {}, on(name, fn) { events[name] = fn; } });
   const consume = async (messages) => (await events.context?.({ messages }))?.messages ?? messages;
   const current = mode === "current";
-  const result = await events.before_agent_start(
-    { prompt: "Where is the cache?" },
-    { cwd: root, sessionManager: { getSessionId: () => "fixture" } },
-  );
-  assert.equal(result.message.customType, "pixel-brief");
-  assert.ok(result.message.content.startsWith(current ? "dedupe=0" : "dedupe=1"));
-  assert.equal(process.env.PIXEL_BRIEF_DEDUPE, "1");
+  const ctx = { cwd: root, sessionManager: { getSessionId: () => "fixture" } };
+  const payload = join(root, "payload.json");
+  const skill = '<skill name="style" location="/test/style">\nSkill instructions\n</skill>';
+  const question = "Where is the cache?";
+  // Pi can prepend a skill to user text. Capture what actually reaches the
+  // hook, including unwanted calls for a missing prompt or a bare skill.
+  const skipped = Symbol("no hook call");
+  const received = [];
+  for (const event of [{}, { prompt: skill }, { prompt: question }, { prompt: skill + "\n\n" + question }]) {
+    const result = await events.before_agent_start(event, ctx);
+    if (!existsSync(payload)) {
+      received.push(skipped);
+      continue;
+    }
+    received.push(JSON.parse(readFileSync(payload, "utf8")).prompt);
+    rmSync(payload);
+    assert.equal(result.message.customType, "pixel-brief");
+    assert.ok(result.message.content.startsWith(current ? "dedupe=0" : "dedupe=1"));
+    assert.equal(process.env.PIXEL_BRIEF_DEDUPE, "1");
+  }
+  assert.deepEqual(received, [skipped, skipped, question, question]);
 
   const history = [];
   const totals = [];
@@ -62,7 +76,7 @@ async function replay(mode) {
 }
 
 try {
-  writeFileSync(hook, '#!/bin/sh\ncat >/dev/null\nprintf \'{"context":"dedupe=%s"}\\n\' "$PIXEL_BRIEF_DEDUPE"\n', { mode: 0o700 });
+  writeFileSync(hook, '#!/bin/sh\ncat >payload.json\nprintf \'{"context":"dedupe=%s"}\\n\' "$PIXEL_BRIEF_DEDUPE"\n', { mode: 0o700 });
   const normal = await replay(undefined);
   assert.deepEqual(normal, [7000, 15000, 23000, 31200, 45000]);
   assert.deepEqual(await replay("unknown"), normal);
