@@ -122,3 +122,19 @@ Repetition can reuse the provider cache. These are CLI-reported costs,
 without invoice reconciliation or simulated first-use adjustments.
 This pilot covers one host and one question. The complete 56-question
 paired benchmark and live attribution on other hosts remain open.
+
+## Can the cited lines replace later reads?
+
+Test a second idea offline before spending more on trials. Require at least
+one fully replaceable Read per enabled session, preserving every requested
+line. For each Read, use the requested offset and limit capped at EOF.
+Intersect path, line number and trimmed text with numbered context excerpts.
+The [17 reads](read-coverage.csv) in the current and short arms requested
+122 and 669 lines respectively, counting repetitions. Neither arm had
+even a partial intersection. For instance, short-1 requested models.py
+lines 360–379 while the brief showed 424–451 and 699–720. Other reads included sessions.py and auth.py. The with_helpers column is identical here
+because the helper variant applies only to the separate ripgrep trial.
+
+Reject a read substitution on this evidence. That leaves open whether
+an agent would voluntarily narrow a read when prompted. The offline
+calculation makes no assumption about the cost of a new live run.
