@@ -1775,3 +1775,51 @@ fn alias() { use crate::fetch as other; pass(&other); }
         ]
     );
 }
+
+#[test]
+fn opposite_cfg_methods_require_the_callers_own_guard_and_first_receiver() {
+    let source = "generate!(); struct Dir;
+impl Dir {
+    #[cfg(not(windows))] fn link_dir(&self) {}
+    #[cfg(windows)] fn link_dir(&self) {}
+    #[cfg(not(windows))] fn unix_like(&self) { self.link_dir(); }
+    #[cfg(windows)] fn windows_only(&self) { self.link_dir(); }
+    fn shared(&self) { self.link_dir(); }
+    #[cfg(windows)] fn borrow(&mut self) { self.link_dir(); }
+}";
+    let resolve = |body: &str| calls(&[("Cargo.toml", APP), ("src/lib.rs", body)]);
+    assert_eq!(
+        resolve(source),
+        [
+            edge(
+                "Dir::unix_like",
+                "self.link_dir",
+                Some("src/lib.rs#Dir::link_dir#method")
+            ),
+            edge(
+                "Dir::windows_only",
+                "self.link_dir",
+                Some("src/lib.rs#Dir::link_dir#method~2")
+            ),
+            edge("Dir::shared", "self.link_dir", None),
+            edge("Dir::borrow", "self.link_dir", None),
+        ]
+    );
+    // An independent predicate can be true alongside windows. A third
+    // declaration or a rewriting attribute invalidates the proof too.
+    for variant in [
+        source.replacen("not(windows)", "test", 1),
+        source.replacen("not(windows)", "not(test)", 1),
+        source.replacen("not(windows)", "all(not(windows),test)", 1),
+        source.replacen(
+            "impl Dir {",
+            "impl Dir { #[cfg(extra)] fn link_dir(&self) {}",
+            1,
+        ),
+        source.replacen("fn link_dir", "#[rewrite] fn link_dir", 1),
+    ] {
+        let edges = resolve(&variant);
+        assert_eq!(edges.len(), 4);
+        assert!(edges.iter().all(|e| e.2.is_none()), "{variant}: {edges:?}");
+    }
+}

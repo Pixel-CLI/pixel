@@ -160,7 +160,7 @@ use crate::mvp_index::codec;
 use crate::mvp_index::lang::{Extraction, Rules, World};
 
 /// Bumped by any change to the grammar or these rules.
-pub const VERSION: u32 = 14;
+pub const VERSION: u32 = 15;
 
 pub struct Rust;
 

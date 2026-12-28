@@ -966,6 +966,9 @@ envelope talks to the daemon socket directly.
   as a borrowed argument (`pass(&fetch)`) as a reference. Rename checks
   the file hash and the identifier at its stored byte, leaving local
   parameters and other names on the same line intact.
+  Rust rule version 15 and graph extractor 67 distinguish two same-impl
+  inherent methods gated by a bare option and its negation. A first-step
+  self call must carry exactly one side. Shared callers stay unresolved.
   Where pixel-mvp cannot index (no
   `Cargo.toml` at the root, the root is not the top level of a git work
   tree, a tracked `.pixel/`), the graph keeps this resolver's Rust edges
