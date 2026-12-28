@@ -2287,8 +2287,11 @@ The allocation-budget test bounds allocations while reading request frames.
   daemon. Opt-in caching retains only text shards/state and the code graph,
   refreshed before use and validated before saving. Opt-in global setup installs
   the pinned binary's agent integrations on disposable runners.
-  `setup-pixel.yml` smoke-tests real releases on Linux x64/ARM64 and
-  macOS ARM64; `scripts/test-setup-pixel.py` checks installer failure contracts.
+  `setup-pixel.yml` smoke-tests real releases on Linux x64/ARM64 on relevant
+  PRs, main pushes and manual runs. Its nightly run tests macOS ARM64 only.
+  `scripts/test-setup-pixel.py` checks installer failure contracts.
+- `plugins-install.yml` tests the released plugins against the current CLI
+  on Linux x64/ARM64 and Intel macOS. The nightly run adds Apple Silicon.
 - After publication, `release.yml`'s `virustotal` job submits the three
   release archives to VirusTotal and appends a link to each report (by
   sha256) to the release notes; without the `VT_API_KEY` secret it only emits
@@ -2421,7 +2424,8 @@ The allocation-budget test bounds allocations while reading request frames.
   signed Sigstore bundle ships as the release asset `pixel-<tag>.intoto.jsonl`,
   the suffix Scorecard's Signed-Releases check reads as provenance, and the
   smoke test verifies it, the archive and its SBOM with `gh attestation
-  verify`, with and without `--bundle`), `homebrew-core.yml` (Linux on relevant PRs, macOS and Linux weekly/on demand; that formula
+  verify`, with and without `--bundle`), `homebrew-core.yml` (Linux on relevant
+  PRs and on demand, macOS ARM64 and Linux on Mondays at 04:23 UTC; that formula
   built from source, `brew test`, `brew audit --strict --new`, on macOS and
   Linux),
   `board-event.yml` (a secret-free PR signal) and `board-sync.yml`

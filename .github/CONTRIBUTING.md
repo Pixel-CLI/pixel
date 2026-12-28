@@ -187,9 +187,10 @@ the push to `main` builds both profiles on Linux and only `release` on macOS, `r
 commands, each in its own job and cache entry (`release-<target>`, which
 the tag's build restores, and `dev-release-<target>`, which pull requests
 restore).
-Homebrew source validation runs on Linux for relevant PRs and on both Linux
-and macOS weekly or through manual dispatch. macOS failures can therefore
-first surface after an ordinary PR merges; the main release build must pass before tagging.
+Homebrew source validation runs on Linux for relevant PRs and manual runs.
+Apple Silicon checks run overnight (plugins and setup nightly, Homebrew
+weekly) and after release publication. A platform-specific failure can
+first surface after merge. The main release build must pass before tagging.
 When GitHub has no machine for a job, `.github/workflows/rerun-unassigned.yml`
 reruns the failed jobs, up to eight attempts; it never retries a job that ran.
 To reproduce it locally:

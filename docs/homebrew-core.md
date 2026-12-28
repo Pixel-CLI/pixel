@@ -17,7 +17,7 @@ GitHub serves for the tag.
 | a DFSG-compatible licence | MIT (`LICENSE`, `license "MIT"`) |
 | a test that exercises the software | `brew test` indexes a Python file and searches it, offline, with `PIXEL_DAEMON_AUTO_START=0` so no daemon outlives the test |
 | no manual install steps, nothing written outside the keg | no caveats, no `post_install`; `pixel setup` (agent wiring in the user's home) is documented as the user's own step |
-| `brew style`, `brew audit --strict --new` clean | `.github/workflows/homebrew-core.yml` builds the formula from a `git archive` of the tree on macOS and Linux, runs `brew test`, `brew linkage --test`, `brew style` and `brew audit --strict --new`, on every change to its inputs and weekly |
+| `brew style`, `brew audit --strict --new` clean | `.github/workflows/homebrew-core.yml` builds the formula from a `git archive` of the tree and runs `brew test`, `brew linkage --test`, `brew style` and `brew audit --strict --new` on Linux for relevant PRs and manual runs, and on Linux and macOS weekly |
 | `livecheck` and `head` | both declared |
 | a free name | `pixel` is neither a formula nor a cask (formulae.brew.sh API, 2026-09-30) |
 

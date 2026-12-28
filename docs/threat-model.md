@@ -427,11 +427,13 @@ the temporary executable's absolute path.
 
 Pull requests run `ci.yml`, `cross-build.yml`, `codeql.yml`,
 `fuzz.yml` and the others listed in ARCHITECTURE.md, "Testing and gates".
-Ordinary PRs use Linux cross-build and Homebrew checks. Native macOS release
-validation runs on main before tagging and on maintenance release PRs; native
-Homebrew validation runs weekly or manually. A macOS-specific regression in an
-ordinary PR can therefore be detected only after merge. The release build and
-its native packaging checks remain in place; permissions and secrets are unchanged.
+Ordinary PRs use Linux cross-build and Homebrew checks. Intel macOS builds
+the ARM64 binary on main and maintenance release PRs and tests Intel plugins
+on relevant changes. Apple Silicon runs the plugin and setup action checks
+nightly on the default branch and the Homebrew build weekly. These jobs
+have read-only contents access. ARM64 macOS regressions can therefore surface
+after merge. The release smoke still executes the published binary on Apple
+Silicon. Permissions and secrets are unchanged.
 The `ci.yml` pull-request path filter excludes most documentation but includes
 `docs/bench/**`, so benchmark-report changes still receive the required CI
 status checks through the existing `pull_request` workflow and permissions.

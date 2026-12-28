@@ -33,7 +33,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: homebrew-core-${{ github.ref }}
+  # A manual Linux check must not cancel the weekly Apple Silicon build.
+  group: homebrew-core-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -54,8 +55,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Linux validates each relevant PR; native Homebrew runs weekly/on demand.
-        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-26.04"]' || '["macos-15", "ubuntu-26.04"]') }}
+        # The weekly overnight run also builds natively on Apple Silicon.
+        os: ${{ fromJSON(github.event_name == 'schedule' && '["macos-15", "ubuntu-26.04"]' || '["ubuntu-26.04"]') }}
     env:
       HOMEBREW_NO_AUTO_UPDATE: "1"
       HOMEBREW_NO_INSTALL_CLEANUP: "1"
