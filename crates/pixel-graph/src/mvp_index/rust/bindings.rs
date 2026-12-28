@@ -400,6 +400,13 @@ pub fn receiver(
                 }
                 Receiver::Unknown
             }
+            None if text(w.src, value).starts_with(char::is_uppercase) => {
+                return (
+                    Receiver::Unknown,
+                    None,
+                    format!("unit {}", text(w.src, value)),
+                );
+            }
             _ => Receiver::Unknown,
         },
         "call_expression" | "struct_expression" | "try_expression" => {

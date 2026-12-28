@@ -1,0 +1,1 @@
+**graph:** Rust `who-calls` can now suggest a method through a declared field, a shared accessor, a function imported in the local block or a unit struct. The suggestions stay probable and outside rename.

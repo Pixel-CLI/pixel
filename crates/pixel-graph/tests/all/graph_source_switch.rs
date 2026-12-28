@@ -3239,3 +3239,100 @@ impl Probe for Other { fn active(&self) -> bool { false } }
         "changing only the field or parameter type retires the caller"
     );
 }
+
+#[test]
+fn rust_method_pairs_need_an_independent_receiver_witness_on_every_relink() {
+    const LIB: &str = "mod work;
+use work::*;
+fn run() {
+    use crate::work::produce; let source = unknown();
+    source.endpoint().transmit();
+    source.payload.commit();
+    let result = produce();
+    result.commit();
+    Online.flush();
+}
+fn unknown() -> Source { Source { payload: Batch } }
+";
+    const WORK: &str = "pub struct Channel;
+pub trait SendData { fn transmit(&self); }
+impl SendData for Channel { fn transmit(&self) {} }
+pub struct Source { pub payload: Batch }
+impl Source { pub fn endpoint(&self) -> &Channel { &Channel } }
+pub struct Batch;
+impl Batch { pub fn commit(&self) {} }
+pub fn produce() -> Batch { Batch }
+pub struct Online;
+pub struct Offline;
+pub trait Flush { fn flush(&self); }
+impl Flush for Online { fn flush(&self) {} }
+impl Flush for Offline { fn flush(&self) {} }
+";
+    let (_dir, root, db) = built(RustSource::Mvp);
+    let lib = "src/lib.rs";
+    let work = "src/work.rs";
+    fs::write(root.join(lib), LIB).unwrap();
+    fs::write(root.join(work), WORK).unwrap();
+    build_graph_from(&root, &db, RustSource::Mvp).unwrap();
+    let check = |method: &str, expected: &[u32]| {
+        let store = GraphStore::open(&db).unwrap();
+        let target = store
+            .symbol_by_id(id(&store, work, method))
+            .unwrap()
+            .unwrap();
+        let caller = id(&store, lib, "run");
+        let mut lines = Vec::new();
+        for (edge, label) in
+            pixel_graph::mvp_adapter::rust_via::indirect_callers(&root, &store, &target).unwrap()
+        {
+            assert_eq!(
+                (edge.src_id, edge.dst_id, edge.tier, edge.site_byte),
+                (caller, target.id, Tier::Probable, None)
+            );
+            assert!(
+                label.contains(method.split_once("::").unwrap().0),
+                "{label}"
+            );
+            lines.push(edge.site_line);
+        }
+        lines.sort_unstable();
+        assert_eq!(lines, expected, "{method}");
+        assert!(
+            store
+                .edges_to(target.id, Some(EdgeKind::Calls))
+                .unwrap()
+                .is_empty()
+        );
+    };
+    check("Channel::transmit", &[5]);
+    check("Batch::commit", &[6, 8]);
+    check("Online::flush", &[9]);
+    check("Offline::flush", &[]);
+    let save = |file: &str, text: &str| {
+        fs::write(root.join(file), text).unwrap();
+        update_file(&root, &db, file).unwrap();
+    };
+    // A tuple constructor is a value too, but calling a method on
+    // that function cannot dispatch to an instance of Online.
+    save(work, &WORK.replace("struct Online;", "struct Online(u8);"));
+    check("Online::flush", &[]);
+    save(
+        work,
+        &WORK
+            .replace("&Channel", "&mut Channel")
+            .replace("payload: Batch", "payload: Other")
+            .replace("-> Batch", "-> Other"),
+    );
+    check("Channel::transmit", &[]);
+    check("Batch::commit", &[]);
+    save(
+        lib,
+        &LIB.replace("Online.flush()", "let Online = other(); Online.flush()"),
+    );
+    check("Online::flush", &[]);
+    save(
+        work,
+        &format!("{WORK}impl Source {{ fn commit(&self) {{}} }}"),
+    );
+    check("Batch::commit", &[]);
+}

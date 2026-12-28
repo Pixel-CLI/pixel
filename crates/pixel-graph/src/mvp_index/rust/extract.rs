@@ -701,6 +701,20 @@ impl<'a> Walker<'a> {
         let Some(outer) = layer.path.last() else {
             return;
         };
+        // A shared reference may also lead to a method of a local trait
+        // implemented on an external type. Keep it separate so a competing
+        // accessor cannot invalidate an existing named-result hint.
+        if method
+            && refs == [false]
+            && !layer.dynamic
+            && outer != "Self"
+            && !name.replace('_', "").eq_ignore_ascii_case(outer)
+        {
+            self.facts
+                .outputs
+                .push((format!("&.{name}()"), outer.clone()));
+            return;
+        }
         // Fluent setters returning &mut Builder and blanket Self results
         // supply no independent clue. Keep named accessors such as
         // binary_detection() -> &BinaryDetection.
