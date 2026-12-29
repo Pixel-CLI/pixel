@@ -377,6 +377,64 @@ pub fn wire(index: &mut Index<'_>, roots: &[usize]) -> Links {
     links
 }
 
+fn standalone_root(index: &Index<'_>, file: usize) -> bool {
+    index.sole_instance(file, 0).is_some_and(|id| {
+        let module = &index.tree.modules[id];
+        module.krate.is_none() && module.parent.is_none()
+    })
+}
+
+fn reserved(name: &str) -> bool {
+    matches!(
+        name,
+        "core" | "alloc" | "std" | "proc_macro" | "crate" | "self" | "super"
+    )
+}
+
+// A standalone main can receive a sibling library through rustc --extern
+// (Rust Reference, "Extern prelude"). Require a qualified call and one
+// public function at that library root. No Cargo target, declared child,
+// competing import or differently named extern can supply this hint.
+fn standalone(
+    index: &Index<'_>,
+    file: usize,
+    krate: &str,
+    choices: &[(usize, usize)],
+) -> Option<(usize, usize)> {
+    use crate::mvp_index::rust::Leaf;
+    let source = &index.files[file];
+    let dir = source.path.strip_suffix("/main.rs")?;
+    if !standalone_root(index, file) || reserved(krate) {
+        return None;
+    }
+    let parent = dir.rsplit_once('/').map_or("", |(parent, _)| parent);
+    let sibling = if parent.is_empty() {
+        format!("{krate}/lib.rs")
+    } else {
+        format!("{parent}/{krate}/lib.rs")
+    };
+    let lib = *index.by_path.get(sibling.as_str())?;
+    if dir.rsplit('/').next()? == krate
+        || index.tree.libs.contains_key(krate)
+        || source.facts.uses.iter().any(|u| {
+            (u.local.as_deref() == Some(krate) || u.leaf == Leaf::Glob) && !cfg::is_false(&u.cfg)
+        })
+        || source.facts.items.iter().any(|i| {
+            i.name == krate && !cfg::is_false(&i.cfg)
+                && !matches!(&i.kind, ItemKind::ExternCrate { krate: k } if k == krate && i.scope == 0 && i.cfg.is_empty())
+        })
+    {
+        return None;
+    }
+    if !standalone_root(index, lib) {
+        return None;
+    }
+    let mut found = choices.iter().filter(|(f, _)| *f == lib);
+    let &(_, i) = found.next()?;
+    let item = &index.files[lib].facts.items[i];
+    (found.next().is_none() && item.vis == Vis::Public && item.cfg.is_empty()).then_some((lib, i))
+}
+
 /// Where the strict lookup abstained, use the fallback's file-module rule
 /// only for a complete library path. A literal child can inherit the path
 /// through its parent's explicit import. Neither case supplies rename edges.
@@ -399,7 +457,13 @@ pub fn function_hints(index: &Index<'_>, proven: &[Option<usize>]) -> Vec<mvp_mo
                 .or_insert(Some(file));
         }
     }
-    if libraries.is_empty() {
+    if libraries.is_empty()
+        && !index
+            .files
+            .iter()
+            .enumerate()
+            .any(|(i, f)| f.path.ends_with("/main.rs") && standalone_root(index, i))
+    {
         return vec![];
     }
     let mut functions: HashMap<_, Vec<_>> = HashMap::default();
@@ -450,18 +514,27 @@ pub fn function_hints(index: &Index<'_>, proven: &[Option<usize>]) -> Vec<mvp_mo
             let src = *index.symbols.get(edge.src.as_str())?;
             let file = *index.by_path.get(index.world.symbols[src].file.as_str())?;
             if cfg::is_false(&cfg)
-                || shadowed(file, head)
                 || index.sole_instance(file, scope)? != index.sole_instance(file, 0)?
             {
                 return None;
             }
+            if path.len() == 1
+                && let Some((lib, i)) = standalone(index, file, head, choices)
+            {
+                let dst = index.symbol(Def::Item(lib, i as u32))?;
+                return Some(CallHint {
+                    src: edge.src.clone(),
+                    line: edge.line,
+                    dst: index.world.symbols[dst].uid.clone(),
+                    evidence: CallEvidence::CrateRoot(index.files[lib].path.to_owned()),
+                });
+            }
+            if shadowed(file, head) {
+                return None;
+            }
             let origin = expand_parent_import(index, file, &mut path)?;
             let krate = path.first()?;
-            if matches!(
-                krate.as_str(),
-                "core" | "alloc" | "std" | "proc_macro" | "crate" | "self" | "super"
-            ) || shadowed(origin, krate)
-            {
+            if reserved(krate) || shadowed(origin, krate) {
                 return None;
             }
             let source = index.files[origin].path;

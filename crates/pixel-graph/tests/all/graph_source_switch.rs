@@ -6562,3 +6562,206 @@ impl Map {
     build_graph_from(&root, &db, RustSource::Mvp).unwrap();
     check(&[]);
 }
+
+#[test]
+fn a_blocked_companion_preserves_rust_callers_when_an_old_index_returns() {
+    const LIB: &str = "pub mod paths;
+use paths::Jar; pub mod store;
+macro_rules! add { () => {} }
+add!();
+pub fn pour(j: Jar) -> u8 { j.size() }
+";
+    const TARGET: &str = "pub struct Jar;
+impl Jar { pub fn size(&self) -> u8 { 11 } }
+";
+    let (_dir, root, db) = built(RustSource::Mvp);
+    let lib = "src/lib.rs";
+    let path = "src/paths.rs";
+    let third = "src/store.rs";
+    fs::write(root.join(lib), LIB).unwrap();
+    fs::write(root.join(path), TARGET).unwrap();
+    build_graph_from(&root, &db, RustSource::Mvp).unwrap();
+    let hits = || {
+        let store = GraphStore::open(&db).unwrap();
+        assert_eq!(
+            store.meta_get(GRAPH_SOURCE_KEY).unwrap(),
+            Some(mvp_source())
+        );
+        let jar = id(&store, path, "Jar::size");
+        let target = store.symbol_by_id(jar).unwrap().unwrap();
+        let pour = id(&store, lib, "pour");
+        let found =
+            pixel_graph::mvp_adapter::rust_via::indirect_callers(&root, &store, &target).unwrap();
+        assert!(
+            store
+                .edges_to(jar, Some(EdgeKind::Calls))
+                .unwrap()
+                .is_empty()
+        );
+        found
+            .into_iter()
+            .map(|(edge, label)| {
+                assert_eq!(
+                    (edge.src_id, edge.dst_id, edge.tier, edge.site_byte),
+                    (pour, jar, Tier::Probable, None)
+                );
+                assert_eq!(label, "unexpanded macro");
+                edge.site_line
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(hits(), [5]);
+    let index = root.join(".pixel/.pixel-mvp");
+    let held = root.join(".pixel/held");
+    fs::rename(&index, &held).unwrap();
+    fs::write(&index, "blocked").unwrap();
+    fs::write(root.join(lib), format!("\n{LIB}")).unwrap();
+    update_file(&root, &db, lib).unwrap();
+    assert_eq!(hits(), [6]);
+    assert_eq!(fs::read_to_string(&index).unwrap(), "blocked");
+    fs::remove_file(&index).unwrap();
+    fs::rename(&held, &index).unwrap();
+    assert_eq!(hits(), [6], "the returning index still has line 5");
+    // A temporary graph must check the whole tree even if a companion
+    // has returned. This edit changes neither endpoint.
+    fs::write(root.join(third), "pub struct Other;").unwrap();
+    assert!(hits().is_empty());
+    update_file(&root, &db, third).unwrap();
+    assert_eq!(hits(), [6]);
+    // With durable writes back, the graph must again respect a newer
+    // companion even if the source tree returns to the previous bytes.
+    fs::write(root.join(third), "pub struct Extra;").unwrap();
+    refresh(&root, &root.join(".pixel")).unwrap();
+    fs::write(root.join(third), "pub struct Other;").unwrap();
+    assert!(hits().is_empty());
+    fs::rename(&index, &held).unwrap();
+    fs::write(&index, "blocked").unwrap();
+    build_graph_from(&root, &db, RustSource::Mvp).unwrap();
+    assert_eq!(hits(), [6]);
+    assert_eq!(fs::read_to_string(&index).unwrap(), "blocked");
+    fs::remove_file(&index).unwrap();
+    fs::rename(&held, &index).unwrap();
+    assert_eq!(hits(), [6], "full builds also remember their source");
+}
+
+#[test]
+fn the_result_of_a_module_function_keeps_its_caller_when_storage_fails() {
+    // The V1 fallback surfaced helper -> Store::len. The same link
+    // must survive both index locations without becoming a rename site.
+    let (_dir, root, db) = built(RustSource::Mvp);
+    let lib = "src/util.rs";
+    let path = "src/store.rs";
+    let hits = |owner: &str| {
+        let store = GraphStore::open(&db).unwrap();
+        let method = id(&store, path, &format!("{owner}::len"));
+        let target = store.symbol_by_id(method).unwrap().unwrap();
+        let helper = id(&store, lib, "helper");
+        let callers =
+            pixel_graph::mvp_adapter::rust_via::indirect_callers(&root, &store, &target).unwrap();
+        assert!(
+            !store
+                .edges_to(method, Some(EdgeKind::Calls))
+                .unwrap()
+                .iter()
+                .any(|e| e.src_id == helper)
+        );
+        let plan = pixel_graph::rename::plan(&store, &root, &target, "count_items").unwrap();
+        assert!(!plan.files.contains_key(lib));
+        callers
+            .into_iter()
+            .filter(|(e, _)| e.src_id == helper)
+            .map(|(e, label)| {
+                assert_eq!(
+                    (e.dst_id, e.site_line, e.tier, e.site_byte),
+                    (method, 2, Tier::Probable, None)
+                );
+                label
+            })
+            .collect::<Vec<_>>()
+    };
+    let expected = ["unique method, crate::store::open() -> Store"];
+    assert_eq!(hits("Store"), expected);
+    let index = root.join(".pixel/.pixel-mvp");
+    fs::rename(&index, root.join(".pixel/held")).unwrap();
+    fs::write(&index, "blocked").unwrap();
+    build_graph_from(&root, &db, RustSource::Mvp).unwrap();
+    assert_eq!(hits("Store"), expected);
+    fs::write(root.join("src/lib.rs"), "pub mod store; pub mod util;").unwrap();
+    update_file(&root, &db, "src/lib.rs").unwrap();
+    assert_eq!(hits("Store"), expected);
+    let source = fs::read_to_string(root.join(path)).unwrap();
+    let changed = format!(
+        "{}\npub struct Other; impl Other {{ pub fn len(&self) -> usize {{ 2 }} }}",
+        source
+            .replace("open() -> Store", "open() -> Other")
+            .replace("Store { n: 1 }", "Other")
+    );
+    fs::write(root.join(path), changed).unwrap();
+    assert!(hits("Store").is_empty());
+    update_file(&root, &db, path).unwrap();
+    assert!(hits("Store").is_empty());
+    assert_eq!(
+        hits("Other"),
+        ["unique method, crate::store::open() -> Other"]
+    );
+    fs::write(
+        root.join(lib),
+        "pub fn helper() -> usize {\n    other::store::open().len()\n}",
+    )
+    .unwrap();
+    update_file(&root, &db, lib).unwrap();
+    assert!(hits("Other").is_empty());
+}
+
+#[test]
+fn standalone_rustc_inputs_keep_qualified_calls_out_of_rename() {
+    // rustc --crate-type=rlib --crate-name=pkg pkg/lib.rs
+    // rustc --edition=2021 --extern pkg=libpkg.rlib bin/main.rs
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    crate::mvp_adapter::git(&root, &["init", "-q"]);
+    let db = root.join(".pixel/graph.db");
+    let src = "bin/main.rs";
+    let dst = "pkg/lib.rs";
+    let caller = "fn main() { pkg::serve() }";
+    for (path, body) in [
+        ("Cargo.toml", "[workspace]"),
+        (".pixel/.pixel-mvp", "blocked"),
+        (src, caller),
+        (dst, "pub fn serve() {}"),
+    ] {
+        fs::create_dir_all(root.join(path).parent().unwrap()).unwrap();
+        fs::write(root.join(path), body).unwrap();
+    }
+    crate::mvp_adapter::git(&root, &["add", "Cargo.toml", "bin", "pkg"]);
+    build_graph_from(&root, &db, RustSource::Mvp).unwrap();
+    let check =
+        |line, n| check_layout_call(&root, &db, (dst, "serve"), (src, "main", line), &[dst], n);
+    check(1, 1);
+    for (prefix, n) in [
+        ("extern crate pkg;", 1),
+        ("extern crate another as pkg;", 0),
+        ("mod pkg { pub fn serve() {} }", 0),
+        ("use other::pkg;", 0),
+        ("use other::*;", 0),
+        ("", 1),
+    ] {
+        fs::write(root.join(src), format!("{prefix}\n{caller}")).unwrap();
+        update_file(&root, &db, src).unwrap();
+        check(2, n);
+    }
+    fs::write(root.join(dst), "fn serve() {}").unwrap();
+    update_file(&root, &db, dst).unwrap();
+    check(2, 0);
+    fs::write(root.join(dst), "pub fn serve() {}").unwrap();
+    update_file(&root, &db, dst).unwrap();
+    check(2, 1);
+    // A package target has its own dependency list.
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname='app'\nversion='0.1.0'\n[[bin]]\nname='app'\npath='bin/main.rs'\n",
+    )
+    .unwrap();
+    build_graph_from(&root, &db, RustSource::Mvp).unwrap();
+    check(2, 0);
+}

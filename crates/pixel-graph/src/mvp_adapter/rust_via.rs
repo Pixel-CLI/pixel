@@ -151,16 +151,16 @@ pub(super) fn publish(
 }
 
 // The index normally supplies a cheap generation check. If it has
-// disappeared, prove the same generation from the full set of inputs,
-// including files other than the two endpoints. Never recreate state
-// during a query or accept an explicitly different generation.
-fn matches_generation(root: &Path, generation: &str) -> bool {
+// disappeared or never backed these rows, prove the same generation
+// from all inputs, including files other than the two endpoints. Never
+// recreate state during a query.
+fn matches_generation(root: &Path, generation: &str, temporary: bool) -> bool {
     use crate::mvp_index;
     use mvp_model::Graph;
     if pixel_git::sidecar::check(root).is_err() {
         return false;
     }
-    if let Ok(index) = mvp_store::Store::open(&pixel_git::sidecar::dir(root)) {
+    if !temporary && let Ok(index) = mvp_store::Store::open(&pixel_git::sidecar::dir(root)) {
         return index.provenance().is_ok_and(|p| p.generation == generation);
     }
     let Ok(repo) = mvp_index::discover(root) else {
@@ -211,7 +211,10 @@ fn add_index_hints(
     else {
         return Ok(());
     };
-    if super::indexed_source(root, &file).is_none() || !matches_generation(root, &generation) {
+    let temporary = store.meta_get(super::RUST_TEMPORARY_KEY)?.as_deref() == Some("true");
+    if super::indexed_source(root, &file).is_none()
+        || !matches_generation(root, &generation, temporary)
+    {
         return Ok(());
     }
     let Ok(callers) = serde_json::from_str::<Vec<Hint>>(&json) else {

@@ -1195,6 +1195,25 @@ envelope talks to the daemon socket directly.
   UID with each hint. Incoming queries check that declaration, caller
   and implementation against the indexed files. Direct edges and rename
   still use the original resolution.
+  Rust rule 59 preserves a probable caller such as `store::open().len()`
+  when the qualified function resolves, its owned return type resolves
+  in the declaring module and the Rust method probe identifies a single
+  target from the caller. This adds no direct edge or rename occurrence.
+  Rust rule 60 also preserves qualified calls from a standalone
+  `main.rs` to a public function in a sibling `name/lib.rs` when the
+  path names that library. Both roots must be detached from Cargo
+  targets and file modules. A competing binding blocks the suggestion.
+  This models a possible rustc `--extern` input for navigation only.
+  With graph extractor 112, if the companion fails to refresh, the
+  Rust build retries in a temporary directory with the same Git root
+  and state safety checks. This index has no preceding generation, so
+  an incremental update projects all Rust rows again. The graph records
+  `rust_mvp_temporary` with that generation. For temporary rows,
+  `who-calls` checks the generation against all source inputs even if
+  an old companion has since returned. A successful persistent update
+  restores the usual index check. Ruby hybrid reads require persistent
+  state. A failed shared update still rolls back both languages, and a
+  full build can use temporary Rust resolution alongside Ruby V1.
   The graph still uses its fallback when there is no `Cargo.toml` at
   the root, the root is not the top level of a Git worktree, or Git
   tracks `.pixel/`. It keeps this resolver's Rust edges

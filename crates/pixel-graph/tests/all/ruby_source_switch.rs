@@ -391,3 +391,39 @@ fn an_update_elsewhere_that_makes_pixel_mvp_abstain_gives_the_site_back_to_this_
     );
     assert_eq!(decisions(&db), decisions(&reference(&root)));
 }
+
+#[test]
+fn a_temporary_rust_index_cannot_back_a_ruby_hybrid_merge() {
+    let (_dir, root, db) = built(RubySource::Hybrid);
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname='fx'\nversion='0.1.0'\n",
+    )
+    .unwrap();
+    fs::create_dir_all(root.join("src")).unwrap();
+    let lib = "src/lib.rs";
+    let source = "pub fn first() { second() }\npub fn second() {}\n";
+    fs::write(root.join(lib), source).unwrap();
+    build_graph_sources(&root, &db, RustSource::Mvp, RubySource::Hybrid).unwrap();
+    let before = decisions(&db);
+    let companion = root.join(".pixel/.pixel-mvp");
+    fs::rename(&companion, root.join(".pixel/held")).unwrap();
+    fs::write(&companion, "blocked").unwrap();
+    fs::write(root.join(lib), format!("\n{source}")).unwrap();
+    // The failed update must roll back both halves of a shared graph.
+    assert!(update_file(&root, &db, lib).is_err());
+    assert_eq!(decisions(&db), before);
+    build_graph_sources(&root, &db, RustSource::Mvp, RubySource::Hybrid).unwrap();
+    let store = GraphStore::open(&db).unwrap();
+    assert!(pixel_graph::mvp_adapter::rust_is_walled(&store).unwrap());
+    assert_eq!(
+        store.meta_get(RUBY_SOURCE_KEY).unwrap().as_deref(),
+        Some(RUBY_MVP_UNAVAILABLE)
+    );
+    assert_eq!(store.meta_get(RUBY_GENERATION_KEY).unwrap(), None);
+    let reference = root.join(".pixel/reference.db");
+    build_graph_sources(&root, &reference, RustSource::Mvp, RubySource::V1).unwrap();
+    assert_eq!(edges(&db), edges(&reference));
+    assert!(edges(&db).contains(&"Card#label -> Book#title @8 calls probable - title".to_owned()));
+    assert_eq!(fs::read_to_string(&companion).unwrap(), "blocked");
+}
