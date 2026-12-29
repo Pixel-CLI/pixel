@@ -504,6 +504,7 @@ pub fn receiver(
 ) -> (Receiver, Option<super::LocalBinding>, String) {
     let mut local = None;
     let mut origin = Some(value);
+    let mut iterated = None;
     let receiver = match value.kind() {
         "self" => self_receiver(w, call),
         "field_expression" => named_fields(w, call, value).unwrap_or(Receiver::Unknown),
@@ -521,6 +522,9 @@ pub fn receiver(
                     _ => false,
                 };
                 if eligible && !binding.has_error() {
+                    if binding.kind() == "for_expression" {
+                        iterated = slice_origin(w, binding, value);
+                    }
                     // Destructuring, iteration and match arms bind a component,
                     // not the value returned by the expression.
                     origin = binding
@@ -557,8 +561,55 @@ pub fn receiver(
     let producer = origin
         .filter(|_| receiver == Receiver::Unknown)
         .and_then(|v| producer(w.src, v))
+        .or(iterated)
         .unwrap_or_default();
     (receiver, local, producer)
+}
+
+// Rust Reference, "Iterator loops". The binding is the element, or
+// the second field of (index, element) for enumerate. A filtered loop
+// or earlier exit may restrict which elements reach the call.
+fn slice_origin(w: &Walker, binding: Node, value: Node) -> Option<String> {
+    let source = binding.child_by_field_name("value")?;
+    let pattern = binding.child_by_field_name("pattern")?;
+    let iter = types::compact(w.src, source);
+    let (constant, tail) = iter.split_once(".iter()")?;
+    let name = text(w.src, value);
+    let ok = match tail {
+        "" | ".copied()" => {
+            let pat = types::compact(w.src, pattern);
+            pat == name || pat.strip_prefix('&') == Some(name.as_str())
+        }
+        ".enumerate()" if pattern.kind() == "tuple_pattern" => {
+            // The wildcard in (_, value) is an anonymous token.
+            let tuple = types::compact(w.src, pattern);
+            tuple.split_once(',')?.1 == format!("{name})")
+        }
+        _ => false,
+    };
+    if !ok
+        || !constant.chars().all(|c| c.is_alphanumeric() || c == '_')
+        || local(w, source, constant).is_some()
+        || generics_at(w.src, source).iter().any(|g| g == constant)
+        || w.receiver_guarded(value)
+    {
+        return None;
+    }
+    // Bound the scan even when a generated loop contains many calls.
+    // A token in a comment may withhold a suggestion, which is safe.
+    let body = binding.child_by_field_name("body")?;
+    let prefix = w.src.get(body.start_byte()..value.start_byte())?;
+    if prefix.len() > 4096 {
+        return None;
+    }
+    if prefix.contains(&b'?')
+        || prefix
+            .split(|b| !b.is_ascii_alphanumeric() && *b != b'_')
+            .any(|token| matches!(token, b"break" | b"continue" | b"return"))
+    {
+        return None;
+    }
+    Some(format!("slice {constant}"))
 }
 
 /// Match the expression's outer operation only. An argument or earlier

@@ -26,6 +26,7 @@ fn in_ns(kind: &ItemKind, ns: Ns) -> bool {
             kind,
             ItemKind::Fn
                 | ItemKind::Const
+                | ItemKind::TraitSlice { .. }
                 | ItemKind::Static
                 | ItemKind::Foreign
                 | ItemKind::Struct { value: true, .. }

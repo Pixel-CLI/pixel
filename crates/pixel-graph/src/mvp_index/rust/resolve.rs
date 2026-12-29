@@ -217,10 +217,15 @@ pub fn resolve(
     .unwrap_or_else(|_| vec![None; world.edges.len()])
 }
 
+struct Provider {
+    id: usize,
+    owner: Option<Def>,
+}
+
 // Key implementations by the resolved declaration, not a shared
 // method spelling. Resolve the trait independently of the self type:
 // a local trait may have a provider on a type outside the workspace.
-fn trait_providers(index: &Index<'_>) -> HashMap<usize, Vec<usize>> {
+fn trait_providers(index: &Index<'_>) -> HashMap<usize, Vec<Provider>> {
     use super::{AssocKind, ScopeKind, SelfKind};
     let mut providers: HashMap<_, Vec<_>> = HashMap::default();
     for (file, source) in index.files.iter().enumerate() {
@@ -243,7 +248,7 @@ fn trait_providers(index: &Index<'_>) -> HashMap<usize, Vec<usize>> {
                 plain_top_level: true,
                 blanket: false,
                 by_ref: false,
-                self_type: Some(_),
+                self_type: Some(ty),
                 trait_path,
                 trait_args,
                 ..
@@ -278,11 +283,77 @@ fn trait_providers(index: &Index<'_>) -> HashMap<usize, Vec<usize>> {
             if let Some(sig) = index.symbol(Def::Assoc(g, a))
                 && let Some(id) = index.symbol(Def::Assoc(file, i as u32))
             {
-                providers.entry(sig).or_default().push(id);
+                let owner = match index.path(pos, &ty.path, Ns::Type, 0) {
+                    Res::Found(def @ Def::Item(g, _))
+                        if g == file && !ty.dynamic && ty.args.is_empty() =>
+                    {
+                        Some(def)
+                    }
+                    _ => None,
+                };
+                providers
+                    .entry(sig)
+                    .or_default()
+                    .push(Provider { id, owner });
             }
         }
     }
     providers
+}
+
+// Resolve the iterable at the loop header, the trait and the values
+// at the constant. Require the list, the unit struct and its impl to
+// share a file so the existing provider freshness check covers all three.
+fn slice_dispatch(
+    index: &Index<'_>,
+    edge: &Edge,
+    scope: u32,
+    constant: &str,
+    name: &str,
+) -> Option<(usize, HashSet<Def>)> {
+    let caller = &index.world.symbols[*index.symbols.get(edge.src.as_str())?];
+    let file = *index.by_path.get(caller.file.as_str())?;
+    let at = Pos {
+        file,
+        scope,
+        module: index.sole_instance(file, scope)?,
+    };
+    let Res::Found(Def::Item(file, i)) = index.path(at, &[constant.to_owned()], Ns::Value, 0)
+    else {
+        return None;
+    };
+    let items = &index.files[file].facts.items;
+    let item = &items[i as usize];
+    let ItemKind::TraitSlice { contract, members } = &item.kind else {
+        return None;
+    };
+    if item.scope != 0 || !item.cfg.is_empty() {
+        return None;
+    }
+    let pos = Pos {
+        file,
+        scope: 0,
+        module: index.sole_instance(file, 0)?,
+    };
+    let Res::Found(Def::Item(f, j)) = index.path(pos, std::slice::from_ref(contract), Ns::Type, 0)
+    else {
+        return None;
+    };
+    let Res::Found(method) = index.trait_item((f, j), name, true) else {
+        return None;
+    };
+    let mut allowed = HashSet::default();
+    for member in members {
+        if let Res::Found(def @ Def::Item(g, k)) =
+            index.path(pos, std::slice::from_ref(member), Ns::Value, 0)
+            && file == g
+            && items[k as usize].cfg.is_empty()
+            && matches!(items[k as usize].kind, ItemKind::Struct { value: true, .. })
+        {
+            allowed.insert(def);
+        }
+    }
+    Some((index.symbol(method)?, allowed))
 }
 
 /// Rust Reference, "Trait objects". Preserve the original declaration
@@ -315,21 +386,43 @@ fn dispatch_hints(
     let mut results = Vec::new();
     for (edge, answer) in index.world.edges.iter().zip(proven) {
         if edge.kind != EdgeKind::Call
-            || !(edge.context.starts_with("bound") || edge.context.ends_with("dispatch"))
+            || !(edge.context.starts_with("bound")
+                || edge.context.ends_with("dispatch")
+                || edge.context.contains("slice "))
         {
             continue;
         }
         let Some(context) = Context::decode(&edge.context) else {
             continue;
         };
+        let mut allowed = None;
+        let mut signature = *answer;
         let (name, projected) = match context.form {
             Form::Method { payload, name, .. } if payload == "dispatch" => (name, false),
+            Form::Method {
+                local: Some(binding),
+                producer,
+                name,
+                ..
+            } if signature.is_none() && !cfg::is_false(&context.cfg) => {
+                let Some(constant) = producer.strip_prefix("slice ") else {
+                    continue;
+                };
+                let Some((sig, members)) =
+                    slice_dispatch(index, edge, binding.scope, constant, &name)
+                else {
+                    continue;
+                };
+                signature = Some(sig);
+                allowed = Some(members);
+                (name, false)
+            }
             Form::Bound {
                 projection, name, ..
             } if !projection.is_empty() => (name, true),
             _ => continue,
         };
-        let sig = match *answer {
+        let sig = match signature {
             Some(id) => id,
             None => {
                 let Some(ids) = possible.get(&(edge.src.as_str(), edge.line, projected)) else {
@@ -346,7 +439,12 @@ fn dispatch_hints(
         if mvp_model::leaf(&decl.name) != name {
             continue;
         }
-        for &id in targets {
+        for &Provider { id, owner } in targets {
+            if let Some(members) = &allowed
+                && !owner.is_some_and(|def| members.contains(&def))
+            {
+                continue;
+            }
             results.push(CallHint {
                 src: edge.src.clone(),
                 dst: index.world.symbols[id].uid.clone(),

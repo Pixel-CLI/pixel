@@ -1155,6 +1155,45 @@ impl<'a> Walker<'a> {
         self.owned(def, node, depth);
     }
 
+    // Rust Reference, "Trait objects" and "Array expressions". Keep the
+    // literal membership list. A trait alone also admits unlisted types.
+    fn trait_slice(&self, node: Node) -> Option<ItemKind> {
+        let ty = node.child_by_field_name("type")?;
+        let contract = ty
+            .child_by_field_name("type")?
+            .child_by_field_name("element")?
+            .child_by_field_name("type")?
+            .child_by_field_name("trait")?;
+        if contract.kind() != "type_identifier"
+            || compact(self.src, ty) != format!("&[&dyn{}]", text(self.src, contract))
+        {
+            return None;
+        }
+        let value = node.child_by_field_name("value")?;
+        if value.kind() != "reference_expression" {
+            return None;
+        }
+        let array = value.child_by_field_name("value")?;
+        if array.kind() != "array_expression" || array.child_by_field_name("length").is_some() {
+            return None;
+        }
+        let mut members = Vec::new();
+        for entry in named_children(array) {
+            if entry.is_extra() {
+                continue;
+            }
+            let value = entry.child_by_field_name("value")?;
+            if entry.kind() != "reference_expression" || value.kind() != "identifier" {
+                return None;
+            }
+            members.push(text(self.src, value));
+        }
+        Some(ItemKind::TraitSlice {
+            contract: text(self.src, contract),
+            members,
+        })
+    }
+
     /// `const` and `static`; an associated constant is a `Const` named
     /// unqualified, as in v1 (S-8).
     fn constant(&mut self, node: Node, depth: usize) {
@@ -1184,7 +1223,10 @@ impl<'a> Walker<'a> {
                 let (kind, item) = if node.kind() == "static_item" {
                     (SymbolKind::Static, ItemKind::Static)
                 } else {
-                    (SymbolKind::Const, ItemKind::Const)
+                    (
+                        SymbolKind::Const,
+                        self.trait_slice(node).unwrap_or(ItemKind::Const),
+                    )
                 };
                 let (def, uid) = self.def(kind, &name, node);
                 let vis = self.vis(node);
@@ -1636,7 +1678,7 @@ impl<'a> Walker<'a> {
     // A branch can rule out an implementation even with the correct
     // trait. For example, a provider whose enabled() always returns
     // false cannot receive a draw() guarded by that condition.
-    fn receiver_guarded(&self, value: Node) -> bool {
+    pub(super) fn receiver_guarded(&self, value: Node) -> bool {
         let name = text(self.src, value);
         let mut node = value;
         while let Some(parent) = node.parent() {
