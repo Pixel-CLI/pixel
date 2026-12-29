@@ -7043,3 +7043,95 @@ fn incomplete_sibling_sources_keep_qualified_and_typed_callers_out_of_rename() {
     edit("crates/idx/src/lib.rs", "mod other;");
     check(0, true, false);
 }
+
+#[test]
+fn rust_imports_follow_the_declared_module_without_staging_a_filename_guess() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    crate::mvp_adapter::git(&root, &["init", "-q"]);
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::create_dir_all(root.join(".pixel")).unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname='paths'\nversion='0.1.0'\nedition='2021'\n",
+    )
+    .unwrap();
+    let caller = "mod real;\nmod api { pub use crate::real::serve; }\nuse crate::api::serve;\npub fn run() { serve(); }\n";
+    fs::write(root.join("src/lib.rs"), caller).unwrap();
+    fs::write(root.join("src/real.rs"), "pub fn serve() {}\n").unwrap();
+    let db = root.join(".pixel/graph.db");
+    let reference = root.join(".pixel/reference.db");
+    build_graph_from(&root, &db, RustSource::Mvp).unwrap();
+    let store = GraphStore::open(&db).unwrap();
+    // A speculative target is visible to later resolution passes even if
+    // the final projection overwrites it before commit.
+    store
+        .conn()
+        .execute_batch(
+            "CREATE TABLE changes (what TEXT);
+         CREATE TRIGGER guess AFTER UPDATE OF resolved_file_id ON imports
+           WHEN (SELECT path FROM files WHERE id = NEW.resolved_file_id) = 'src/api.rs'
+           BEGIN INSERT INTO changes VALUES ('guess'); END;
+         CREATE TRIGGER restage BEFORE DELETE ON symbols
+           WHEN OLD.qualified = 'run'
+           BEGIN INSERT INTO changes VALUES ('restage'); END;",
+        )
+        .unwrap();
+    drop(store);
+    let events = || {
+        let store = GraphStore::open(&db).unwrap();
+        let mut stmt = store.conn().prepare("SELECT what FROM changes").unwrap();
+        let got = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        store.conn().execute_batch("DELETE FROM changes").unwrap();
+        got
+    };
+    fs::write(root.join("src/api.rs"), "pub fn serve() {}\n").unwrap();
+    update_file(&root, &db, "src/api.rs").unwrap();
+    let unrelated = events();
+    fs::write(root.join("src/lib.rs"), format!("\n{caller}")).unwrap();
+    update_file(&root, &db, "src/lib.rs").unwrap();
+    let edit = events();
+    let incremental = decisions(&db);
+    build_graph_from(&root, &db, RustSource::Mvp).unwrap();
+    let full = events();
+    assert_eq!(incremental, decisions(&db));
+    assert!(
+        incremental
+            .iter()
+            .any(|row| row == "src/lib.rs crate::api::serve -> src/real.rs"),
+        "{incremental:?}"
+    );
+    assert!(
+        unrelated.is_empty() && !edit.iter().chain(&full).any(|s| s == "guess"),
+        "added a decoy: {unrelated:?}, edited importer: {edit:?}, rebuilt: {full:?}"
+    );
+    fs::write(root.join("src/real.rs"), "pub fn serve() -> u8 { 1 }\n").unwrap();
+    update_file(&root, &db, "src/real.rs").unwrap();
+    build_graph_from(&root, &reference, RustSource::Mvp).unwrap();
+    assert_eq!(decisions(&db), decisions(&reference));
+    build_graph_from(&root, &reference, RustSource::V1).unwrap();
+    assert!(
+        decisions(&reference)
+            .iter()
+            .any(|s| s == "src/lib.rs crate::api::serve -> src/api.rs")
+    );
+    // Now change the declaration itself. The same import must follow it.
+    fs::write(
+        root.join("src/lib.rs"),
+        "mod api;\nuse crate::api::serve;\npub fn run() { serve(); }\n",
+    )
+    .unwrap();
+    update_file(&root, &db, "src/lib.rs").unwrap();
+    build_graph_from(&root, &reference, RustSource::Mvp).unwrap();
+    let redirected = decisions(&db);
+    assert_eq!(redirected, decisions(&reference));
+    assert!(
+        redirected
+            .iter()
+            .any(|s| s == "src/lib.rs crate::api::serve -> src/api.rs")
+    );
+}
