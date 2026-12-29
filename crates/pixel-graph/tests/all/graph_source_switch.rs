@@ -6016,3 +6016,110 @@ pub fn route() -> Route { todo!() }
     build_graph_from(&root, &db, RustSource::Mvp).unwrap();
     check(&[]);
 }
+
+#[test]
+fn rust_imported_callers_need_the_visible_module_and_an_unshadowed_binding() {
+    const LIB: &str = "pub mod task;
+use crate::task::adapt;
+pub use crate::task::Build;
+pub fn local() { adapt(); }
+";
+    const TASK: &str = "use std::io;
+#[cfg(unix)] pub(crate) fn adapt() {}
+#[cfg(not(unix))] pub(crate) fn adapt() {}
+pub fn launch() {}
+pub trait Build { fn fail() -> Self; }
+impl Build for io::Error { fn fail() -> Self { todo!() } }
+";
+    const APP: &str = "use std::io::{self, Write};
+use job_kit::Build;
+fn execute() { io::Error::fail(); }
+fn shadow() { use other::io; io::Error::fail(); }
+";
+    const SAMPLE: &str = "use job_kit::task::launch;
+fn start() { launch(); }
+fn wrong() { use other::launch; launch(); }
+";
+    let (_dir, root, db) = built(RustSource::Mvp);
+    let lib = "crates/job-kit/src/lib.rs";
+    let task = "crates/job-kit/src/task.rs";
+    let app = "crates/client/src/lib.rs";
+    let sample = "samples/start.rs";
+    let put = |path: &str, body: &str| {
+        let path = root.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, body).unwrap();
+    };
+    put("Cargo.toml", "[workspace]\n");
+    put(lib, LIB);
+    put(task, TASK);
+    put(app, APP);
+    put(sample, SAMPLE);
+    crate::mvp_adapter::git(&root, &["add", "crates", "samples", "Cargo.toml"]);
+    build_graph_from(&root, &db, RustSource::Mvp).unwrap();
+    let check = |branches: bool, detached: bool, external: bool| {
+        let store = GraphStore::open(&db).unwrap();
+        for (uid, path, caller, line, expected) in [
+            ("adapt#function", lib, "local", 4, branches),
+            ("adapt#function~2", lib, "local", 4, branches),
+            ("launch#function", sample, "start", 2, detached),
+            ("io::Error::fail#method", app, "execute", 3, external),
+        ] {
+            let symbol = store
+                .symbol_by_uid(&format!("{task}#{uid}"))
+                .unwrap()
+                .unwrap();
+            let hits = pixel_graph::mvp_adapter::rust_via::indirect_callers(&root, &store, &symbol)
+                .unwrap();
+            assert_eq!(hits.len(), usize::from(expected), "caller at {path}:{line}");
+            for (edge, label) in hits {
+                assert_eq!(
+                    (edge.src_id, edge.site_line),
+                    (id(&store, path, caller), line)
+                );
+                assert_eq!((edge.tier, edge.site_byte), (Tier::Probable, None));
+                assert!(
+                    label.contains(if path == app { "Build::fail" } else { lib }),
+                    "{label}"
+                );
+            }
+            assert!(
+                store
+                    .edges_to(symbol.id, Some(EdgeKind::Calls))
+                    .unwrap()
+                    .is_empty()
+            );
+            let plan = pixel_graph::rename::plan(&store, &root, &symbol, "renamed").unwrap();
+            assert!(!plan.files.contains_key(path));
+        }
+    };
+    check(true, true, true);
+    put(
+        lib,
+        &LIB.replace("pub mod task", "mod task")
+            .replace("pub use crate::task::Build;", ""),
+    );
+    check(false, false, false);
+    update_file(&root, &db, lib).unwrap();
+    check(true, false, false);
+    put(lib, LIB);
+    check(false, false, false);
+    update_file(&root, &db, lib).unwrap();
+    check(true, true, true);
+    put(
+        task,
+        &TASK
+            .replace("not(unix)", "windows")
+            .replace("use std::io;", "use other::io;"),
+    );
+    update_file(&root, &db, task).unwrap();
+    check(false, true, false);
+    put(
+        sample,
+        &SAMPLE.replace("use job_kit", "mod job_kit {} use job_kit"),
+    );
+    update_file(&root, &db, sample).unwrap();
+    check(false, false, false);
+    build_graph_from(&root, &db, RustSource::Mvp).unwrap();
+    check(false, false, false);
+}

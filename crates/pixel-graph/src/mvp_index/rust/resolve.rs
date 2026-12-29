@@ -137,6 +137,8 @@
 //! has each site decided in each; the site resolves only when every crate
 //! agrees.
 
+mod imports;
+
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use std::cell::{Cell, RefCell};
 use std::panic::AssertUnwindSafe;
@@ -619,6 +621,11 @@ fn layout_hints(
             modules::siblings::function_hints(&layout, proven)
         }))
         .unwrap_or_default();
+        if let Ok(imports) =
+            std::panic::catch_unwind(AssertUnwindSafe(|| layout.imported_hints(proven)))
+        {
+            functions.extend(imports);
+        }
         if !functions.is_empty() {
             // A fully qualified call in a test can already name its
             // library without relying on a particular test driver.
