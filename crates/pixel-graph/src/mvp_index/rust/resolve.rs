@@ -197,14 +197,19 @@ pub fn resolve(
             let dispatch =
                 std::panic::catch_unwind(AssertUnwindSafe(|| dispatch_hints(&index, &proven, out)))
                     .unwrap_or_default();
-            if let Ok(found) = std::panic::catch_unwind(AssertUnwindSafe(|| {
-                layout_hints(index, &proven, out, &chains)
-            })) {
-                out.extend(found);
-            }
+            let (rooted, ordinary): (Vec<_>, Vec<_>) =
+                std::panic::catch_unwind(AssertUnwindSafe(|| {
+                    layout_hints(index, &proven, out, &chains)
+                }))
+                .unwrap_or_default()
+                .into_iter()
+                .partition(|hint| {
+                    matches!(hint.evidence, mvp_model::CallEvidence::RootedTrait { .. })
+                });
+            out.extend(ordinary);
             // Keep the existing explanation when another probe already
             // supplied the same caller, even through a different witness.
-            for mut group in [chains, dispatch] {
+            for mut group in [chains, dispatch, rooted] {
                 if !group.is_empty() {
                     let known: HashSet<_> = out.iter().map(|h| (&h.src, h.line, &h.dst)).collect();
                     group.retain(|h| !known.contains(&(&h.src, h.line, &h.dst)));
@@ -738,7 +743,7 @@ fn project_layout(
 ) -> Vec<mvp_model::CallHint> {
     let world = layout.world;
     let sibling = !layout.siblings.is_empty();
-    let entry = |uid: &str| {
+    let root_of = |uid: &str| {
         let symbol = *layout.symbols.get(uid)?;
         let file = *layout.by_path.get(world.symbols[symbol].file.as_str())?;
         let module = layout.sole_instance(file, 0)?;
@@ -752,15 +757,16 @@ fn project_layout(
             }
         };
         let root = layout.tree.modules[layout.tree.crates[krate].root].file;
-        roots.binary_search(&root).ok().map(|_| (root, parent))
+        Some((root, parent))
     };
+    let entry = |uid: &str| root_of(uid).filter(|(root, _)| roots.binary_search(root).is_ok());
     let evidence = |(root, parent): (usize, Option<usize>), uid: &str, strict: bool| {
         let path = |i: usize| layout.files[i].path.to_owned();
         if !sibling {
             return (strict || entry(uid) == Some((root, None)))
                 .then(|| mvp_model::CallEvidence::CrateRoot(path(root)));
         }
-        let (lib, None) = entry(uid)? else {
+        let (lib, None) = root_of(uid)? else {
             return None;
         };
         let via = layout.siblings.get(&(root, lib))?;
@@ -833,6 +839,32 @@ fn project_layout(
                 line: hint.line,
                 evidence,
             });
+        }
+    }
+    // Rust Reference, "Crates and source files". One inferred root must
+    // explain the call, the declaration and its provider together. Never
+    // infer dispatch across an additional guess about sibling dependencies.
+    if !sibling {
+        let dispatch = dispatch_hints(layout, &answers, &methods);
+        for hint in &dispatch {
+            let mvp_model::CallEvidence::TraitDispatch(method) = &hint.evidence else {
+                continue;
+            };
+            let Some((root, None)) = entry(&hint.src) else {
+                continue;
+            };
+            if entry(method) == Some((root, None))
+                && entry(&hint.dst) == Some((root, None))
+                && known.insert((&hint.src, hint.line, &hint.dst))
+            {
+                hints.push(mvp_model::CallHint {
+                    evidence: mvp_model::CallEvidence::RootedTrait {
+                        method: method.clone(),
+                        root: layout.files[root].path.to_owned(),
+                    },
+                    ..hint.clone()
+                });
+            }
         }
     }
     hints

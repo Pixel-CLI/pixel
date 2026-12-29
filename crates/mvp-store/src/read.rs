@@ -48,6 +48,16 @@ impl Store {
                             .collect(),
                     ),
                     crate::schema::HINT_ROOT => mvp_model::CallEvidence::CrateRoot(r.get(3)?),
+                    crate::schema::HINT_ROOTED_TRAIT => {
+                        let value = r.get::<_, String>(3)?;
+                        let (root, method) = value
+                            .split_once('\0')
+                            .ok_or(rusqlite::Error::InvalidQuery)?;
+                        mvp_model::CallEvidence::RootedTrait {
+                            root: root.to_owned(),
+                            method: method.to_owned(),
+                        }
+                    }
                     crate::schema::HINT_TRAIT => mvp_model::CallEvidence::TraitDispatch(r.get(3)?),
                     crate::schema::HINT_UNIQUE => mvp_model::CallEvidence::UniqueMethod(r.get(3)?),
                     crate::schema::HINT_WILDCARD => {

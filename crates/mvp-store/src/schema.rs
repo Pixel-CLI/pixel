@@ -30,7 +30,8 @@ use crate::rows;
 /// 14: accept unique method evidence for untyped Rust locals.
 /// 15: accept paths witnessing an import across inferred Rust crate roots.
 /// 16: keep the trait declaration behind an implementation suggestion.
-pub const SCHEMA_VERSION: i64 = 16;
+/// 17: preserve the inferred crate root behind a trait dispatch hint.
+pub const SCHEMA_VERSION: i64 = 17;
 
 /// The version of the full check of [`shape`], named in every stamp
 /// (`checked`): bumped whenever the check gets stricter, so that no build
@@ -42,6 +43,7 @@ pub const CHECK_VERSION: u32 = 6;
 pub(crate) const HINT_MACRO: &str = "macro";
 pub(crate) const HINT_PEER: &str = "peer";
 pub(crate) const HINT_TRAIT: &str = "trait";
+pub(crate) const HINT_ROOTED_TRAIT: &str = "trait_root";
 pub(crate) const HINT_UNIQUE: &str = "unique";
 pub(crate) const HINT_SIBLINGS: &str = "siblings";
 pub(crate) const HINT_ROOT: &str = "root";

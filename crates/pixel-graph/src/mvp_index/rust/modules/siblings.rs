@@ -17,7 +17,11 @@ fn package(path: &str) -> Option<(&str, String)> {
     (parent.rsplit('/').next()? == "crates").then(|| (parent, name.replace('-', "_")))
 }
 
-pub(super) fn candidates(files: &[SourceFile<'_>], packages: &[Option<usize>]) -> Vec<usize> {
+pub(super) fn candidates(
+    files: &[SourceFile<'_>],
+    packages: &[Option<usize>],
+    has_libraries: bool,
+) -> Vec<usize> {
     let roots: Vec<_> = files
         .iter()
         .enumerate()
@@ -25,7 +29,7 @@ pub(super) fn candidates(files: &[SourceFile<'_>], packages: &[Option<usize>]) -
         .map(|(i, _)| i)
         .take(MAX_BARE_ENTRIES + 1)
         .collect();
-    if (2..=MAX_BARE_ENTRIES).contains(&roots.len()) {
+    if (2..=MAX_BARE_ENTRIES).contains(&roots.len()) || (has_libraries && roots.len() == 1) {
         roots
     } else {
         Vec::new()
@@ -160,6 +164,64 @@ pub fn wire(index: &mut Index<'_>, roots: &[usize]) -> Links {
                 .map(|e| e.0)
                 .filter(|&f| f != src);
             links.insert((src, lib), via);
+        }
+        // A missing root manifest can leave the libraries and their real
+        // dependencies intact. Only give the loose caller the imported names.
+        let mut reexports = HashMap::default();
+        for &name in used {
+            let Some(&[id]) = index.tree.libs.get(name).map(Vec::as_slice) else {
+                continue;
+            };
+            let krate = &index.tree.crates[id];
+            let lib = index.tree.modules[krate.root].file;
+            if self::package(index.files[lib].path).is_none_or(|(dir, _)| dir != parent)
+                || names.contains_key(&(parent, name.to_owned()))
+                || matches!(name, "core" | "std" | "alloc" | "proc_macro")
+            {
+                continue;
+            }
+            let Some(dep) = Extern::new(DepKind::Normal, false, id as u32) else {
+                continue;
+            };
+            let n = number(&mut index.tree.extern_names, name);
+            index
+                .tree
+                .externs
+                .entry(package)
+                .or_default()
+                .renamed
+                .push((n, dep));
+            links.insert((src, lib), None);
+            for item in &index.files[lib].facts.items {
+                if let ItemKind::ExternCrate { krate: exported } = &item.kind
+                    && item.scope == 0
+                    && item.vis == Vis::Public
+                    && !cfg::is_false(&item.cfg)
+                {
+                    let mut deps = index.tree.externs_named(krate.package, exported);
+                    if let Some(dep) = deps.next()
+                        && dep.kind() == DepKind::Normal
+                        && deps.next().is_none()
+                        && let Some(target) = dep.lib()
+                    {
+                        let root = index.tree.crates[target as usize].root;
+                        let file = index.tree.modules[root].file;
+                        if self::package(index.files[file].path)
+                            .is_some_and(|(dir, _)| dir == parent)
+                        {
+                            reexports
+                                .entry(file)
+                                .and_modify(|v| *v = None)
+                                .or_insert(Some(lib));
+                        }
+                    }
+                }
+            }
+        }
+        for (target, via) in reexports {
+            if via.is_some() {
+                links.entry((src, target)).or_insert(via);
+            }
         }
         if let Some(wired) = index.tree.externs.get_mut(&package) {
             wired.renamed.sort_unstable_by_key(|(name, _)| *name);
