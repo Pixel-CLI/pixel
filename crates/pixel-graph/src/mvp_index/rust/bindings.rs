@@ -537,6 +537,9 @@ pub fn receiver(
                         u32::try_from(binding.start_byte())
                             .ok()
                             .map(|at| super::LocalBinding {
+                                passed: origin
+                                    .and_then(|_| payload::passed(w, binding, value))
+                                    .map(String::into_boxed_str),
                                 at,
                                 scope: w.scope_at(binding),
                                 path: initializer_path(w, binding).unwrap_or_default(),

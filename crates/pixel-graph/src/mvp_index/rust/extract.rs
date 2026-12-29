@@ -2285,7 +2285,7 @@ fn proc_macros(src: &[u8], item: Node, function: &str) -> Vec<ProcMacro> {
 }
 
 /// The attribute items right before `node`, comments skipped.
-fn attribute_items(node: Node) -> Vec<Node> {
+pub(super) fn attribute_items(node: Node) -> Vec<Node> {
     let mut out = Vec::new();
     let mut sibling = node.prev_named_sibling();
     while let Some(previous) = sibling {

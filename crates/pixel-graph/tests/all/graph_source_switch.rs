@@ -5124,3 +5124,156 @@ fn two(input:&Input){ input.jobs(); input.jobs().entries(); }";
     update_file(&root, &db, caller).unwrap();
     check(0);
 }
+
+#[test]
+fn binding_type_preserves_only_the_value_seen_by_the_resolved_function() {
+    let (_dir, root, db) = built(RustSource::Mvp);
+    let lib = "src/lib.rs";
+    let dest = "src/api.rs";
+    let api = "pub struct Job;
+impl Job { pub fn ready(&self) -> bool { true } }
+pub struct Other;
+impl Other { pub fn ready(&self) -> bool { false } }
+pub fn inspect(n: u32, job:&Job) {}
+";
+    let body = "mod api;
+fn run() {
+    let job = unknown();
+    job.ready();
+    api::inspect(0, &job);
+    job.ready();
+    { let job = unknown(); job.ready(); }
+    let job = unknown();
+    job.ready();
+}
+fn ambiguous() {
+    let job = unknown();
+    api::inspect(1, &job); api::inspect(2, &job);
+    job.ready();
+}
+fn wrong_slot() {
+    let job = unknown();
+    api::inspect(job, &unknown());
+    job.ready();
+}
+fn conditional() {
+    let job = unknown();
+    if test() { api::inspect(0, &job); }
+    job.ready();
+}";
+    fs::write(root.join(lib), body).unwrap();
+    fs::write(root.join(dest), api).unwrap();
+    crate::mvp_adapter::git(&root, &["add", "src"]);
+    let build = || build_graph_from(&root, &db, RustSource::Mvp).unwrap();
+    let check = |owner: &str| {
+        let store = GraphStore::open(&db).unwrap();
+        for ty in ["Job", "Other"] {
+            let target = store
+                .symbol_by_id(id(&store, dest, &format!("{ty}::ready")))
+                .unwrap()
+                .unwrap();
+            let hits = pixel_graph::mvp_adapter::rust_via::indirect_callers(&root, &store, &target)
+                .unwrap();
+            assert_eq!(hits.len(), usize::from(owner == ty), "{ty} {hits:?}");
+            if let Some((edge, via)) = hits.first() {
+                assert_eq!(
+                    (edge.site_line, edge.tier, edge.site_byte),
+                    (6, Tier::Probable, None)
+                );
+                assert!(via.contains("inspect") && via.contains(ty), "{via}");
+            }
+            assert!(
+                store
+                    .edges_to(target.id, Some(EdgeKind::Calls))
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(
+                !pixel_graph::rename::plan(&store, &root, &target, "start")
+                    .unwrap()
+                    .files
+                    .contains_key(lib)
+            );
+        }
+    };
+    build();
+    check("Job");
+    fs::write(root.join(dest), api.replace("&Job", "&Other")).unwrap();
+    update_file(&root, &db, dest).unwrap();
+    check("Other");
+    build();
+    check("Other");
+    fs::write(root.join(dest), api.replace("job:&Job", "job:&impl Any")).unwrap();
+    update_file(&root, &db, dest).unwrap();
+    check("");
+}
+
+#[test]
+fn binding_type_keeps_the_declaring_struct_and_each_container_layer() {
+    let (_dir, root, db) = built(RustSource::Mvp);
+    let lib = "src/lib.rs";
+    let dest = "src/api.rs";
+    let api = "pub struct Job;
+impl Job { pub fn ready(&self) -> bool { true } }
+pub struct Other;
+pub type Ticket = Job;
+pub fn lookup() -> Option<Ticket> { None }";
+    let body = "mod api;
+use api::{Job,Other,Ticket};
+struct Queue { slot:Option<Ticket>, core:Core }
+struct OtherQueue { slot:Option<Other>, core:Other }
+struct Core;
+impl Core { fn find(&self) -> Result<Option<Ticket>,()> { todo!() } }
+impl Queue {
+    fn run(&mut self) {
+        self.slot.as_ref().and_then(|j| j.ready().then_some(()));
+        match self.slot.take() { Some(j) => j.ready(), None=>false };
+        self.core.find().map(|m| m.map(|j| j.ready()));
+        self.slot.as_ref().map(convert).and_then(|j| j.ready().then_some(()));
+        input().and_then(|_| api::lookup()).is_some_and(|j| j.ready());
+    }
+}
+impl OtherQueue {
+    fn run(&mut self) {
+        self.slot.as_ref().and_then(|j| j.ready().then_some(()));
+        match self.slot.take() { Some(j) => j.ready(), None=>false };
+        self.core.find().map(|m| m.map(|j| j.ready()));
+    }
+}
+trait Check { fn verify(&self); }
+impl Check for Queue {
+    fn verify(&self) { self.slot.as_ref().is_some_and(|j| j.ready()); }
+}";
+    fs::write(root.join(lib), body).unwrap();
+    fs::write(root.join(dest), api).unwrap();
+    crate::mvp_adapter::git(&root, &["add", "src"]);
+    let build = || build_graph_from(&root, &db, RustSource::Mvp).unwrap();
+    let check = |expected: &[u32]| {
+        let store = GraphStore::open(&db).unwrap();
+        let target = store
+            .symbol_by_id(id(&store, dest, "Job::ready"))
+            .unwrap()
+            .unwrap();
+        let mut lines = Vec::new();
+        for (edge, via) in
+            pixel_graph::mvp_adapter::rust_via::indirect_callers(&root, &store, &target).unwrap()
+        {
+            assert_eq!((edge.tier, edge.site_byte), (Tier::Probable, None));
+            assert!(via.contains("Job"), "{via}");
+            lines.push(edge.site_line);
+        }
+        lines.sort_unstable();
+        assert_eq!(lines, expected);
+    };
+    build();
+    check(&[9, 10, 11, 13, 25]);
+    fs::write(
+        root.join(dest),
+        api.replace("Ticket = Job", "Ticket = Other"),
+    )
+    .unwrap();
+    update_file(&root, &db, dest).unwrap();
+    check(&[]);
+    build();
+    check(&[]);
+}

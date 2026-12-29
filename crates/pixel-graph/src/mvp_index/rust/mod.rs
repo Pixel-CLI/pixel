@@ -162,10 +162,12 @@ use crate::mvp_index::codec;
 use crate::mvp_index::lang::{Extraction, Rules, World};
 
 /// Bumped by any change to the grammar or these rules.
-pub const VERSION: u32 = 48;
+pub const VERSION: u32 = 49;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LocalBinding {
+    /// Earlier use of this binding in a function argument.
+    passed: Option<Box<str>>,
     at: u32,
     scope: u32,
     /// Type-like path at the head of the initializer, if present.
@@ -1038,6 +1040,7 @@ impl Context {
                     binding.at.to_string(),
                     binding.scope.to_string(),
                     join(&binding.path),
+                    binding.passed.as_deref().unwrap_or_default().to_owned(),
                     producer.clone(),
                 ],
             ),
@@ -1126,10 +1129,11 @@ impl Context {
                 name: field(3)?.to_owned(),
                 receiver: Receiver::Unknown,
                 byte: None,
-                producer: field(7)?.to_owned(),
-                payload: field(8).unwrap_or_default().to_owned(),
-                chain: field(9).map(Into::into),
+                producer: field(8)?.to_owned(),
+                payload: field(9).unwrap_or_default().to_owned(),
+                chain: field(10).map(Into::into),
                 local: Some(LocalBinding {
+                    passed: field(7).filter(|s| !s.is_empty()).map(Into::into),
                     at: number(field(4)?)?,
                     scope: number(field(5)?)?,
                     path: split(field(6)?),
