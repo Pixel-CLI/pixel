@@ -1439,15 +1439,17 @@ envelope talks to the daemon socket directly.
   `Rakefile`, `Guardfile`, `Capfile`), or, for an extensionless file in a
   `bin/` or `exe/` directory, by a Ruby shebang (`lang_of_file`); the graph
   walks read such binstubs and extraction drops the ones that are not Ruby.
-  Ruby requires resolve in `pixel-graph/src/imports/ruby.rs`: a directory
+  Both Ruby readers use `LoadPaths` in `pixel-graph/src/imports/ruby.rs`
+  to resolve `require` and `require_relative`. A directory
   with a `Gemfile` or `*.gemspec` is a project, a file belongs to the
   nearest one, and `require` searches only that project's `require_paths`
   (default `lib`) and its Gemfile's local path gems; a path whose prefix
   names an external gem of the project (Gemfile, or `Gemfile.lock` specs,
   transitive included) never resolves locally, and a miss never escapes to
   a sibling project. `require_relative` is relative to the requiring file.
-  The manifests are read as literals from disk at each build and update; an
-  update touching a Ruby file or manifest re-resolves every Ruby import. A
+  The graph reads literal manifests from disk. The index decodes manifest
+  facts from its generation. On a Ruby file or manifest update the graph
+  checks each Ruby import for a changed binding. A
   `Gemfile.lock` is never stored as a graph file, but the graph walks hash
   it into the freshness signature (`is_graph_candidate`), so an edit to it
   alone makes the graph stale and the delta that applies it re-resolves
