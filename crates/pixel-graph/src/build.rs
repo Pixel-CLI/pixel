@@ -298,11 +298,11 @@ pub const EXTRACTOR_VERSION_KEY: &str = "extractor_version";
 /// 113: preserve explicit Rust imports and calls across bare modules (#1349).
 /// 114: keep typed and qualified Rust callers in partial source trees (#1349).
 /// 115: keep explicit Rust imports when only module fragments remain (#1349).
-pub const EXTRACTOR_VERSION: &str = "115";
+/// 116: resolve Rust in source trees without Git or a root manifest (#1349).
+pub const EXTRACTOR_VERSION: &str = "116";
 
-/// A full build alone chooses the Rust resolver. The unavailable marker
-/// cannot distinguish a missing Cargo.toml from a failed index refresh
-/// with a manifest present. Keep the actual input to that choice.
+/// A root manifest changes crate boundaries and whether Rust can use
+/// permanent storage. Rebuild before serving either layout.
 const RUST_ROOT_KEY: &str = "rust_root_manifest";
 
 fn rust_root_changed(root: &Path, store: &GraphStore) -> Result<bool, StoreError> {
@@ -402,7 +402,7 @@ pub fn read_source_file(path: &Path) -> Option<Vec<u8>> {
 }
 const BINARY_SNIFF_BYTES: usize = 8 * 1024;
 
-fn is_binary(content: &[u8]) -> bool {
+pub(crate) fn is_binary(content: &[u8]) -> bool {
     let end = content.len().min(BINARY_SNIFF_BYTES);
     content[..end].contains(&0)
 }
@@ -789,11 +789,9 @@ pub fn build_graph(root: &Path, db_path: &Path) -> Result<GraphStats, BoxErr> {
 /// [`build_graph`] with the Rust edges taken from `rust`. With
 /// [`RustSource::Mvp`], pixel-mvp's index is refreshed in the repository's
 /// state directory (`.pixel/.pixel-mvp/`) or in temporary storage if
-/// the companion cannot be refreshed. Its answer replaces this
-/// graph's resolver for Rust (`mvp_adapter::switch_rust`); where it cannot
-/// index (no `Cargo.toml` at `root`, no git work tree there), the graph
-/// keeps this resolver's Rust edges and records why
-/// (`mvp_adapter::MVP_UNAVAILABLE`).
+/// the companion cannot be refreshed, including source trees without
+/// Git or a root manifest. Only a failure of both paths leaves the full
+/// build on this graph's resolver ([`mvp_adapter::MVP_UNAVAILABLE`]).
 pub fn build_graph_from(
     root: &Path,
     db_path: &Path,
@@ -925,21 +923,29 @@ fn build_graph_batched(
     // A merge recorded by an earlier build describes rows this build
     // replaces: it goes, whatever the Ruby switch says now.
     ruby_switch::forget(&store)?;
-    // pixel-mvp's index, read after the walk above. Rust needs a crate root
-    // (`crate_root`); the Ruby merge does not.
     let has_manifest = mvp_adapter::crate_root(root);
     store.meta_set(RUST_ROOT_KEY, &has_manifest.to_string())?;
-    let wants_rust = rust == RustSource::Mvp && has_manifest;
-    let index = if wants_rust || ruby == RubySource::Hybrid {
-        GraphIndex::open(root, refresh_mvp(root, wants_rust), wants_rust).ok()
+    // Avoid a second walk in non-Rust projects. Keep the requested
+    // resolver ready for the first Rust save, with no generation yet.
+    let wants_rust = rust == RustSource::Mvp
+        && store.conn().query_row(
+            "SELECT EXISTS(SELECT 1 FROM files WHERE lang = 'rust')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )?;
+    let hybrid = ruby == RubySource::Hybrid;
+    let index = if wants_rust || hybrid {
+        GraphIndex::open(root, refresh_mvp(root, !hybrid), wants_rust).ok()
     } else {
         None
     };
     let mvp = index.as_ref().filter(|_| wants_rust);
-    let source = match (rust, mvp) {
-        (RustSource::V1, _) => None,
-        (RustSource::Mvp, Some(_)) => Some(mvp_adapter::mvp_source()),
-        (RustSource::Mvp, None) => Some(mvp_adapter::MVP_UNAVAILABLE.to_string()),
+    let source = match rust {
+        RustSource::V1 => None,
+        RustSource::Mvp if wants_rust && mvp.is_none() => {
+            Some(mvp_adapter::MVP_UNAVAILABLE.to_string())
+        }
+        RustSource::Mvp => Some(mvp_adapter::mvp_source()),
     };
     // Before resolution: the resolver reads it (`rust_is_walled`).
     mvp_adapter::record_source(&store, source.as_deref())?;
@@ -2075,7 +2081,7 @@ struct GraphIndex {
 }
 
 impl GraphIndex {
-    /// Retry with the same Git root, state safety checks and extractor.
+    /// Retry with the same graph root, state safety checks and extractor.
     /// No prior generation means merge_again replaces all Rust rows.
     /// Ruby hybrid updates require a persistent index for later reads.
     fn open(root: &Path, refreshed: Refreshed, allow_temporary: bool) -> Result<Self, BoxErr> {
@@ -2083,7 +2089,7 @@ impl GraphIndex {
             Ok(pair) => (pair, None),
             Err(_) if allow_temporary => {
                 let dir = tempfile::tempdir()?;
-                let pair = mvp_adapter::refresh_crate_changes(root, dir.path())?;
+                let pair = mvp_adapter::refresh_temporary(root, dir.path())?;
                 (pair, Some(dir))
             }
             Err(error) => return Err(error),
@@ -2103,11 +2109,11 @@ impl GraphIndex {
     }
 }
 
-/// Refreshes pixel-mvp's index of `root` in its sidecar state, as a crate
-/// root when the graph's Rust rows are pixel-mvp's (`walled`).
-fn refresh_mvp(root: &Path, walled: bool) -> Refreshed {
+/// Ruby hybrid already maintains an index in non-Cargo repositories.
+/// Rust can use that same generation without creating a sidecar of its own.
+fn refresh_mvp(root: &Path, rust_only: bool) -> Refreshed {
     let state = pixel_git::sidecar::dir(root);
-    if walled {
+    if rust_only {
         mvp_adapter::refresh_crate_changes(root, &state)
     } else {
         mvp_adapter::refresh_changes(root, &state)
@@ -2124,7 +2130,11 @@ fn write_rows_with(
     refresh: &(dyn Fn(&Path, bool) -> Refreshed + Sync),
     joining: &mut dyn FnMut(),
 ) -> Result<(), BoxErr> {
-    let walled = mvp_adapter::rust_is_walled(store)?;
+    let walled = mvp_adapter::rust_is_walled(store)?
+        && (store.meta_get(mvp_adapter::RUST_GENERATION_KEY)?.is_some()
+            || files
+                .iter()
+                .any(|&(rel, removed)| !removed && lang_of(rel) == Some("rust")));
     let hybrid = ruby_switch::is_hybrid(store)?;
     // A native graph with no changed inputs keeps its symbol IDs and
     // cached analyses. The caller still checks and publishes freshness.
@@ -2133,7 +2143,7 @@ fn write_rows_with(
         return Ok(());
     }
     std::thread::scope(|scope| {
-        let mut pending = (walled || hybrid).then(|| scope.spawn(move || refresh(root, walled)));
+        let mut pending = (walled || hybrid).then(|| scope.spawn(move || refresh(root, !hybrid)));
         let mut refreshed = || {
             joining();
             joined(pending.take())
@@ -4266,7 +4276,17 @@ mod tests {
         )
         .unwrap();
         let db = root.join(".pixel").join("graph.db");
-        build_graph(root, &db).unwrap();
+        // The default graph must store the imported call. Exercise
+        // ResolveIndex's separate binding decision on an explicit V1 graph.
+        build_graph_from(root, &db, RustSource::Mvp).unwrap();
+        let projected = GraphStore::open(&db).unwrap();
+        assert_eq!(
+            exact_callee_file(&projected, "ship", "push").as_deref(),
+            Some("src/push.rs")
+        );
+        assert_eq!(exact_callee_file(&projected, "ship", "publish"), None);
+        drop(projected);
+        build_graph_from(root, &db, RustSource::V1).unwrap();
 
         let store = GraphStore::open(&db).unwrap();
         let idx = ResolveIndex::build(&store).unwrap();
@@ -4323,7 +4343,7 @@ mod tests {
     }
 
     /// The callers of `name` defined in `path`, as `(caller name, tier)`.
-    fn callers_in(store: &GraphStore, path: &str, name: &str) -> Vec<(String, Tier)> {
+    fn callers_in(root: &Path, store: &GraphStore, path: &str, name: &str) -> Vec<(String, Tier)> {
         let file = store.file_by_path(path).unwrap().unwrap().id;
         let target = store
             .symbols_in_file(file)
@@ -4335,6 +4355,16 @@ mod tests {
             .edges_to(target.id, Some(EdgeKind::Calls))
             .unwrap()
             .into_iter()
+            .chain(
+                mvp_adapter::rust_via::indirect_callers(
+                    &root.canonicalize().unwrap(),
+                    store,
+                    &target,
+                )
+                .unwrap()
+                .into_iter()
+                .map(|(edge, _)| edge),
+            )
             .map(|e| {
                 let src: String = store
                     .conn()
@@ -4384,9 +4414,9 @@ mod tests {
         let both = |db: &Path| {
             let store = GraphStore::open(db).unwrap();
             (
-                callers_in(&store, "crates/git/src/lib.rs", "current_branch"),
-                callers_in(&store, "crates/idx/src/gitsync.rs", "current_branch"),
-                callers_in(&store, "crates/guard/src/lib.rs", "current_branch"),
+                callers_in(root, &store, "crates/git/src/lib.rs", "current_branch"),
+                callers_in(root, &store, "crates/idx/src/gitsync.rs", "current_branch"),
+                callers_in(root, &store, "crates/guard/src/lib.rs", "current_branch"),
             )
         };
         let run = vec![("run".to_string(), Tier::Probable)];
@@ -4437,7 +4467,13 @@ mod tests {
         );
         let store = GraphStore::open(&db).unwrap();
         assert!(
-            callers_in(&store, "crates/other/src/idx/gitsync.rs", "current_branch").is_empty(),
+            callers_in(
+                root,
+                &store,
+                "crates/other/src/idx/gitsync.rs",
+                "current_branch"
+            )
+            .is_empty(),
             "nor the new one"
         );
         assert_eq!(
@@ -4445,7 +4481,12 @@ mod tests {
                 .envelope_for_name("current_branch")
                 .unwrap()
                 .unresolved_same_name,
-            1
+            // Query-only suggestions leave both direct sites unresolved.
+            if mvp_adapter::rust_is_walled(&store).unwrap() {
+                2
+            } else {
+                1
+            }
         );
         drop(store);
         let _ = std::fs::remove_dir_all(root);
@@ -4747,7 +4788,9 @@ mod tests {
         build_graph(root, &db).unwrap();
         let callers = ["fa", "fb", "top", "t", "u"];
         let left = Some("src/left.rs".to_string());
-        let expected = [left.clone(), None, left.clone(), left, None];
+        // A single explicit wildcard provider binds both nested calls.
+        let right = (RustSource::from_env() == RustSource::Mvp).then(|| "src/right.rs".to_string());
+        let expected = [left.clone(), right.clone(), left.clone(), left, right];
         {
             let store = GraphStore::open(&db).unwrap();
             let landed: Vec<Option<String>> = callers
@@ -4799,7 +4842,14 @@ mod tests {
         )
         .unwrap();
         let db = root.join(".pixel").join("graph.db");
-        build_graph(root, &db).unwrap();
+        // V1 uses its repo-wide tier in b. Neither submodule actually
+        // imports other::zap, so the Rust resolver cannot link either.
+        build_graph_from(root, &db, RustSource::Mvp).unwrap();
+        let projected = GraphStore::open(&db).unwrap();
+        assert!(callers_in(root, &projected, "src/other.rs", "zap").is_empty());
+        drop(projected);
+        build_graph_from(root, &db, RustSource::V1).unwrap();
+
         let store = GraphStore::open(&db).unwrap();
         let callers: Vec<(String, String)> = store
             .conn()
@@ -5819,10 +5869,12 @@ mod tests {
         ),
         ("app/alpha.rb", "class Alpha\n  def shared; end\nend\n"),
         ("app/beta.rb", "class Beta\n  def shared; end\nend\n"),
-        ("src/lib.rs", "pub mod x;\npub mod y;\npub mod z;\n"),
+        (
+            "src/lib.rs",
+            "pub mod x;\npub mod y;\nuse x::*;\nuse y::*;\npub fn caller() { helper(); }\n",
+        ),
         ("src/x.rs", "pub fn helper() {}\n"),
         ("src/y.rs", "pub fn helper() {}\n"),
-        ("src/z.rs", "pub fn caller() { helper(); }\n"),
         (
             "web/a.ts",
             "import { tool as t } from './b';\nexport function main() { t(); }\n",
@@ -5898,7 +5950,7 @@ mod tests {
                     ("app/beta.rb", None),
                     ("src/y.rs", Some("pub fn other() {}\n")),
                 ],
-                "Text(\"src/z.rs#caller#function\") | Text(\"src/x.rs#helper#function\")",
+                "Text(\"src/lib.rs#caller#function\") | Text(\"src/x.rs#helper#function\")",
             ),
             (
                 "same definitions, shifted lines",

@@ -427,3 +427,25 @@ fn a_temporary_rust_index_cannot_back_a_ruby_hybrid_merge() {
     assert!(edges(&db).contains(&"Card#label -> Book#title @8 calls probable - title".to_owned()));
     assert_eq!(fs::read_to_string(&companion).unwrap(), "blocked");
 }
+
+#[test]
+fn a_first_rust_save_without_cargo_shares_the_hybrid_generation() {
+    use pixel_graph::mvp_adapter::RUST_GENERATION_KEY;
+
+    let (_dir, root, db) = built(RubySource::Hybrid);
+    let path = "lib.rs";
+    fs::write(root.join(path), "fn start(){go()}\nfn go(){}").unwrap();
+    update_file(&root, &db, path).unwrap();
+    let reference = root.join(".pixel/mixed.db");
+    build_graph_sources(&root, &reference, RustSource::Mvp, RubySource::Hybrid).unwrap();
+    for graph in [&db, &reference] {
+        let store = GraphStore::open(graph).unwrap();
+        let ruby = store.meta_get(RUBY_GENERATION_KEY).unwrap();
+        assert!(
+            ruby.is_some(),
+            "Ruby callers still need the persistent index"
+        );
+        assert_eq!(store.meta_get(RUST_GENERATION_KEY).unwrap(), ruby);
+    }
+    assert_eq!(decisions(&db), decisions(&reference));
+}

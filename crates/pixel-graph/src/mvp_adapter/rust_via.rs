@@ -166,13 +166,15 @@ fn matches_generation(root: &Path, generation: &str, temporary: bool) -> bool {
     if !temporary && let Ok(index) = mvp_store::Store::open(&pixel_git::sidecar::dir(root)) {
         return index.provenance().is_ok_and(|p| p.generation == generation);
     }
-    let Ok(repo) = mvp_index::discover(root) else {
-        return false;
+    let tree = if temporary {
+        super::temporary_tree(root).ok()
+    } else {
+        mvp_index::discover(root)
+            .ok()
+            .filter(|repo| repo.root() == root)
+            .and_then(|repo| repo.scan_without_state().ok())
     };
-    if repo.root() != root || !super::crate_root(root) {
-        return false;
-    }
-    let Ok(tree) = repo.scan_without_state() else {
+    let Some(tree) = tree else {
         return false;
     };
     let files: Vec<_> = tree
