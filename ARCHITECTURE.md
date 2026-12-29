@@ -1121,6 +1121,12 @@ envelope talks to the daemon socket directly.
   A matching input type, a named variant field or a shared borrow
   distinguishes these suggestions from identity conversions. They
   remain probable and supply no edit location for rename.
+  Rust rule 57 and graph extractor 110 use a concrete generic input
+  to suggest probable callers. A factory can supply a type for a field
+  bound by a local trait. An associated function can receive shared
+  references from a vector and call `as_ref` on its items. The input,
+  bound and implementation must agree. These suggestions add no direct
+  call or rename location.
   Rust rule 56 and graph extractor 109 retain an implementation as
   a probable caller target inside the first unguarded Ok arm when
   that same impl has an explicit Ok result for the tested operation.
