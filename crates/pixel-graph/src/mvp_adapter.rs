@@ -87,14 +87,14 @@ pub const RUST_GENERATION_KEY: &str = "rust_mvp_generation";
 
 /// A temporary index cannot vouch for a later read. Verify the source
 /// tree instead, even if an older companion has become accessible again.
-pub(crate) const RUST_TEMPORARY_KEY: &str = "rust_mvp_temporary";
+pub const RUST_TEMPORARY_KEY: &str = "rust_mvp_temporary";
 
 /// The switch: `v1` takes Rust calls, references and imports from this
 /// graph's resolver; unset, or anything else, from pixel-mvp's index.
 pub const RUST_SOURCE_ENV: &str = "PIXEL_GRAPH_SOURCE_RUST";
 
 /// The [`GRAPH_SOURCE_KEY`] value of a graph the switch asked to take from
-/// pixel-mvp where pixel-mvp could not index it ([`crate_root`]): its Rust
+/// pixel-mvp where both index locations failed: its Rust
 /// edges are this graph's resolver's. Accepted as current while the switch
 /// is on, so such a tree is not rebuilt on every read; the next full build
 /// tries pixel-mvp again.
@@ -256,10 +256,8 @@ pub fn apply_in(store: &GraphStore, rows: &RustRows, scope: Scope<'_>) -> Result
     Ok(())
 }
 
-/// The default graph still requires a root manifest. The comparison
-/// can follow explicit modules in bare trees, but a site shared by two
-/// possible roots may have two valid destinations and no exact answer.
-/// A manifest only under `backend/` also keeps the default fallback.
+/// Only create a persistent Rust-only index for a root Cargo project.
+/// Other trees can still resolve explicit modules in temporary storage.
 pub fn crate_root(root: &Path) -> bool {
     root.join("Cargo.toml").is_file()
 }
@@ -517,7 +515,7 @@ pub fn refresh_changes(repo: &Path, state: &Path) -> Result<(mvp_store::Store, C
         .into());
     }
     std::fs::create_dir_all(state)?;
-    let mut writer = mvp_store::Writer::open(state, Some(WAIT))?;
+    let writer = mvp_store::Writer::open(state, Some(WAIT))?;
     settle(&root, state);
     // The stat the last generation kept lets the scan reuse its own hash for
     // every file whose metadata did not move (ADR-0022 §2); without it the
@@ -528,6 +526,71 @@ pub fn refresh_changes(repo: &Path, state: &Path) -> Result<(mvp_store::Store, C
         &|path| known.get(path).copied(),
         state,
     )?;
+    publish_tree(state, writer, tree)
+}
+
+pub(crate) fn refresh_temporary(
+    root: &Path,
+    state: &Path,
+) -> Result<(mvp_store::Store, Changes), BoxErr> {
+    pixel_git::sidecar::check(root)?;
+    let tree = temporary_tree(root)?;
+    publish_tree(state, mvp_store::Writer::open(state, Some(WAIT))?, tree)
+}
+
+/// Use the same input set to publish a generation and to check it
+/// during a later query. Never lift a subdirectory to its Git parent.
+fn temporary_tree(root: &Path) -> Result<mvp_index::Tree, BoxErr> {
+    if crate_root(root)
+        && let Ok(repo) = mvp_index::discover(root)
+        && repo.root() == root
+    {
+        return Ok(repo.scan_without_state()?);
+    }
+    let mut files = Vec::new();
+    for entry in pixel_index::index::policy_walk(root).flatten() {
+        if !entry.file_type().is_some_and(|ty| ty.is_file()) {
+            continue;
+        }
+        let Some(rel) = entry.path().strip_prefix(root)?.to_str() else {
+            continue;
+        };
+        let path = rel.replace(std::path::MAIN_SEPARATOR, "/");
+        if mvp_index::lang::wanted(&path) != Some(Lang::Rust) {
+            continue;
+        }
+        let Some(bytes) = crate::build::read_source_file(entry.path()) else {
+            continue;
+        };
+        if crate::build::is_binary(&bytes) {
+            continue;
+        }
+        files.push(mvp_index::TreeFile {
+            path,
+            lang: Lang::Rust,
+            hash: mvp_model::hash::Hash::of(&bytes),
+            bytes: bytes.len() as u64,
+            stat: None,
+        });
+    }
+    files.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(mvp_index::Tree {
+        root: root.to_owned(),
+        commit: None,
+        dirty: true,
+        files,
+        skipped: Vec::new(),
+        untracked: Vec::new(),
+        index: None,
+        unsettled: false,
+    })
+}
+
+fn publish_tree(
+    state: &Path,
+    mut writer: mvp_store::Writer,
+    tree: mvp_index::Tree,
+) -> Result<(mvp_store::Store, Changes), BoxErr> {
     let changes = writer.retried(|writer| -> Result<Changes, BoxErr> {
         let indexed = writer.indexed()?;
         // The id the published generation carries: its files, extractor

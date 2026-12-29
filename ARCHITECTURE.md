@@ -904,10 +904,10 @@ envelope talks to the daemon socket directly.
 - The Rust source switch, `PIXEL_GRAPH_SOURCE_RUST` (`v1` off; unset or
   anything else on, the default; `pixel_graph::mvp_adapter::RustSource`),
   read by the process that builds the graph (the daemon, or the CLI
-  without one). With it on and a `Cargo.toml` at the graph's root, the
-  full build and every incremental update (`write_rows`, so
-  `update_files` and `apply_tree_delta`) refresh pixel-mvp's index in
-  `.pixel/.pixel-mvp/` and replace the Rust rows with its answer
+  without one). With it on, the first Rust source activates the index.
+  The full build and every incremental update (`write_rows`, including
+  `update_files` and `apply_tree_delta`) refresh pixel-mvp's index
+  and replace the Rust rows with its answer
   (`mvp_adapter::merge_into`): every `calls` edge from a Rust symbol
   (all `exact`: pixel-mvp links a site only where Rust's rules prove the
   target), every `references` edge (`probable`), every `unresolved_calls`
@@ -1243,16 +1243,22 @@ envelope talks to the daemon socket directly.
   restores the usual index check. Ruby hybrid reads require persistent
   state. A failed shared update still rolls back both languages, and a
   full build can use temporary Rust resolution alongside Ruby V1.
-  The graph still uses its fallback when there is no `Cargo.toml` at
-  the root, the root is not the top level of a Git worktree, or Git
-  tracks `.pixel/`. It keeps this resolver's Rust edges
-  and records `rust=v1, pixel-mvp unavailable`, which counts as current
-  while the switch is on and root manifest presence is unchanged.
+  Graph extractor 116 also uses temporary storage for Rust outside
+  a Git worktree root or without a root `Cargo.toml`. It walks the
+  requested directory with the graph's ignore rules, file size limit
+  and binary filter. A parent repository stays outside the graph.
+  A Git root with a manifest normally keeps `.pixel/.pixel-mvp/`.
+  When Ruby hybrid already maintains that index, Rust shares its
+  generation even without a manifest. Without Rust files, a graph
+  records the selection but skips the Rust refresh until the first
+  Rust save. If both index paths fail (for example, Git tracks
+  `.pixel/`), a full build records `rust=v1, pixel-mvp unavailable`
+  and keeps V1 until a rebuild.
   Graph extractor 63 hashes Cargo manifests as walked files. Editing a
   manifest refreshes the Rust index even without an edit to a Rust file.
   A full build records root manifest presence in `rust_root_manifest`.
   Adding or removing that manifest with the switch on invalidates the
-  resolver choice. The watcher drops its graph handle and the next open
+  storage choice. The watcher drops its graph handle and the next open
   rebuilds. An explicit v1 selection keeps its resolver.
   Every other language keeps this resolver; Ruby
   too, unless the Ruby switch below merges. Known limits of the Rust

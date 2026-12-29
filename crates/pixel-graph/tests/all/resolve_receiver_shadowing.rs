@@ -10,7 +10,8 @@ use std::fs;
 use std::path::Path;
 
 use pixel_git::GitRunner;
-use pixel_graph::build::build_graph;
+use pixel_graph::build::{build_graph, build_graph_from};
+use pixel_graph::mvp_adapter::{RustSource, rust_is_walled, rust_via::indirect_callers};
 use pixel_graph::plan::{PlanQuery, run_plan_queries};
 use pixel_graph::{EdgeKind, GraphStore, SymbolKind, Tier};
 
@@ -85,6 +86,25 @@ fn qualified_call_no_longer_links_the_callers_own_same_name_symbol() {
     let calls = store
         .edges_from(bridge_f.id, Some(EdgeKind::Calls))
         .unwrap();
+    let projected = rust_is_walled(&store).unwrap();
+    let calls = if projected {
+        assert!(
+            calls.is_empty(),
+            "a partial module path cannot justify an edit"
+        );
+        let hints =
+            indirect_callers(&root.path().canonicalize().unwrap(), &store, &graph_f).unwrap();
+        assert_eq!(hints.len(), 1);
+        assert_eq!(hints[0].0.src_id, bridge_f.id);
+        assert_eq!(hints[0].0.site_line, 2);
+        assert_eq!(
+            hints[0].1,
+            "module path graph::build (missing library root)"
+        );
+        hints.into_iter().map(|(edge, _)| edge).collect()
+    } else {
+        calls
+    };
     assert_eq!(calls.len(), 1, "one call site, one edge: {calls:?}");
     assert_eq!(
         calls[0].dst_id, graph_f.id,
@@ -96,10 +116,10 @@ fn qualified_call_no_longer_links_the_callers_own_same_name_symbol() {
     assert_eq!(callers.len(), 1, "callers: {callers:?}");
     assert_eq!(callers[0].src_id, bridge_g.id);
     assert_eq!(callers[0].tier, Tier::Exact);
-    // No `f` site is left unresolved.
+    // A probable suggestion leaves the direct site unresolved.
     let envelope = store.envelope_for_name("f").unwrap();
-    assert!(!envelope.lower_bound, "envelope: {envelope:?}");
-    assert_eq!(envelope.unresolved_same_name, 0);
+    assert_eq!(envelope.lower_bound, projected);
+    assert_eq!(envelope.unresolved_same_name, if projected { 1 } else { 0 });
     // `pixel plan --query dead-code`: the real `f` now has its caller, so it
     // is not listed; the genuinely uncalled `h` still is, so the assertion is
     // not vacuous.
@@ -161,12 +181,23 @@ fn a_module_path_two_files_end_with_stays_unresolved() {
         "`util::f()` must not pick one of the two `util.rs`: {vague_calls:?}"
     );
     let calls = store.edges_from(precise.id, Some(EdgeKind::Calls)).unwrap();
+    let projected = rust_is_walled(&store).unwrap();
+    let calls = if projected {
+        assert!(calls.is_empty());
+        let hints = indirect_callers(&root.path().canonicalize().unwrap(), &store, &a_f).unwrap();
+        assert_eq!(hints.len(), 1, "the vague caller must stay unresolved");
+        assert_eq!(hints[0].0.src_id, precise.id);
+        assert_eq!(hints[0].1, "module path a::util (missing library root)");
+        hints.into_iter().map(|(edge, _)| edge).collect()
+    } else {
+        calls
+    };
     assert_eq!(calls.len(), 1, "calls: {calls:?}");
     assert_eq!(calls[0].dst_id, a_f.id);
     assert_eq!(calls[0].tier, Tier::Probable);
     let envelope = store.envelope_for_name("f").unwrap();
     assert!(envelope.lower_bound);
-    assert_eq!(envelope.unresolved_same_name, 1, "only `util::f()` is left");
+    assert_eq!(envelope.unresolved_same_name, if projected { 2 } else { 1 });
 }
 
 #[test]
@@ -199,11 +230,11 @@ fn ruby_root_call_resolves_from_a_script_scope() {
 }
 
 /// The receiver relaxation: when a file holds the graph's only definition of
-/// a name and it is an inherent method, a value receiver links to it at
-/// `Probable` (never `Exact`). Before this, `w.push_call()` in
+/// a name and it is an inherent method, V1 links a value receiver at
+/// `Probable`. Rust can also read the explicit parameter type. Before this, `w.push_call()` in
 /// `crates/pixel-graph/src/extract.rs` was invisible to `pixel impact`.
 #[test]
-fn sole_inherent_method_with_a_value_receiver_becomes_a_probable_edge() {
+fn sole_inherent_method_uses_the_declared_receiver_type_when_available() {
     let root = tempfile::tempdir().unwrap();
     fs::write(
         root.path().join("walk.rs"),
@@ -233,8 +264,12 @@ fn sole_inherent_method_with_a_value_receiver_becomes_a_probable_edge() {
     assert_eq!(callers.len(), 1, "`w.push_call(name)` links: {callers:?}");
     assert_eq!(
         callers[0].tier,
-        Tier::Probable,
-        "the receiver's type is unknown: never Exact"
+        if rust_is_walled(&store).unwrap() {
+            Tier::Exact
+        } else {
+            Tier::Probable
+        },
+        "the parameter is explicitly typed as &mut Walker"
     );
     let walk = store
         .symbols_by_name("walk", None, 10)
@@ -323,7 +358,31 @@ fn receiver_path_type_selects_the_right_constructor() {
     }
     let db = root.path().join(".pixel/graph.db");
     fs::create_dir_all(db.parent().unwrap()).unwrap();
-    build_graph(root.path(), &db).unwrap();
+    // crate::store needs a module inside bridge. The store library
+    // next door cannot provide it, even with rustc --extern store.
+    build_graph_from(root.path(), &db, RustSource::Mvp).unwrap();
+    let projected = GraphStore::open(&db).unwrap();
+    let caller = projected
+        .symbols_by_name("connect", None, 10)
+        .unwrap()
+        .remove(0);
+    assert!(
+        projected
+            .edges_from(caller.id, Some(EdgeKind::Calls))
+            .unwrap()
+            .is_empty()
+    );
+    for candidate in projected.symbols_by_name("open", None, 10).unwrap() {
+        assert!(
+            indirect_callers(&root.path().canonicalize().unwrap(), &projected, &candidate)
+                .unwrap()
+                .is_empty()
+        );
+    }
+    drop(projected);
+    // Keep the original constructor tie-break covered for explicit V1.
+    build_graph_from(root.path(), &db, RustSource::V1).unwrap();
+
     let store = GraphStore::open(&db).unwrap();
 
     let opens = store.symbols_by_name("open", None, 10).unwrap();

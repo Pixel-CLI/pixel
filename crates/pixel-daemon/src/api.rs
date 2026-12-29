@@ -13585,8 +13585,10 @@ mod tests {
     }
 
     #[test]
-    fn refresh_files_rebuilds_after_cargo_changes_the_rust_resolver() {
-        use pixel_graph::mvp_adapter::{GRAPH_SOURCE_KEY, MVP_UNAVAILABLE, RustSource, mvp_source};
+    fn refresh_files_rebuilds_after_cargo_changes_the_rust_layout() {
+        use pixel_graph::mvp_adapter::{
+            GRAPH_SOURCE_KEY, RUST_TEMPORARY_KEY, RustSource, mvp_source,
+        };
 
         if RustSource::from_env() != RustSource::Mvp {
             return;
@@ -13614,12 +13616,14 @@ mod tests {
             assert!(response.ok, "{response:?}");
             assert_eq!(response.data()["build"]["mode"], "full");
             let store = GraphStore::open_read_only(&service.graph_db_path()).unwrap();
-            let expected = if removed {
-                MVP_UNAVAILABLE.to_owned()
-            } else {
-                mvp_source()
-            };
-            assert_eq!(store.meta_get(GRAPH_SOURCE_KEY).unwrap(), Some(expected));
+            assert_eq!(
+                store.meta_get(GRAPH_SOURCE_KEY).unwrap(),
+                Some(mvp_source())
+            );
+            assert_eq!(
+                store.meta_get(RUST_TEMPORARY_KEY).unwrap(),
+                Some(removed.to_string())
+            );
         }
     }
 

@@ -14,7 +14,7 @@ use pixel_graph::build::{
     apply_tree_delta, build_graph, build_graph_from, tree_delta, update_file,
 };
 use pixel_graph::mvp_adapter::{
-    GRAPH_SOURCE_KEY, MVP_UNAVAILABLE, RUST_GENERATION_KEY, RustSource, mvp_source, refresh,
+    GRAPH_SOURCE_KEY, RUST_GENERATION_KEY, RUST_TEMPORARY_KEY, RustSource, mvp_source, refresh,
 };
 use pixel_graph::{EdgeKind, GraphStore, Tier};
 
@@ -600,7 +600,7 @@ fn a_graph_built_from_the_other_source_is_rebuilt_whole() {
 }
 
 #[test]
-fn outside_a_git_work_tree_the_switch_keeps_this_resolver_and_says_so() {
+fn outside_git_rust_updates_keep_the_same_callers_as_a_full_build() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
     fs::create_dir_all(root.join("src")).unwrap();
@@ -616,15 +616,26 @@ fn outside_a_git_work_tree_the_switch_keeps_this_resolver_and_says_so() {
     .unwrap();
     let db = root.join(".pixel/graph.db");
     build_graph_from(&root, &db, RustSource::Mvp).unwrap();
-    let own = root.join(".pixel/own.db");
-    build_graph_from(&root, &own, RustSource::V1).unwrap();
     let store = GraphStore::open(&db).unwrap();
     assert_eq!(
-        store.meta_get(GRAPH_SOURCE_KEY).unwrap().as_deref(),
-        Some(MVP_UNAVAILABLE)
+        store.meta_get(GRAPH_SOURCE_KEY).unwrap(),
+        Some(mvp_source())
     );
-    assert_eq!(edges(&db), edges(&own));
-    assert_eq!(edges(&db).len(), 1, "a -> b");
+    let calls = store
+        .edges_to(id(&store, "src/lib.rs", "b"), Some(EdgeKind::Calls))
+        .unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(
+        (calls[0].src_id, calls[0].site_line, calls[0].tier),
+        (id(&store, "src/lib.rs", "a"), 2, Tier::Exact)
+    );
+    drop(store);
+    saves_store_what_a_full_build_stores(
+        &root,
+        &db,
+        &[("src/lib.rs", Some("fn a(){\n\n b();\n}\nfn b(){}"))],
+    );
+    assert!(!root.join(".pixel/.pixel-mvp").exists());
     if RustSource::from_env() == RustSource::Mvp {
         assert!(
             tree_delta(&root, &db).unwrap().unwrap().fresh,
@@ -634,25 +645,50 @@ fn outside_a_git_work_tree_the_switch_keeps_this_resolver_and_says_so() {
 }
 
 #[test]
-fn a_subdirectory_of_a_work_tree_is_not_indexed_from_its_top_level() {
+fn scratch_must_stay_inside_the_requested_subtree_and_respect_ignores() {
     let dir = tempfile::tempdir().unwrap();
     let top = dir.path().canonicalize().unwrap();
     crate::mvp_adapter::git(&top, &["init", "-q"]);
+    fs::write(top.join("outside.rs"), "pub fn run() {}").unwrap();
     let root = top.join("sub");
     fs::create_dir_all(root.join("src")).unwrap();
     fs::write(
         root.join("Cargo.toml"),
-        "[package]\nname = \"fx\"\nversion = \"0.1.0\"\n",
+        "[package]\nname=\"fx\"\nversion=\"0.1.0\"\n",
     )
     .unwrap();
-    fs::write(root.join("src/lib.rs"), "pub fn a() {}\n").unwrap();
+    fs::write(root.join("src/lib.rs"), "fn start(){ run(); }\nfn run() {}").unwrap();
+    fs::write(root.join(".gitignore"), "blocked.rs\n").unwrap();
+    fs::write(root.join(".ignore"), "hidden.rs\n").unwrap();
+    for f in ["blocked.rs", "hidden.rs"] {
+        fs::write(root.join(f), "pub fn run() {}").unwrap();
+    }
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(top.join("outside.rs"), root.join("link.rs")).unwrap();
     let db = root.join(".pixel/graph.db");
     build_graph_from(&root, &db, RustSource::Mvp).unwrap();
     let store = GraphStore::open(&db).unwrap();
     assert_eq!(
-        store.meta_get(GRAPH_SOURCE_KEY).unwrap().as_deref(),
-        Some(MVP_UNAVAILABLE)
+        store.meta_get(GRAPH_SOURCE_KEY).unwrap(),
+        Some(mvp_source())
     );
+    assert_eq!(edges(&db).len(), 1);
+    assert!(edges(&db)[0].contains("src/lib.rs#run"));
+    assert!(!top.join(".pixel").exists());
+    for name in ["blocked.rs", "hidden.rs", "outside.rs", "link.rs"] {
+        assert!(store.file_by_path(name).unwrap().is_none());
+    }
+    drop(store);
+    // Graph collection skips binary and oversized inputs. A temporary
+    // resolver must also leave unrelated valid files usable.
+    fs::write(root.join("binary.rs"), b"abc\0def").unwrap();
+    fs::write(root.join("huge.rs"), vec![b'a'; 4 * 1024 * 1024 + 1]).unwrap();
+    build_graph_from(&root, &db, RustSource::Mvp).unwrap();
+    assert_eq!(edges(&db).len(), 1);
+    let store = GraphStore::open(&db).unwrap();
+    for name in ["binary.rs", "huge.rs"] {
+        assert!(store.file_by_path(name).unwrap().is_none());
+    }
 }
 
 #[test]
@@ -677,7 +713,7 @@ fn a_tracked_pixel_directory_is_refused_before_pixel_mvp_reads_it() {
 }
 
 #[test]
-fn a_tree_without_a_cargo_manifest_keeps_this_resolver_and_no_pixel_mvp_state() {
+fn without_a_root_manifest_keep_real_callers_but_reject_unrelated_names() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
     crate::mvp_adapter::fixture(&root);
@@ -685,15 +721,77 @@ fn a_tree_without_a_cargo_manifest_keeps_this_resolver_and_no_pixel_mvp_state() 
     crate::mvp_adapter::git(&root, &["commit", "-qam", "no manifest"]);
     let db = root.join(".pixel/graph.db");
     build_graph_from(&root, &db, RustSource::Mvp).unwrap();
-    let own = root.join(".pixel/own.db");
-    build_graph_from(&root, &own, RustSource::V1).unwrap();
     let store = GraphStore::open(&db).unwrap();
     assert_eq!(
-        store.meta_get(GRAPH_SOURCE_KEY).unwrap().as_deref(),
-        Some(MVP_UNAVAILABLE)
+        store.meta_get(GRAPH_SOURCE_KEY).unwrap(),
+        Some(mvp_source())
     );
-    assert_eq!(edges(&db), edges(&own));
     assert!(!root.join(".pixel/.pixel-mvp").exists());
+    let run = id(&store, "src/lib.rs", "run");
+    let helper = id(&store, "src/util.rs", "helper");
+    let callers = |path, name| {
+        let target = store.symbol_by_id(id(&store, path, name)).unwrap().unwrap();
+        let mut hits = pixel_graph::mvp_adapter::rust_via::indirect_callers(&root, &store, &target)
+            .unwrap()
+            .into_iter()
+            .map(|(e, _)| (e.src_id, e.site_line, e.tier))
+            .collect::<Vec<_>>();
+        hits.sort_by_key(|h| h.1);
+        hits
+    };
+    assert_eq!(
+        callers("src/store.rs", "Store::len"),
+        [(helper, 2, Tier::Probable), (run, 11, Tier::Probable)]
+    );
+    assert_eq!(
+        callers("src/store.rs", "open"),
+        [(helper, 2, Tier::Probable), (run, 10, Tier::Probable)]
+    );
+    assert_eq!(
+        callers("src/util.rs", "helper"),
+        [(run, 11, Tier::Probable)]
+    );
+    assert!(
+        edges(&db)
+            .iter()
+            .all(|e| !e.contains("src/paths.rs#join") && !e.contains("scripts/env.py#count"))
+    );
+    // An edit to a third file invalidates the proof even if both endpoints match.
+    fs::write(root.join("src/paths.rs"), "pub struct Other;").unwrap();
+    assert!(callers("src/store.rs", "open").is_empty());
+    drop(store);
+    update_file(&root, &db, "src/paths.rs").unwrap();
+    let reference = root.join(".pixel/clean.db");
+    build_graph_from(&root, &reference, RustSource::Mvp).unwrap();
+    assert_eq!(decisions(&db), decisions(&reference));
+}
+
+#[test]
+fn the_first_rust_save_activates_resolution_without_indexing_python_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let db = root.join(".pixel/graph.db");
+    fs::write(root.join("test.py"), "def outside(): return target()\n").unwrap();
+    build_graph_from(&root, &db, RustSource::Mvp).unwrap();
+    assert!(
+        GraphStore::open(&db)
+            .unwrap()
+            .meta_get(RUST_GENERATION_KEY)
+            .unwrap()
+            .is_none()
+    );
+    saves_store_what_a_full_build_stores(
+        &root,
+        &db,
+        &[("lib.rs", Some("fn entry(){target()}\nfn target(){}"))],
+    );
+    let store = GraphStore::open(&db).unwrap();
+    assert!(store.meta_get(RUST_GENERATION_KEY).unwrap().is_some());
+    let hits = store
+        .edges_to(id(&store, "lib.rs", "target"), Some(EdgeKind::Calls))
+        .unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].src_id, id(&store, "lib.rs", "entry"));
 }
 
 #[test]
@@ -1081,7 +1179,7 @@ add!();
 }
 
 #[test]
-fn a_root_manifest_transition_must_not_sign_rows_from_the_previous_resolver() {
+fn a_root_manifest_transition_must_rebuild_for_the_new_crate_layout() {
     use pixel_graph::build::{is_fresh, update_files};
 
     if RustSource::from_env() != RustSource::Mvp {
@@ -1099,7 +1197,13 @@ fn a_root_manifest_transition_must_not_sign_rows_from_the_previous_resolver() {
         }
         let reference = root.join(".pixel/clean.db");
         build_graph(&root, &reference).unwrap();
-        assert_ne!(edges(&db), edges(&reference), "a different set of callers");
+        assert_eq!(
+            GraphStore::open(&reference)
+                .unwrap()
+                .meta_get(RUST_TEMPORARY_KEY)
+                .unwrap(),
+            Some(removed.to_string())
+        );
         assert!(!is_fresh(&root, &db));
         assert!(tree_delta(&root, &db).unwrap().is_none());
         assert_eq!(
