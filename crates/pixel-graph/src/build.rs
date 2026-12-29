@@ -294,7 +294,8 @@ pub const EXTRACTOR_VERSION_KEY: &str = "extractor_version";
 /// 109: refresh Rust caller suggestions for successful trait results (#1349).
 /// 110: refresh probable Rust callers from concrete generic inputs (#1349).
 /// 111: refresh guarded dispatch over Rust trait slices (#1349).
-pub const EXTRACTOR_VERSION: &str = "111";
+/// 112: keep Rust resolution when the companion cannot persist (#1349).
+pub const EXTRACTOR_VERSION: &str = "112";
 
 /// A full build alone chooses the Rust resolver. The unavailable marker
 /// cannot distinguish a missing Cargo.toml from a failed index refresh
@@ -784,7 +785,8 @@ pub fn build_graph(root: &Path, db_path: &Path) -> Result<GraphStats, BoxErr> {
 
 /// [`build_graph`] with the Rust edges taken from `rust`. With
 /// [`RustSource::Mvp`], pixel-mvp's index is refreshed in the repository's
-/// state directory (`.pixel/.pixel-mvp/`) and its answer replaces this
+/// state directory (`.pixel/.pixel-mvp/`) or in temporary storage if
+/// the companion cannot be refreshed. Its answer replaces this
 /// graph's resolver for Rust (`mvp_adapter::switch_rust`); where it cannot
 /// index (no `Cargo.toml` at `root`, no git work tree there), the graph
 /// keeps this resolver's Rust edges and records why
@@ -926,7 +928,7 @@ fn build_graph_batched(
     store.meta_set(RUST_ROOT_KEY, &has_manifest.to_string())?;
     let wants_rust = rust == RustSource::Mvp && has_manifest;
     let index = if wants_rust || ruby == RubySource::Hybrid {
-        mvp_adapter::refresh(root, &pixel_git::sidecar::dir(root)).ok()
+        GraphIndex::open(root, refresh_mvp(root, wants_rust), wants_rust).ok()
     } else {
         None
     };
@@ -938,7 +940,10 @@ fn build_graph_batched(
     };
     // Before resolution: the resolver reads it (`rust_is_walled`).
     mvp_adapter::record_source(&store, source.as_deref())?;
-    let ruby_index = index.as_ref().filter(|_| ruby == RubySource::Hybrid);
+    // Only Rust has a read path independent of the persistent index.
+    let ruby_index = index
+        .as_ref()
+        .filter(|i| ruby == RubySource::Hybrid && i.temporary.is_none());
     ruby_switch::record_source(
         &store,
         match (ruby, ruby_index) {
@@ -967,10 +972,11 @@ fn build_graph_batched(
     let clock = Instant::now();
     staging::clear_pending(&store)?;
     if let Some(mvp) = mvp {
-        mvp_adapter::merge_into(&store, mvp)?;
+        mvp_adapter::merge_into(&store, &mvp.reader)?;
+        mvp.record_storage(&store)?;
     }
     if let Some(index) = ruby_index {
-        ruby_switch::merge_into(&store, index)?;
+        ruby_switch::merge_into(&store, &index.reader)?;
     }
     phases.resolve_references_ms = millis(references + clock.elapsed());
 
@@ -2032,7 +2038,7 @@ fn stored_definitions(
 ///
 /// When the graph's Rust edges are pixel-mvp's (`mvp_adapter::rust_is_walled`),
 /// this resolver decides no Rust site, and the Rust rows are written again
-/// last with pixel-mvp's answer, refreshed in `.pixel/.pixel-mvp/`, so
+/// last with pixel-mvp's answer, refreshed on disk or temporarily, so
 /// whatever the passes before did to them (a demoted edge, a retried row) is
 /// not what stays: the rows of the files the batch, the refresh or those
 /// passes may have moved, every file's when that cannot be bounded
@@ -2056,9 +2062,43 @@ fn write_rows(root: &Path, store: &mut GraphStore, files: &[(&str, bool)]) -> Re
     write_rows_with(root, store, files, &refresh_mvp, &mut || {})
 }
 
-/// What one refresh of pixel-mvp's index gives [`write_rows`]: the index,
-/// and what the refresh changed in it.
 type Refreshed = Result<(mvp_store::Store, mvp_adapter::Changes), BoxErr>;
+
+/// Keep the directory alive until the reader has closed its SQLite files.
+struct GraphIndex {
+    reader: mvp_store::Store,
+    changes: mvp_adapter::Changes,
+    temporary: Option<tempfile::TempDir>,
+}
+
+impl GraphIndex {
+    /// Retry with the same Git root, state safety checks and extractor.
+    /// No prior generation means merge_again replaces all Rust rows.
+    /// Ruby hybrid updates require a persistent index for later reads.
+    fn open(root: &Path, refreshed: Refreshed, allow_temporary: bool) -> Result<Self, BoxErr> {
+        let ((reader, changes), temporary) = match refreshed {
+            Ok(pair) => (pair, None),
+            Err(_) if allow_temporary => {
+                let dir = tempfile::tempdir()?;
+                let pair = mvp_adapter::refresh_crate_changes(root, dir.path())?;
+                (pair, Some(dir))
+            }
+            Err(error) => return Err(error),
+        };
+        Ok(Self {
+            reader,
+            changes,
+            temporary,
+        })
+    }
+
+    fn record_storage(&self, store: &GraphStore) -> Result<(), StoreError> {
+        store.meta_set(
+            mvp_adapter::RUST_TEMPORARY_KEY,
+            &self.temporary.is_some().to_string(),
+        )
+    }
+}
 
 /// Refreshes pixel-mvp's index of `root` in its sidecar state, as a crate
 /// root when the graph's Rust rows are pixel-mvp's (`walled`).
@@ -2240,7 +2280,9 @@ fn write_rows_in(
     };
     if walled || hybrid {
         // One refresh of pixel-mvp's index serves both.
-        let (index, changes) = refreshed()?;
+        let snapshot = GraphIndex::open(root, refreshed(), walled && !hybrid)?;
+        let index = &snapshot.reader;
+        let changes = &snapshot.changes;
         let batch: Vec<&str> = files.iter().map(|&(rel, _)| rel).collect();
         if walled {
             let paths: HashMap<i64, String> =
@@ -2250,10 +2292,11 @@ fn write_rows_in(
                 .iter()
                 .filter_map(|id| paths.get(id).cloned())
                 .collect();
-            mvp_adapter::merge_again(store, &index, &changes, &batch, &moved, &names_before)?;
+            mvp_adapter::merge_again(store, index, changes, &batch, &moved, &names_before)?;
+            snapshot.record_storage(store)?;
         }
         if hybrid {
-            ruby_switch::merge_again(store, &index, &changes, &undo, &moved, &batch)?;
+            ruby_switch::merge_again(store, index, changes, &undo, &moved, &batch)?;
         }
     }
 

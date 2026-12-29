@@ -85,6 +85,10 @@ pub const GRAPH_SOURCE_KEY: &str = "graph_source";
 /// than the one a refresh started from, every Rust file is written again.
 pub const RUST_GENERATION_KEY: &str = "rust_mvp_generation";
 
+/// A temporary index cannot vouch for a later read. Verify the source
+/// tree instead, even if an older companion has become accessible again.
+pub(crate) const RUST_TEMPORARY_KEY: &str = "rust_mvp_temporary";
+
 /// The switch: `v1` takes Rust calls, references and imports from this
 /// graph's resolver; unset, or anything else, from pixel-mvp's index.
 pub const RUST_SOURCE_ENV: &str = "PIXEL_GRAPH_SOURCE_RUST";
@@ -147,8 +151,8 @@ pub(crate) fn record_source(store: &GraphStore, source: Option<&str>) -> Result<
         .conn()
         .exec_cached("DELETE FROM rust_caller_hints", [])?;
     store.conn().exec_cached(
-        "DELETE FROM meta WHERE key = ?1",
-        rusqlite::params![RUST_GENERATION_KEY],
+        "DELETE FROM meta WHERE key IN (?1, ?2)",
+        rusqlite::params![RUST_GENERATION_KEY, RUST_TEMPORARY_KEY],
     )?;
     match source {
         Some(value) => store.meta_set(GRAPH_SOURCE_KEY, value),

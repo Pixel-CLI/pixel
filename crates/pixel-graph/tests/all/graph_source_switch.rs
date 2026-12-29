@@ -6562,3 +6562,84 @@ impl Map {
     build_graph_from(&root, &db, RustSource::Mvp).unwrap();
     check(&[]);
 }
+
+#[test]
+fn a_blocked_companion_preserves_rust_callers_when_an_old_index_returns() {
+    const LIB: &str = "pub mod paths;
+use paths::Jar; pub mod store;
+macro_rules! add { () => {} }
+add!();
+pub fn pour(j: Jar) -> u8 { j.size() }
+";
+    const TARGET: &str = "pub struct Jar;
+impl Jar { pub fn size(&self) -> u8 { 11 } }
+";
+    let (_dir, root, db) = built(RustSource::Mvp);
+    let lib = "src/lib.rs";
+    let path = "src/paths.rs";
+    let third = "src/store.rs";
+    fs::write(root.join(lib), LIB).unwrap();
+    fs::write(root.join(path), TARGET).unwrap();
+    build_graph_from(&root, &db, RustSource::Mvp).unwrap();
+    let hits = || {
+        let store = GraphStore::open(&db).unwrap();
+        assert_eq!(
+            store.meta_get(GRAPH_SOURCE_KEY).unwrap(),
+            Some(mvp_source())
+        );
+        let jar = id(&store, path, "Jar::size");
+        let target = store.symbol_by_id(jar).unwrap().unwrap();
+        let pour = id(&store, lib, "pour");
+        let found =
+            pixel_graph::mvp_adapter::rust_via::indirect_callers(&root, &store, &target).unwrap();
+        assert!(
+            store
+                .edges_to(jar, Some(EdgeKind::Calls))
+                .unwrap()
+                .is_empty()
+        );
+        found
+            .into_iter()
+            .map(|(edge, label)| {
+                assert_eq!(
+                    (edge.src_id, edge.dst_id, edge.tier, edge.site_byte),
+                    (pour, jar, Tier::Probable, None)
+                );
+                assert_eq!(label, "unexpanded macro");
+                edge.site_line
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(hits(), [5]);
+    let index = root.join(".pixel/.pixel-mvp");
+    let held = root.join(".pixel/held");
+    fs::rename(&index, &held).unwrap();
+    fs::write(&index, "blocked").unwrap();
+    fs::write(root.join(lib), format!("\n{LIB}")).unwrap();
+    update_file(&root, &db, lib).unwrap();
+    assert_eq!(hits(), [6]);
+    assert_eq!(fs::read_to_string(&index).unwrap(), "blocked");
+    fs::remove_file(&index).unwrap();
+    fs::rename(&held, &index).unwrap();
+    assert_eq!(hits(), [6], "the returning index still has line 5");
+    // A temporary graph must check the whole tree even if a companion
+    // has returned. This edit changes neither endpoint.
+    fs::write(root.join(third), "pub struct Other;").unwrap();
+    assert!(hits().is_empty());
+    update_file(&root, &db, third).unwrap();
+    assert_eq!(hits(), [6]);
+    // With durable writes back, the graph must again respect a newer
+    // companion even if the source tree returns to the previous bytes.
+    fs::write(root.join(third), "pub struct Extra;").unwrap();
+    refresh(&root, &root.join(".pixel")).unwrap();
+    fs::write(root.join(third), "pub struct Other;").unwrap();
+    assert!(hits().is_empty());
+    fs::rename(&index, &held).unwrap();
+    fs::write(&index, "blocked").unwrap();
+    build_graph_from(&root, &db, RustSource::Mvp).unwrap();
+    assert_eq!(hits(), [6]);
+    assert_eq!(fs::read_to_string(&index).unwrap(), "blocked");
+    fs::remove_file(&index).unwrap();
+    fs::rename(&held, &index).unwrap();
+    assert_eq!(hits(), [6], "full builds also remember their source");
+}
