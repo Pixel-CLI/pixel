@@ -368,7 +368,8 @@ pub fn build(
         if entries.is_empty() {
             builder.tree.possible_entries = possible_entries(files, &builder.package_of);
         }
-        builder.tree.sibling_entries = siblings::candidates(files, &builder.package_of);
+        builder.tree.sibling_entries =
+            siblings::candidates(files, &builder.package_of, !builder.tree.libs.is_empty());
     }
     let entries = if possible.is_empty() {
         entries.as_slice()

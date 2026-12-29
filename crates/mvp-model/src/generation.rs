@@ -49,6 +49,11 @@ pub enum CallEvidence {
     UniqueMethod(String),
     /// UID of the required trait method selected at the call site.
     TraitDispatch(String),
+    /// The inferred crate root must reach both endpoints and the declaration.
+    RootedTrait {
+        method: String,
+        root: String,
+    },
     /// A named crate which an external wildcard import might shadow.
     ExternPrelude(String),
 }

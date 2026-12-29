@@ -1729,6 +1729,13 @@ fn hints_follow_relinks_even_when_no_proven_edge_moves() {
         evidence: mvp_model::CallEvidence::UniqueMethod("local store".to_owned()),
         ..hint.clone()
     };
+    let via_root = mvp_model::CallHint {
+        evidence: mvp_model::CallEvidence::RootedTrait {
+            root: "b.rs".into(),
+            method: a.uid.clone(),
+        },
+        ..hint.clone()
+    };
     let via_trait = mvp_model::CallHint {
         evidence: mvp_model::CallEvidence::TraitDispatch(a.uid.clone()),
         ..hint.clone()
@@ -1748,6 +1755,7 @@ fn hints_follow_relinks_even_when_no_proven_edge_moves() {
         rooted("b.rs"),
         siblings.clone(),
         via_trait.clone(),
+        via_root.clone(),
         unique.clone(),
         wildcard.clone(),
     ];
@@ -1770,6 +1778,7 @@ fn hints_follow_relinks_even_when_no_proven_edge_moves() {
         local,
         wildcard,
         via_trait,
+        via_root,
         unique,
     ]);
     let mut writer = Writer::open(dir.path(), None).unwrap();

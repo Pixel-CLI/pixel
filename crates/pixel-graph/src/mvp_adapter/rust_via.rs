@@ -131,14 +131,24 @@ fn add_index_hints(
             mvp_model::CallEvidence::SameLocal(peer) => {
                 format!("same local as .{}()", peer.escape_debug())
             }
-            mvp_model::CallEvidence::TraitDispatch(uid) => {
+            mvp_model::CallEvidence::TraitDispatch(ref uid)
+            | mvp_model::CallEvidence::RootedTrait {
+                method: ref uid, ..
+            } => {
                 let Some(name) = uid.split('#').nth(1) else {
                     continue;
                 };
-                if !current(&super::uid_file(&uid))? {
+                if !current(&super::uid_file(uid))? {
                     continue;
                 }
-                format!("possible implementation of {}", name.escape_debug())
+                let mut via = format!("possible implementation of {}", name.escape_debug());
+                if let mvp_model::CallEvidence::RootedTrait { root, .. } = evidence {
+                    if !current(&root)? {
+                        continue;
+                    }
+                    via.push_str(&format!(" via crate root {}", root.escape_debug()));
+                }
+                via
             }
             mvp_model::CallEvidence::UniqueMethod(witness) => {
                 format!("unique method, {}", witness.escape_debug())

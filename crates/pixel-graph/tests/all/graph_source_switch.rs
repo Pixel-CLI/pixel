@@ -4640,3 +4640,182 @@ fn shadow(values: &[&dyn Report]) {
     build_graph_from(&root, &db, RustSource::Mvp).unwrap();
     check(&[], &[4, 5, 6, 7]);
 }
+
+#[test]
+fn loose_trait_calls_need_the_same_entry_and_a_current_declaration() {
+    let (_dir, root, db) = built(RustSource::Mvp);
+    let lib = "src/lib.rs";
+    let main = "src/main.rs";
+    let caller = "src/run.rs";
+    let providers = "src/model.rs";
+    let contract = "src/api.rs";
+    let entry = "mod api; mod run; mod model;\n#[path = \"other.rs\"] mod extra;";
+    let signature = "pub trait Report { fn render(&self); }";
+    let calls = "use crate::{api::Report, model::LIST};
+pub fn run(report: &dyn Report) {
+    report.render();
+    for item in LIST.iter() { item.render(); }
+}
+trait Local { fn show(&self); }
+struct X;
+impl Local for X { fn show(&self) {} }
+fn same(x: &dyn Local) { x.show(); }";
+    let model = "use crate::api::Report;
+pub struct A;
+impl Report for A { fn render(&self) {} }
+pub const LIST: &[&dyn Report] = &[&A];";
+    fs::write(root.join("Cargo.toml"), "[workspace]\n").unwrap();
+    for (file, body) in [
+        (lib, entry),
+        (main, "fn main() {}"),
+        (contract, signature),
+        (caller, calls),
+        (providers, model),
+        ("src/other.rs", ""),
+    ] {
+        fs::write(root.join(file), body).unwrap();
+    }
+    crate::mvp_adapter::git(&root, &["add", "src", "Cargo.toml"]);
+    let build = || build_graph_from(&root, &db, RustSource::Mvp).unwrap();
+    let check = |expected: &[u32]| {
+        let store = GraphStore::open(&db).unwrap();
+        let symbol = store
+            .symbol_by_id(id(&store, providers, "A::render"))
+            .unwrap()
+            .unwrap();
+        let hints =
+            pixel_graph::mvp_adapter::rust_via::indirect_callers(&root, &store, &symbol).unwrap();
+        let mut lines = Vec::new();
+        for (edge, via) in hints {
+            assert_eq!(edge.src_id, id(&store, caller, "run"));
+            assert_eq!(edge.tier, Tier::Probable);
+            assert_eq!(edge.site_byte, None);
+            assert_eq!(
+                via,
+                "possible implementation of Report::render via crate root src/lib.rs"
+            );
+            lines.push(edge.site_line);
+        }
+        lines.sort_unstable();
+        assert_eq!(lines, expected);
+        assert!(
+            store
+                .edges_to(symbol.id, Some(EdgeKind::Calls))
+                .unwrap()
+                .is_empty()
+        );
+        let plan = pixel_graph::rename::plan(&store, &root, &symbol, "draw").unwrap();
+        assert!(!plan.files.contains_key(caller));
+    };
+    let save = |path, source: &str| {
+        fs::write(root.join(path), source).unwrap();
+        update_file(&root, &db, path).unwrap();
+    };
+    build();
+    check(&[3, 4]);
+    for (path, body) in [(lib, entry), (contract, signature)] {
+        fs::write(root.join(path), format!("{body}\n// changed")).unwrap();
+        check(&[]);
+        // A self-contained call needs neither of these external witnesses.
+        let store = GraphStore::open(&db).unwrap();
+        let symbol = store
+            .symbol_by_id(id(&store, caller, "X::show"))
+            .unwrap()
+            .unwrap();
+        let local =
+            pixel_graph::mvp_adapter::rust_via::indirect_callers(&root, &store, &symbol).unwrap();
+        assert_eq!(local.len(), 1);
+        assert_eq!(local[0].1, "possible implementation of Local::show");
+        fs::write(root.join(path), body).unwrap();
+    }
+    save(contract, "pub trait Report { fn render(&self) {} }");
+    check(&[]);
+    save(contract, signature);
+    check(&[3, 4]);
+    save(providers, &model.replace("&[&A]", "&[]"));
+    check(&[3]);
+    save(providers, model);
+    save(caller, &calls.replace("report.render();", ""));
+    check(&[4]);
+    save(caller, calls);
+    save(main, "mod api; mod model; fn main() {}");
+    check(&[]);
+    build();
+    check(&[]);
+    save(main, "fn main() {}");
+    check(&[3, 4]);
+}
+
+#[test]
+fn loose_binary_can_import_a_manifest_library_through_its_public_export() {
+    let (_dir, root, db) = built(RustSource::Mvp);
+    let entry = "crates/app/main.rs";
+    let caller = "crates/app/start.rs";
+    let facade = "crates/work/src/lib.rs";
+    let provider = "crates/jobs/src/lib.rs";
+    let manifest = "crates/work/Cargo.toml";
+    let dependency = "[package]\nname='work'\nversion='1.0.0'\n[dependencies]\nworker-backend={path='../jobs'}\n";
+    let export = "pub extern crate worker_backend as jobs;";
+    for (path, code) in [
+        ("Cargo.toml", "[workspace]\n"),
+        (entry, "mod start; fn main() {}"),
+        (
+            caller,
+            "use work::jobs::Job;\npub fn run(j: Job) { j.execute(); }",
+        ),
+        (manifest, dependency),
+        (facade, export),
+        (
+            "crates/jobs/Cargo.toml",
+            "[package]\nname='worker-backend'\nversion='1.0.0'\n",
+        ),
+        (
+            provider,
+            "pub struct Job; impl Job { pub fn execute(&self) {} }",
+        ),
+    ] {
+        fs::create_dir_all(root.join(path).parent().unwrap()).unwrap();
+        fs::write(root.join(path), code).unwrap();
+    }
+    crate::mvp_adapter::git(&root, &["add", "crates", "Cargo.toml"]);
+    build_graph_from(&root, &db, RustSource::Mvp).unwrap();
+    let check = |visible: bool| {
+        let store = GraphStore::open(&db).unwrap();
+        let symbol = store
+            .symbol_by_id(id(&store, provider, "Job::execute"))
+            .unwrap()
+            .unwrap();
+        let hits =
+            pixel_graph::mvp_adapter::rust_via::indirect_callers(&root, &store, &symbol).unwrap();
+        assert_eq!(hits.len(), usize::from(visible), "{hits:?}");
+        if let Some((edge, why)) = hits.first() {
+            assert_eq!(
+                (edge.src_id, edge.site_line, edge.tier, edge.site_byte),
+                (id(&store, caller, "run"), 2, Tier::Probable, None)
+            );
+            assert!(
+                why.contains(entry) && why.contains(facade) && why.contains(provider),
+                "{why}"
+            );
+        }
+        let plan = pixel_graph::rename::plan(&store, &root, &symbol, "begin").unwrap();
+        assert!(!plan.files.contains_key(caller));
+    };
+    check(true);
+    fs::write(root.join(facade), "").unwrap();
+    check(false);
+    update_file(&root, &db, facade).unwrap();
+    check(false);
+    fs::write(root.join(facade), export).unwrap();
+    update_file(&root, &db, facade).unwrap();
+    check(true);
+    fs::write(
+        root.join(manifest),
+        dependency.replace("{path='../jobs'}", "'1'"),
+    )
+    .unwrap();
+    update_file(&root, &db, manifest).unwrap();
+    check(false);
+    build_graph_from(&root, &db, RustSource::Mvp).unwrap();
+    check(false);
+}

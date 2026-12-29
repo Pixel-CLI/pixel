@@ -282,6 +282,11 @@ pub(crate) fn unreadable(conn: &Connection) -> rusqlite::Result<Option<String>> 
                 .is_some_and(|(tag, value)| match tag {
                     crate::schema::HINT_MACRO => value.is_empty(),
                     crate::schema::HINT_ROOT => !value.is_empty() && paths.contains(value),
+                    crate::schema::HINT_ROOTED_TRAIT => {
+                        value.split_once('\0').is_some_and(|(root, method)| {
+                            paths.contains(root) && !method.is_empty() && !method.contains('\0')
+                        })
+                    }
                     crate::schema::HINT_SIBLINGS => {
                         let mut roots = value.split('\0').take(5);
                         (2..=4).contains(&roots.clone().count())
