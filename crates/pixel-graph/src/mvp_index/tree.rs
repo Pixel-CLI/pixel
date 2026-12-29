@@ -928,6 +928,12 @@ impl Repository {
         &self.root
     }
 
+    /// Read the work tree without consulting a copy of the Git index in
+    /// Pixel state. The caller is checking an unavailable companion.
+    pub(crate) fn scan_without_state(self) -> Result<Tree, TreeError> {
+        scan_using(&self.root, self.commit, None, &|_| None)
+    }
+
     /// Git's index file, when known.
     pub fn index(&self) -> Option<&Path> {
         self.index.as_deref()

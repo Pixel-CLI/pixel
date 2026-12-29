@@ -288,7 +288,8 @@ pub const EXTRACTOR_VERSION_KEY: &str = "extractor_version";
 /// 103: refresh tuple constructor and loose Rust module suggestions (#1349).
 /// 104: refresh Rust imports inferred from sibling crate prefixes (#1349).
 /// 105: refresh component and guard witnesses for Rust callers (#1349).
-pub const EXTRACTOR_VERSION: &str = "105";
+/// 106: publish Rust caller hints alongside the graph generation (#1349).
+pub const EXTRACTOR_VERSION: &str = "106";
 
 /// A full build alone chooses the Rust resolver. The unavailable marker
 /// cannot distinguish a missing Cargo.toml from a failed index refresh

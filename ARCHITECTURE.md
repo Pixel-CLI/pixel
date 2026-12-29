@@ -1121,6 +1121,15 @@ envelope talks to the daemon socket directly.
   A matching input type, a named variant field or a shared borrow
   distinguishes these suggestions from identity conversions. They
   remain probable and supply no edit location for rename.
+  Graph extractor 106 pairs Rust caller hints with the same symbol IDs
+  as direct calls. Each target's ordered hints live in `rust_caller_hints`,
+  separate from edges and rename. A Rust update replaces the set because
+  a third file can change dispatch between two unchanged files. A query
+  checks the recorded generation against the companion index. If that
+  index cannot be opened, a read-only scan of the Git worktree must
+  reproduce the generation before any stored hint is used. A different
+  generation suppresses the hints. A full build without a usable index
+  still selects the original resolver and clears the hints.
   Rust rule 53 and graph extractor 105 follow individual tuple
   slots and zipped sequence items through local bindings. They can
   also trace a success value passed unchanged to Some, an error

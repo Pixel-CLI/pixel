@@ -1946,15 +1946,27 @@ impl Jar { pub fn size(&self) -> u8 { 11 } }
         }
         found.len()
     };
+    let index = root.join(".pixel/.pixel-mvp");
+    let held = root.join(".pixel/held");
+    let offline = |expected| {
+        fs::rename(&index, &held).unwrap();
+        assert_eq!(hits(), expected);
+        assert!(!index.exists(), "a read must not recreate the index");
+        fs::rename(&held, &index).unwrap();
+    };
     assert_eq!(hits(), 1);
-    // The source and target are unchanged, but only the companion index
-    // has advanced. Never mix decisions across two generations.
+    offline(1);
+    // The source and target are unchanged, but a third file can
+    // change dispatch. Without the index, verify the entire generation.
     let third = "src/store.rs";
     fs::write(root.join(third), "pub struct Other;").unwrap();
+    offline(0);
+    // With a newer index, never mix decisions across generations.
     refresh(&root, &root.join(".pixel")).unwrap();
     assert_eq!(hits(), 0);
     update_file(&root, &db, third).unwrap();
     assert_eq!(hits(), 1);
+    offline(1);
     // A competing inherent impl in a third file affects a kept site.
     fs::write(
         root.join(third),
@@ -1963,9 +1975,11 @@ impl Jar { pub fn size(&self) -> u8 { 11 } }
     .unwrap();
     update_file(&root, &db, third).unwrap();
     assert_eq!(hits(), 0);
+    offline(0);
     fs::write(root.join(third), "").unwrap();
     update_file(&root, &db, third).unwrap();
     assert_eq!(hits(), 1);
+    offline(1);
     fs::write(root.join(lib), LIB.replace("j.size()", "0")).unwrap();
     assert_eq!(hits(), 0);
     update_file(&root, &db, lib).unwrap();

@@ -29,14 +29,30 @@ pub struct Store {
 impl Store {
     /// Possible callers by target UID. Kept apart from every Graph edge query.
     pub fn possible_callers(&self, dst: &str) -> Result<Vec<mvp_model::CallHint>, StoreError> {
-        let mut stmt = self.conn.prepare_cached(
-            "SELECT s.uid, h.line, h.evidence, h.witness FROM call_hints h JOIN symbols s ON s.id=h.src
-             WHERE h.dst=(SELECT id FROM symbols WHERE uid=?1) ORDER BY h.line, s.uid, h.evidence, h.witness",
-        )?;
+        self.caller_hints(Some(dst))
+    }
+
+    /// The complete generation of query-only hints, in the same order per
+    /// target as a single lookup. This includes hints on unchanged files.
+    pub fn all_possible_callers(&self) -> Result<Vec<mvp_model::CallHint>, StoreError> {
+        self.caller_hints(None)
+    }
+
+    fn caller_hints(&self, dst: Option<&str>) -> Result<Vec<mvp_model::CallHint>, StoreError> {
+        let filter = if dst.is_some() {
+            "d.uid=?1"
+        } else {
+            "?1 IS NULL"
+        };
+        let mut stmt = self.conn.prepare_cached(&format!(
+            "SELECT s.uid, h.line, h.evidence, h.witness, d.uid FROM call_hints h
+             JOIN symbols s ON s.id=h.src JOIN symbols d ON d.id=h.dst
+             WHERE {filter} ORDER BY h.dst, h.line, s.uid, h.evidence, h.witness",
+        ))?;
         let rows = stmt.query_map([dst], |r| {
             Ok(mvp_model::CallHint {
                 src: r.get(0)?,
-                dst: dst.to_owned(),
+                dst: r.get(4)?,
                 line: r.get(1)?,
                 evidence: match r.get::<_, String>(2)?.as_str() {
                     crate::schema::HINT_MACRO => mvp_model::CallEvidence::Macro,

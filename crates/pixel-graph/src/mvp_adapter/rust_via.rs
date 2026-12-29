@@ -63,15 +63,134 @@ pub fn indirect_callers(
     Ok(hits)
 }
 
-/// The companion index is optional. Only join a snapshot of the generation
-/// used by this graph. A concurrent refresh may already have published another.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Hint {
+    src_id: i64,
+    line: u32,
+    via: String,
+    files: Vec<String>,
+}
+
+/// Pair both endpoints once, in the same transaction and with the same
+/// symbol mapping as direct calls. Preserve the order of witnesses per
+/// target. A later witness may still apply when an earlier one is stale.
+pub(super) fn publish(
+    store: &GraphStore,
+    paired: &HashMap<String, i64>,
+    hints: Vec<mvp_model::CallHint>,
+) -> Result<(), super::BoxErr> {
+    let mut groups = BTreeMap::<i64, Vec<Hint>>::new();
+    for mvp_model::CallHint {
+        src,
+        dst,
+        line,
+        evidence,
+    } in hints
+    {
+        let (Some(&src_id), Some(&dst_id)) = (paired.get(&src), paired.get(&dst)) else {
+            continue;
+        };
+        let mut files = vec![super::uid_file(&src)];
+        let via = match evidence {
+            mvp_model::CallEvidence::Macro => "unexpanded macro".to_owned(),
+            mvp_model::CallEvidence::SameLocal(peer) => {
+                format!("same local as .{}()", peer.escape_debug())
+            }
+            mvp_model::CallEvidence::TraitDispatch(ref uid)
+            | mvp_model::CallEvidence::RootedTrait {
+                method: ref uid, ..
+            } => {
+                let Some(name) = uid.split('#').nth(1) else {
+                    continue;
+                };
+                files.push(super::uid_file(uid));
+                let mut via = format!("possible implementation of {}", name.escape_debug());
+                if let mvp_model::CallEvidence::RootedTrait { root, .. } = evidence {
+                    files.push(root.clone());
+                    via.push_str(&format!(" via crate root {}", root.escape_debug()));
+                }
+                via
+            }
+            mvp_model::CallEvidence::UniqueMethod(witness) => {
+                format!("unique method, {}", witness.escape_debug())
+            }
+            mvp_model::CallEvidence::ExternPrelude(name) => {
+                format!("extern prelude {} (glob may shadow)", name.escape_debug())
+            }
+            mvp_model::CallEvidence::CrateRoot(entry) => {
+                files.push(entry.clone());
+                format!("crate root {}", entry.escape_debug())
+            }
+            mvp_model::CallEvidence::SiblingRoots(roots) => {
+                files.extend(roots.iter().cloned());
+                format!(
+                    "crate root {}",
+                    roots
+                        .iter()
+                        .map(|p| p.escape_debug().to_string())
+                        .collect::<Vec<_>>()
+                        .join(" -> ")
+                )
+            }
+        };
+        groups.entry(dst_id).or_default().push(Hint {
+            src_id,
+            line,
+            via,
+            files,
+        });
+    }
+    store.conn().execute("DELETE FROM rust_caller_hints", [])?;
+    let mut stmt = store
+        .conn()
+        .prepare_cached("INSERT INTO rust_caller_hints (dst_id, hints) VALUES (?1, ?2)")?;
+    for (dst_id, hints) in groups {
+        stmt.execute(rusqlite::params![dst_id, serde_json::to_string(&hints)?])?;
+    }
+    Ok(())
+}
+
+// The index normally supplies a cheap generation check. If it has
+// disappeared, prove the same generation from the full set of inputs,
+// including files other than the two endpoints. Never recreate state
+// during a query or accept an explicitly different generation.
+fn matches_generation(root: &Path, generation: &str) -> bool {
+    use crate::mvp_index;
+    use mvp_model::Graph;
+    if pixel_git::sidecar::check(root).is_err() {
+        return false;
+    }
+    if let Ok(index) = mvp_store::Store::open(&pixel_git::sidecar::dir(root)) {
+        return index.provenance().is_ok_and(|p| p.generation == generation);
+    }
+    let Ok(repo) = mvp_index::discover(root) else {
+        return false;
+    };
+    if repo.root() != root || !super::crate_root(root) {
+        return false;
+    }
+    let Ok(tree) = repo.scan_without_state() else {
+        return false;
+    };
+    let files: Vec<_> = tree
+        .files
+        .into_iter()
+        .map(|f| mvp_model::FileRow {
+            path: f.path,
+            lang: f.lang,
+            hash: f.hash,
+        })
+        .collect();
+    mvp_index::link::generation_id(&files, &mvp_index::extractor(), &[]) == generation
+}
+
 fn add_index_hints(
     root: &Path,
     store: &GraphStore,
     target: &SymbolRow,
     hits: &mut Vec<(EdgeRow, String)>,
 ) -> Result<(), StoreError> {
-    use mvp_model::Graph;
+    use rusqlite::OptionalExtension;
     let Some(file) = store
         .file_by_id(target.file_id)?
         .filter(|file| file.lang == "rust")
@@ -81,33 +200,23 @@ fn add_index_hints(
     let Some(generation) = store.meta_get(super::RUST_GENERATION_KEY)? else {
         return Ok(());
     };
-    if pixel_git::sidecar::check(root).is_err() {
+    let Some(json) = store
+        .conn()
+        .query_row(
+            "SELECT hints FROM rust_caller_hints WHERE dst_id=?1",
+            [target.id],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?
+    else {
+        return Ok(());
+    };
+    if super::indexed_source(root, &file).is_none() || !matches_generation(root, &generation) {
         return Ok(());
     }
-    let Ok(index) = mvp_store::Store::open(&pixel_git::sidecar::dir(root)) else {
+    let Ok(callers) = serde_json::from_str::<Vec<Hint>>(&json) else {
         return Ok(());
     };
-    if !index.provenance().is_ok_and(|p| p.generation == generation) {
-        return Ok(());
-    }
-    let pairs = |path: &str| -> Result<HashMap<String, i64>, StoreError> {
-        let ours = super::rust_symbols(store, Some(path))?;
-        let Ok(theirs) = super::mvp_symbols(&index, path) else {
-            return Ok(HashMap::default());
-        };
-        Ok(super::pair(&ours, &theirs))
-    };
-    let targets = pairs(&file.path)?;
-    let Some((uid, _)) = targets.iter().find(|&(_, &id)| id == target.id) else {
-        return Ok(());
-    };
-    let Ok(callers) = index.possible_callers(uid) else {
-        return Ok(());
-    };
-    if callers.is_empty() || super::indexed_source(root, &file).is_none() {
-        return Ok(());
-    }
-    let mut mapped = HashMap::from_iter([(file.path, targets)]);
     let mut seen: HashSet<_> = hits
         .iter()
         .map(|(edge, _)| (edge.src_id, edge.site_line))
@@ -126,78 +235,18 @@ fn add_index_hints(
         fresh.insert(path.to_owned());
         Ok(true)
     };
-    'hint: for mvp_model::CallHint {
-        src,
+    'hint: for Hint {
+        src_id,
         line: site_line,
-        evidence,
-        ..
+        via,
+        files,
     } in callers
     {
-        let via = match evidence {
-            mvp_model::CallEvidence::Macro => "unexpanded macro".to_owned(),
-            mvp_model::CallEvidence::SameLocal(peer) => {
-                format!("same local as .{}()", peer.escape_debug())
+        for path in files {
+            if !current(&path)? {
+                continue 'hint;
             }
-            mvp_model::CallEvidence::TraitDispatch(ref uid)
-            | mvp_model::CallEvidence::RootedTrait {
-                method: ref uid, ..
-            } => {
-                let Some(name) = uid.split('#').nth(1) else {
-                    continue;
-                };
-                if !current(&super::uid_file(uid))? {
-                    continue;
-                }
-                let mut via = format!("possible implementation of {}", name.escape_debug());
-                if let mvp_model::CallEvidence::RootedTrait { root, .. } = evidence {
-                    if !current(&root)? {
-                        continue;
-                    }
-                    via.push_str(&format!(" via crate root {}", root.escape_debug()));
-                }
-                via
-            }
-            mvp_model::CallEvidence::UniqueMethod(witness) => {
-                format!("unique method, {}", witness.escape_debug())
-            }
-            mvp_model::CallEvidence::ExternPrelude(name) => {
-                format!("extern prelude {} (glob may shadow)", name.escape_debug())
-            }
-            mvp_model::CallEvidence::CrateRoot(entry) => {
-                if !current(&entry)? {
-                    continue;
-                }
-                format!("crate root {}", entry.escape_debug())
-            }
-            mvp_model::CallEvidence::SiblingRoots(roots) => {
-                for path in &roots {
-                    if !current(path)? {
-                        continue 'hint;
-                    }
-                }
-                format!(
-                    "crate root {}",
-                    roots
-                        .iter()
-                        .map(|p| p.escape_debug().to_string())
-                        .collect::<Vec<_>>()
-                        .join(" -> ")
-                )
-            }
-        };
-        let path = super::uid_file(&src);
-        if !mapped.contains_key(&path) {
-            let Some(file) = store.file_by_path(&path)? else {
-                continue;
-            };
-            if super::indexed_source(root, &file).is_none() {
-                continue;
-            }
-            mapped.insert(path.clone(), pairs(&path)?);
         }
-        let Some(&src_id) = mapped[&path].get(&src) else {
-            continue;
-        };
         if !seen.insert((src_id, site_line)) {
             continue;
         }
