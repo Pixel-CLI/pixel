@@ -183,6 +183,119 @@ fn mapped(w: &Walker, inner: Node, name: &str) -> Option<String> {
     ))
 }
 
+// A projection only transports a declaration through operations that
+// preserve the selected component. Never look for a type in arbitrary
+// arguments, in a different tuple slot, or inside a mapping closure.
+fn method<'a>(src: &[u8], call: Node<'a>, name: &str, arity: usize) -> Option<Node<'a>> {
+    let f = call.child_by_field_name("function")?;
+    (text(src, f.child_by_field_name("field")?) == name
+        && slots(call.child_by_field_name("arguments")?)?.len() == arity)
+        .then(|| f.child_by_field_name("value"))?
+}
+
+fn sole_arg(call: Node) -> Option<Node> {
+    let [arg] = *slots(call.child_by_field_name("arguments")?)?.as_slice() else {
+        return None;
+    };
+    Some(arg)
+}
+
+fn local_value<'a>(w: &Walker, value: Node<'a>) -> Option<Node<'a>> {
+    if value.kind() != "identifier" {
+        return None;
+    }
+    let (_, b) = local_until(w, value, &text(w.src, value), false)?;
+    (b.kind() == "let_declaration"
+        && !b.has_error()
+        && b.child_by_field_name("pattern")?.kind() == "identifier"
+        && b.child_by_field_name("type").is_none())
+    .then(|| b.child_by_field_name("value"))?
+}
+
+// Iterator::enumerate yields (position, item), zip yields (left, right).
+// Stop at the actual sequence, before looking up its declared producer.
+fn sequence<'a>(src: &[u8], mut pat: Node<'a>, mut expr: Node<'a>, name: &str) -> Option<Node<'a>> {
+    if let Some(base) = method(src, expr, "enumerate", 0) {
+        let [_, item] = *slots(pat)?.as_slice() else {
+            return None;
+        };
+        pat = item;
+        expr = base;
+    }
+    if pat.kind() == "tuple_pattern" {
+        let [left, right] = *slots(pat)?.as_slice() else {
+            return None;
+        };
+        let base = method(src, expr, "zip", 1)?;
+        if text(src, right) == name {
+            pat = right;
+            expr = sole_arg(expr)?;
+        } else {
+            pat = left;
+            expr = base;
+        }
+    }
+    (pat.kind() == "identifier" && text(src, pat) == name).then_some(expr)
+}
+
+// A guarded Ok(x) => Some(x) keeps the success value only if the
+// remaining arm supplies no alternative. A conversion in either arm
+// would require its own result type.
+fn success<'a>(src: &[u8], expr: Node<'a>) -> Option<Node<'a>> {
+    let [arm, fallback] = *slots(expr.child_by_field_name("body")?)?.as_slice() else {
+        return None;
+    };
+    let pat = arm.child_by_field_name("pattern")?.named_child(0)?;
+    let [ok, binding] = *slots(pat)?.as_slice() else {
+        return None;
+    };
+    let some = arm.child_by_field_name("value")?;
+    (pat.kind() == "tuple_struct_pattern"
+        && text(src, ok) == "Ok"
+        && binding.kind() == "identifier"
+        && text(src, some.child_by_field_name("function")?) == "Some"
+        && text(src, sole_arg(some)?) == text(src, binding)
+        && text(src, fallback.child_by_field_name("value")?) == "None")
+        .then(|| expr.child_by_field_name("value"))?
+}
+
+fn joined_error(w: &Walker, expr: Node) -> Option<String> {
+    let join = method(w.src, expr.named_child(0)?, "map_err", 1)?;
+    let handle = method(w.src, join, "join", 0)?;
+    let spawn = local_value(w, handle)?;
+    let worker = sole_arg(spawn)?;
+    if segments(w.src, spawn.child_by_field_name("function")?)? != ["std", "thread", "spawn"]
+        || worker.kind() != "closure_expression"
+        || !slots(worker.child_by_field_name("parameters")?)?.is_empty()
+    {
+        return None;
+    }
+    let f = worker
+        .child_by_field_name("body")?
+        .child_by_field_name("function")?;
+    (f.kind() == "identifier")
+        .then(|| format!("returned {} {} Err", types::line(f), text(w.src, f)))
+}
+
+fn locked_field(w: &Walker, expr: Node) -> Option<String> {
+    let lock = method(w.src, expr, "map_err", 1)?;
+    let guard = method(w.src, lock, "lock", 0)?;
+    let mut clone = local_value(w, guard)?;
+    if clone.kind() == "block" {
+        clone = slots(clone)?.last().copied()?;
+    }
+    let arg = sole_arg(clone)?;
+    if segments(w.src, clone.child_by_field_name("function")?)? != ["Arc", "clone"]
+        || arg.kind() != "reference_expression"
+    {
+        return None;
+    }
+    let field = arg
+        .child_by_field_name("value")?
+        .child_by_field_name("field")?;
+    Some(format!("ArcMutex .{}", text(w.src, field)))
+}
+
 enum Source<'a> {
     Expr(Node<'a>),
     Witness(String),
@@ -280,6 +393,27 @@ fn binding<'a>(w: &Walker, value: Node<'a>, container: &mut &'static str) -> Opt
             return None;
         }
         return annotated(w, ty, container).map(Source::Witness);
+    }
+    if pat.kind() == "tuple_pattern" && container.is_empty() {
+        let expr = b.child_by_field_name("value")?;
+        if b.kind() == "for_expression" {
+            *container = "Vec";
+            return sequence(w.src, pat, expr, &name).map(Source::Expr);
+        }
+        if b.kind() != "let_declaration" {
+            return None;
+        }
+        let [a, b] = *slots(pat)?.as_slice() else {
+            return None;
+        };
+        *container = if a.kind() == "identifier" && text(w.src, a) == name {
+            "pair.0"
+        } else if b.kind() == "identifier" && text(w.src, b) == name {
+            "pair.1"
+        } else {
+            return None;
+        };
+        return Some(Source::Expr(expr));
     }
     if pat.kind() == "identifier" {
         match b.kind() {
@@ -507,6 +641,11 @@ pub(in crate::mvp_index::rust) fn witness(w: &Walker, mut v: Node) -> Option<Str
                 container = "Vec";
                 v.named_child(0)?
             }
+            "match_expression" if container == "Option" => {
+                container = "Result";
+                success(w.src, v)?
+            }
+            "try_expression" if container == "Err" => return joined_error(w, v),
             "try_expression" if container == "Option" => {
                 container = "ResultOption";
                 v.named_child(0)?
@@ -555,6 +694,23 @@ pub(in crate::mvp_index::rust) fn witness(w: &Walker, mut v: Node) -> Option<Str
             }
             "call_expression" => {
                 let f = v.child_by_field_name("function")?;
+                if container == "Result"
+                    && let Some(key) = locked_field(w, v)
+                {
+                    return Some(key);
+                }
+                if container == "RefCell"
+                    && f.kind() == "scoped_identifier"
+                    && segments(w.src, f)? == ["std", "cell", "RefCell", "new"]
+                {
+                    let arg = sole_arg(v)?;
+                    if arg.kind() != "try_expression" {
+                        return None;
+                    }
+                    v = method(w.src, arg.named_child(0)?, "ok", 0)?;
+                    container = "Result";
+                    continue;
+                }
                 if f.kind() != "field_expression" {
                     let path = segments(w.src, f)?;
                     let (name, prefix) = path.split_last()?;

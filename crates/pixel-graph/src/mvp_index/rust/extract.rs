@@ -709,6 +709,21 @@ impl<'a> Walker<'a> {
         }
         let (refs, ty) = types::references(ty);
         let generics = generics_at(self.src, ty);
+        if method
+            && ty.kind() == "tuple_type"
+            && let [first, second] = *named_children(ty).as_slice()
+        {
+            for (i, part) in [first, second].into_iter().enumerate() {
+                if let Some(layer) = outer_layer(self.src, part, &generics)
+                    && !layer.dynamic
+                    && let Some(owner) = layer.path.last().filter(|n| *n != "Self")
+                {
+                    self.facts
+                        .outputs
+                        .push((format!("pair.{i} .{name}()"), owner.clone()));
+                }
+            }
+        }
         let Some(layer) = outer_layer(self.src, ty, &generics) else {
             return;
         };
@@ -719,7 +734,7 @@ impl<'a> Walker<'a> {
         // function name. Keep the declaration UID for incremental relinks.
         if !layer.dynamic && outer != "Self" {
             let signature = match (method, refs.as_slice(), layer.args.as_slice()) {
-                (true, [], [_, err])
+                (_, [], [_, err])
                     if outer == "Result"
                         && err != "Self"
                         && err.starts_with(char::is_uppercase)
@@ -1065,10 +1080,12 @@ impl<'a> Walker<'a> {
                 }) {
                     return None;
                 }
-                if let Some(owner) = bindings::payload::nested(self.src, ty, "Arc", "RwLock") {
-                    self.facts
-                        .outputs
-                        .push((format!("ArcRwLock .{name}"), owner));
+                for guard in ["Mutex", "RwLock"] {
+                    if let Some(owner) = bindings::payload::nested(self.src, ty, "Arc", guard) {
+                        self.facts
+                            .outputs
+                            .push((format!("Arc{guard} .{name}"), owner));
+                    }
                 }
                 if let Some(output) =
                     bindings::payload::declared(self.src, ty, &generics, &format!(".{name}"))

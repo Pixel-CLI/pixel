@@ -1121,6 +1121,12 @@ envelope talks to the daemon socket directly.
   A matching input type, a named variant field or a shared borrow
   distinguishes these suggestions from identity conversions. They
   remain probable and supply no edit location for rename.
+  Rust rule 53 and graph extractor 105 follow individual tuple
+  slots and zipped sequence items through local bindings. They can
+  also trace a success value passed unchanged to Some, an error
+  returned by a joined worker, and values borrowed through RefCell
+  or a cloned mutex field. A declared component must agree with the
+  unique method owner. These probable callers have no rename span.
   Rust rule 52 and graph extractor 104 let the loose layout use
   a single prefix in a crate name. Two distinct public re-exports
   must show the same naming convention for sibling libraries. The

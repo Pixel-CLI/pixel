@@ -76,7 +76,10 @@ impl<'a> Pairs<'a> {
             (
                 self.outputs.get(key)?,
                 key.replace("optional-items .", "optional sequence .")
-                    .replace("ArcRwLock .", "read guard on ."),
+                    .replace("ArcRwLock .", "read guard on .")
+                    .replace("ArcMutex .", "lock guard on .")
+                    .replace("pair.0 .", "first tuple item from .")
+                    .replace("pair.1 .", "second tuple item from ."),
             )
         };
         if types.len() != 1
