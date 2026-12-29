@@ -5776,3 +5776,114 @@ fn run() -> Result<(), ()> {
     build_graph_from(&root, &db, RustSource::Mvp).unwrap();
     check(&[13], false);
 }
+
+#[test]
+fn rust_component_paths_check_the_producer_and_keep_projected_calls_out_of_rename() {
+    const API: &str = "pub struct Task;
+pub struct Other;
+pub struct Queue { pub current: Arc<Mutex<Task>> }
+impl Queue {
+    pub fn pair(&self) -> (Task, Other) { todo!() }
+}
+impl Task {
+    pub fn run_pending(&self) {}
+    pub fn acquire() -> Result<Self, ()> { todo!() }
+}
+pub fn jobs() -> Vec<Task> { todo!() }
+pub fn load() -> Result<(), Task> { todo!() }
+";
+    const LIB: &str = "mod api;
+use api::{Task, Queue, jobs, load};
+use std::sync::Arc;
+fn run(queue: &Queue) -> Option<()> {
+    let (a, b) = queue.pair();
+    a.run_pending();
+    b.run_pending();
+    let work = jobs();
+    for (n, (job, share)) in work.iter().zip(shares).enumerate() {
+        job.run_pending();
+        share.run_pending();
+        n.run_pending();
+    }
+    let pending = match Task::acquire() { Ok(q) if enabled() => Some(q), _ => None };
+    pending.as_ref().is_some_and(|job| { job.run_pending(); true });
+    let worker = std::cell::RefCell::new(Task::acquire().ok()?);
+    worker.borrow_mut().run_pending();
+    let current = { Arc::clone(&queue.current) };
+    current.lock().map_err(|_| ())?.run_pending();
+    let reader = std::thread::spawn(move || load());
+    let result = reader.join().map_err(|_| ())?;
+    match result { Err(job) => job.run_pending(), _ => () }
+    Some(())
+}
+";
+    let (_dir, root, db) = built(RustSource::Mvp);
+    let lib = "src/lib.rs";
+    let api = "src/api.rs";
+    fs::write(root.join(lib), LIB).unwrap();
+    fs::write(root.join(api), API).unwrap();
+    crate::mvp_adapter::git(&root, &["add", "src"]);
+    build_graph_from(&root, &db, RustSource::Mvp).unwrap();
+    let check = |expected: &[u32]| {
+        let store = GraphStore::open(&db).unwrap();
+        let target = store
+            .symbol_by_id(id(&store, api, "Task::run_pending"))
+            .unwrap()
+            .unwrap();
+        let mut lines = vec![];
+        for (edge, label) in
+            pixel_graph::mvp_adapter::rust_via::indirect_callers(&root, &store, &target).unwrap()
+        {
+            assert_eq!(edge.src_id, id(&store, lib, "run"));
+            assert_eq!((edge.tier, edge.site_byte), (Tier::Probable, None));
+            assert!(label.contains("Task"), "{label}");
+            lines.push(edge.site_line);
+        }
+        lines.sort_unstable();
+        assert_eq!(lines, expected);
+        assert!(
+            store
+                .edges_to(target.id, Some(EdgeKind::Calls))
+                .unwrap()
+                .is_empty()
+        );
+        let plan = pixel_graph::rename::plan(&store, &root, &target, "resume").unwrap();
+        assert!(!plan.files.contains_key(lib));
+    };
+    let expected = &[6, 10, 15, 17, 19, 22];
+    check(expected);
+    // Swapping the result types must move the hint to the other binding.
+    fs::write(
+        root.join(api),
+        API.replace("(Task, Other)", "(Other, Task)"),
+    )
+    .unwrap();
+    update_file(&root, &db, api).unwrap();
+    check(&[7, 10, 15, 17, 19, 22]);
+    // Keep the method unique but change every source of the value.
+    let changed = API
+        .replace("(Task, Other)", "(Other, Other)")
+        .replace("Vec<Task>", "Vec<Other>")
+        .replace("Mutex<Task>", "Mutex<Other>")
+        .replace("Result<Self, ()>", "Result<Other, ()>")
+        .replace("Result<(), Task>", "Result<(), Other>");
+    fs::write(root.join(api), changed).unwrap();
+    update_file(&root, &db, api).unwrap();
+    check(&[]);
+    fs::write(root.join(api), API).unwrap();
+    update_file(&root, &db, api).unwrap();
+    check(expected);
+    let replaced = LIB
+        .replace("a.run_pending()", "let a = other(); a.run_pending()")
+        .replace(".zip(shares)", ".map(convert).zip(shares)")
+        .replace("Some(q)", "Some(other())")
+        .replace(".ok()?", ".map(convert).ok()?")
+        .replace("Arc::clone", "Other::clone")
+        .replace("move || load()", "move || load().map_err(convert)");
+    fs::write(root.join(lib), replaced).unwrap();
+    check(&[]);
+    update_file(&root, &db, lib).unwrap();
+    check(&[]);
+    build_graph_from(&root, &db, RustSource::Mvp).unwrap();
+    check(&[]);
+}
