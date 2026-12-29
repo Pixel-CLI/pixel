@@ -138,3 +138,34 @@ because the helper variant applies only to the separate ripgrep trial.
 Reject a read substitution on this evidence. That leaves open whether
 an agent would voluntarily narrow a read when prompted. The offline
 calculation makes no assumption about the cost of a new live run.
+
+## Can three successful hooks still truncate a brief?
+
+Yes. On `ripgrep-08` both Claude and Codex adapters printed 29,276 of
+29,420 UTF-8 bytes. The missing 144 bytes were the final search instruction
+beginning “Any search beyond these lines”. All three parts were on time.
+Checking just the number of hooks and positive output would accept this
+delivery. Require equality with the prompt record and one of each part.
+
+For [this offline replay](multipart.csv), use the same binary, probe home,
+source pins and environment as above, with history indexed on each pin
+(`pixel build-index --history .`). For every question in file order, run
+Claude then Codex with a fresh session per adapter. Use the same payload
+for all three concurrent processes, with K from 1 through 3.
+
+```sh
+pixel run-hook task-event --provider "$provider" --event prompt-submit --part "$K/3" < payload.json
+```
+
+Join `hookSpecificOutput.additionalContext` in part order, treating absent
+context as empty. Compare those bytes with the corresponding stored text
+in `.pixel/brief-parts/` before moving to the next question. Require exact
+equality on every nonempty brief. The CSV lists emitted bytes per part
+and the SHA-256 of their concatenation, identical across adapters for each
+question. Both adapters passed 55/56. Comparing the prompt and part byte
+counts in `.pixel/brief-feedback.jsonl` reproduced every classification.
+
+Under the explicit graph rule above, five questions per adapter had graph
+evidence in the combined output (`graph`). Only four had it in part one
+(`graph_first`). The trace for `ripgrep-04` began in part two. This tests
+hook output only. No agent ran and use remains unknown.

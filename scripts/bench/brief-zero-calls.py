@@ -13,7 +13,9 @@ compared with their vanilla Claude Code sessions:
 
     zero calls; quality unreviewed   delivered brief, nonempty answer, 0 calls; correctness needs review
     fell back to tool calls >= 1 call: the agent fetched more evidence
-    brief not delivered     the hooks printed no byte to the agent: not a pass, whatever it did
+    brief not delivered     the hooks printed no bytes
+    partial brief           the hooks printed fewer bytes than the prompt recorded
+    error                   includes unverifiable, duplicate, excess or late output
 
 ``--agent`` picks the live agent: ``codex`` (the default) or ``claude``. A session is an
 ``(arm, question)`` pair: ``--arm brief`` registers the hooks, ``--arm nobrief`` is the same
@@ -89,6 +91,7 @@ CODEX_EFFORT = "medium"
 ZERO_CALLS = "zero calls; quality unreviewed"
 FELL_BACK = "fell back to tool calls"
 NOT_DELIVERED = "brief not delivered"
+PARTIAL = "partial brief"
 BASELINE = "baseline"
 ERROR = "error"
 # Items of a `codex exec --json` stream that are not tool calls; every other item type is one.
@@ -281,7 +284,7 @@ def feedback_of(ws):
     """What the hooks of one session printed to the agent, from the clone's ``.pixel/brief-feedback.jsonl``:
     bytes per part, how many parts ran, and the brief's own size. Paths and counts only."""
     path = Path(ws) / ".pixel" / "brief-feedback.jsonl"
-    parts, briefed = {}, 0
+    parts, prompts, layout = {}, [], []
     late = 0
     try:
         text = path.read_text(encoding="utf-8", errors="replace")
@@ -292,12 +295,41 @@ def feedback_of(ws):
             rec = json.loads(line)
         except ValueError:
             continue
+        if not isinstance(rec, dict):
+            continue
+        size = rec.get("bytes")
+        valid_size = type(size) is int and size >= 0
         if rec.get("t") == "part":
-            parts[int(rec.get("part") or 0)] = parts.get(int(rec.get("part") or 0), 0) + int(rec.get("bytes") or 0)
+            index, count = rec.get("part"), rec.get("of")
+            if not valid_size or type(index) is not int or type(count) is not int:
+                layout.append([0, 0])
+                continue
+            layout.append([index, count])
+            parts[index] = parts.get(index, 0) + size
             late += 1 if rec.get("late") else 0
         elif rec.get("t") == "prompt":
-            briefed += int(rec.get("bytes") or 0)
-    return {"parts_ran": len(parts), "part_bytes": sum(parts.values()), "late": late, "brief_bytes": briefed}
+            prompts.append(size if valid_size else None)
+    return {"parts_ran": len(parts), "part_bytes": sum(parts.values()), "late": late,
+            "layout": layout, "brief_bytes": prompts[0] if len(prompts) == 1 else None}
+
+
+def delivery_of(row, count):
+    """Compare the planned bytes with the output of one set of hooks, independent of completion order."""
+    printed = row["brief_bytes"]
+    planned = row.get("expected_brief_bytes")
+    if printed == 0:
+        return "missing"
+    if type(planned) is not int or planned <= 0 or not isinstance(row.get("part_layout"), list):
+        return "unknown"
+    if row["parts_late"]:
+        return "late"
+    layout = row["part_layout"]
+    if (row["parts_ran"] != count or len(layout) != count
+            or not all([i, count] in layout for i in range(1, count + 1))):
+        return "invalid parts"
+    if printed != planned:
+        return "partial" if printed < planned else "excess"
+    return "complete"
 
 
 def brief_ms_of(ws):
@@ -319,14 +351,18 @@ def percentile(values, q):
     return values[min(len(values) - 1, max(0, int(q * len(values) + 0.999999) - 1))]
 
 
-def verdict(arm, n_calls, delivered, problems=(), *, answered=False):
+def verdict(arm, n_calls, delivery, problems=(), *, answered=False):
     """Measure delivery and calls only; a nonempty answer is necessary, not evidence of correctness."""
     if problems or not answered:
         return ERROR
     if arm == "nobrief":
         return BASELINE
-    if not delivered:
+    if delivery == "missing":
         return NOT_DELIVERED
+    if delivery == "partial":
+        return PARTIAL
+    if delivery != "complete":
+        return ERROR
     return ZERO_CALLS if n_calls == 0 else FELL_BACK
 
 
@@ -402,11 +438,12 @@ def render(rows, label, claude_census=None, source_kind="census"):
     base_rows = [r for r in rows if r.get("arm") == "nobrief"]
     zero_calls = sum(1 for r in brief_rows if r["verdict"] == ZERO_CALLS)
     undelivered = sum(1 for r in brief_rows if r["verdict"] == NOT_DELIVERED)
+    partial = sum(1 for r in brief_rows if r["verdict"] == PARTIAL)
     errors = sum(1 for r in rows if r["verdict"] == ERROR)
     if brief_rows:
         lines += ["", f"**{zero_calls} of {len(brief_rows)} brief sessions produced a nonempty answer with 0 tool calls**; "
                       f"{sum(1 for r in brief_rows if r['verdict'] == FELL_BACK)} {FELL_BACK}, "
-                      f"{undelivered} {NOT_DELIVERED}, {errors} error."]
+                      f"{undelivered} {NOT_DELIVERED}, {partial} {PARTIAL}, {errors} error."]
         lines.append("Answer quality: unreviewed. Zero calls does not establish correctness or equal answers; "
                      "review the paired private transcripts against the pinned source before claiming either.")
         lines.append(f"Brief sessions: {sum(r['n_calls'] for r in brief_rows if r['n_calls'] >= 0)} tool calls in total.")
@@ -504,15 +541,16 @@ class Run:
                     shutil.copyfile(Path(ws) / ".pixel" / "brief-feedback.jsonl", saved)
                 except OSError:
                     pass
-            delivered = fb["part_bytes"] > 0
-            if arm == "brief" and delivered and fb["parts_ran"] != args.parts:
-                problems.append(f"hooks:{fb['parts_ran']}/{args.parts}")
             row.update(evidence)
             row.update({"n_calls": len(calls), "tools": tools, "brief_bytes": fb["part_bytes"],
                         "parts_ran": fb["parts_ran"], "parts_late": fb["late"],
                         "brief_ms": brief_ms_of(ws) if arm == "brief" else None, "seconds": round(seconds, 1),
-                        "problems": problems, "verdict": verdict(arm, len(calls), delivered, problems,
-                                                                answered=evidence["answer_bytes"] > 0)})
+                        "problems": problems})
+            if arm == "brief":
+                row.update(expected_brief_bytes=fb["brief_bytes"], part_layout=fb["layout"])
+                row["delivery"] = delivery_of(row, args.parts)
+            row["verdict"] = verdict(arm, len(calls), row.get("delivery"), problems,
+                                     answered=evidence["answer_bytes"] > 0)
         except (OSError, subprocess.SubprocessError) as error:
             row["problems"].append(type(error).__name__)
         finally:
@@ -578,12 +616,11 @@ def acceptance(questions, question_hash, runs, reviews):
             brief, base = pair
             protocol = all(not r["problems"] and r["n_calls"] >= 0 and r.get("answer_bytes", 0) > 0
                            and re.fullmatch(r"[0-9a-f]{64}", str(r.get("answer_sha256", ""))) for r in pair)
-            delivered = (brief["brief_bytes"] > 0 and brief["parts_ran"] == identity["parts"]
-                         and brief["parts_late"] == 0)
+            delivery = delivery_of(brief, identity["parts"])
             quality = bool(review and all(review[a]["quality"] == "pass" for a in ("brief", "nobrief")))
             by_id[qid].append({"run": name, "brief_calls": brief["n_calls"], "control_calls": base["n_calls"],
-                               "protocol": bool(protocol), "delivered": delivered, "quality": quality,
-                               "reviewed": bool(review)})
+                               "protocol": bool(protocol), "delivered": delivery == "complete",
+                               "delivery": delivery, "quality": quality, "reviewed": bool(review)})
     if any(run not in names or qid not in expected for run, qid in review_by):
         raise ValueError("quality review refers to an unloaded run or unknown question")
     cases = []
@@ -803,17 +840,47 @@ class SelfTest(unittest.TestCase):
         self.assertEqual(stream["result"]["subtype"], "success")
 
     def test_a_brief_that_did_not_reach_the_agent_is_never_a_zero_call_pass(self):
-        self.assertEqual(verdict("brief", 0, True, answered=True), ZERO_CALLS)
-        self.assertEqual(verdict("brief", 3, True, answered=True), FELL_BACK)
-        self.assertEqual(verdict("brief", 0, False, answered=True), NOT_DELIVERED)
-        self.assertEqual(verdict("brief", 5, False, answered=True), NOT_DELIVERED)
-        self.assertEqual(verdict("nobrief", 0, False, answered=True), BASELINE)
-        self.assertEqual(verdict("brief", 0, True, ["session:exit1"], answered=True), ERROR)
+        self.assertEqual(verdict("brief", 0, "complete", answered=True), ZERO_CALLS)
+        self.assertEqual(verdict("brief", 3, "complete", answered=True), FELL_BACK)
+        self.assertEqual(verdict("brief", 0, "missing", answered=True), NOT_DELIVERED)
+        self.assertEqual(verdict("brief", 5, "missing", answered=True), NOT_DELIVERED)
+        self.assertEqual(verdict("nobrief", 0, "missing", answered=True), BASELINE)
+        self.assertEqual(verdict("brief", 0, "complete", ["session:exit1"], answered=True), ERROR)
+
+    def test_unit_records_a_partial_brief_even_when_the_agent_answered_without_tools(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run = Run.__new__(Run)
+            run.root = run.out = Path(tmp)
+            run.rows, run.lock, run.index_slots, run.shim = [], threading.Lock(), threading.Semaphore(), None
+            run.args = SimpleNamespace(agent="claude", run_id="trial", brief_bin="/pixel", no_history=True, parts=3)
+            run.census = SimpleNamespace(make_workspace=lambda *a: Path(tmp) / "copy", agent_env=lambda *a: {})
+
+            def answer(_sid, ws, *_args):
+                log = ws / ".pixel" / "brief-feedback.jsonl"
+                log.parent.mkdir(parents=True)
+                records = [{"t": "prompt", "bytes": 29420}]
+                records.extend({"t": "part", "part": i, "of": 3, "bytes": n, "late": False}
+                               for i, n in enumerate((9797, 9802, 9677), 1))
+                log.write_text("".join(json.dumps(r) + "\n" for r in records))
+                return [], [], 1, {"answer_bytes": 100}
+
+            run.session = answer
+            with patch.dict(globals(), activate=lambda *a: None, sh=lambda *a, **kw: None):
+                row = run.unit("q", "r", "a" * 40, "prompt", "brief", 1)
+            self.assertEqual((row["brief_bytes"], row["expected_brief_bytes"]), (29276, 29420))
+            self.assertEqual((row["delivery"], row["verdict"]), ("partial", PARTIAL))
+            self.assertIn("1 partial brief", render(run.rows, "test"))
+
+    def test_partial_output_is_counted_separately_from_silence_and_fallback(self):
+        for calls in (0, 1):
+            self.assertEqual(verdict("brief", calls, "partial", answered=True), PARTIAL)
+        for status in ("unknown", "excess", "late", "invalid parts"):
+            self.assertEqual(verdict("brief", 0, status, answered=True), ERROR)
 
     def test_empty_answers_cannot_qualify_either_arm_even_with_successful_delivery(self):
         for arm in ("brief", "nobrief"):
-            self.assertEqual(verdict(arm, 0, True), ERROR)
-            self.assertEqual(verdict(arm, 0, True, answered=False), ERROR)
+            self.assertEqual(verdict(arm, 0, "complete"), ERROR)
+            self.assertEqual(verdict(arm, 0, "complete", answered=False), ERROR)
 
     def test_session_requires_an_answer_and_keeps_its_text_out_of_public_evidence(self):
         for agent in ("codex", "claude"):
@@ -854,7 +921,7 @@ class SelfTest(unittest.TestCase):
                                          run_claude=lambda *args: ([(0, json.dumps(record))], "", 0, False, 1))
             _, problems, _, evidence = run.session("q", tmp, "brief", "prompt", {})
             self.assertEqual(problems, ["session:unsuccessful-result"])
-            self.assertEqual(verdict("brief", 0, True, problems, answered=evidence["answer_bytes"] > 0), ERROR)
+            self.assertEqual(verdict("brief", 0, "complete", problems, answered=evidence["answer_bytes"] > 0), ERROR)
 
     def test_codex_commentary_is_not_an_answer_and_only_completed_messages_count(self):
         records = [{"type": "item.completed", "item": {"type": "agent_message", "text": "Looking now",
@@ -868,7 +935,8 @@ class SelfTest(unittest.TestCase):
 
     def test_feedback_reads_back_the_bytes_each_part_printed(self):
         with tempfile.TemporaryDirectory() as tmp:
-            self.assertEqual(feedback_of(tmp), {"parts_ran": 0, "part_bytes": 0, "late": 0, "brief_bytes": 0})
+            self.assertEqual(feedback_of(tmp), {"parts_ran": 0, "part_bytes": 0, "late": 0,
+                                                "layout": [], "brief_bytes": None})
             log = Path(tmp) / ".pixel" / "brief-feedback.jsonl"
             log.parent.mkdir()
             log.write_text("\n".join([
@@ -877,7 +945,8 @@ class SelfTest(unittest.TestCase):
                 json.dumps({"t": "part", "part": 3, "of": 3, "bytes": 0, "late": True}),
                 json.dumps({"t": "prompt", "bytes": 15579}),
                 "not json", json.dumps({"t": "tool", "bytes": 99})]) + "\n")
-            self.assertEqual(feedback_of(tmp), {"parts_ran": 3, "part_bytes": 15579, "late": 1, "brief_bytes": 15579})
+            self.assertEqual(feedback_of(tmp), {"parts_ran": 3, "part_bytes": 15579, "late": 1,
+                                                "layout": [[1, 3], [2, 3], [3, 3]], "brief_bytes": 15579})
 
     def test_report_compares_the_arms_per_question_with_the_census_count(self):
         def row(qid, arm, calls, brief_bytes, result):
@@ -891,7 +960,7 @@ class SelfTest(unittest.TestCase):
         self.assertIn("| a-2 | a | 3 | 2 | 1 | 90 | fell back to tool calls |", text)
         self.assertIn("| a-3 | a | 5 | 0 | 0 | 0 | brief not delivered |", text)
         self.assertIn("**1 of 3 brief sessions produced a nonempty answer with 0 tool calls**; 1 fell back to tool calls, "
-                      "1 brief not delivered, 0 error.", text)
+                      "1 brief not delivered, 0 partial brief, 0 error.", text)
         self.assertIn("Answer quality: unreviewed. Zero calls does not establish correctness or equal answers", text)
         self.assertIn("No-brief sessions: 6 tool calls in total, 1 with none.", text)
         self.assertIn("Census (vanilla Claude Code): 15 tool calls over these 3 questions.", text)
@@ -946,7 +1015,9 @@ class SelfTest(unittest.TestCase):
         for n in range(3):
             name = f"r{n}"
             rows = [{"id": "q", "arm": arm, "repo": "o__r", "sha": "a" * 8, "problems": [], "n_calls": 0,
-                     "answer_bytes": 10, "answer_sha256": ("1" if arm == "brief" else "2") * 64, "brief_bytes": 100, "parts_ran": 3, "parts_late": 0}
+                     "answer_bytes": 10, "answer_sha256": ("1" if arm == "brief" else "2") * 64, "brief_bytes": 100,
+                     "expected_brief_bytes": 100, "part_layout": [[1, 3], [3, 3], [2, 3]],
+                     "parts_ran": 3, "parts_late": 0}
                     for arm in ("brief", "nobrief")]
             runs.append({"name": name, "identity": dict(experiment, run=name), "rows": rows})
             reviews.append({"id": "q", "run": name, "source_sha": "a" * 40,
@@ -963,6 +1034,30 @@ class SelfTest(unittest.TestCase):
             reviews[0][arm]["quality"] = "fail"
             self.assertEqual(acceptance(q, "questions", runs, reviews)["accepted"], 0)
         self.assertEqual(acceptance(q, "questions", runs, [])["accepted"], 0)
+
+    def test_duplicate_output_cannot_make_up_for_a_missing_part_even_if_bytes_match(self):
+        for layout in ([[1, 3], [1, 3], [3, 3]], [[1, 3], [2, 2], [3, 3]], [[1, 3], [2, 3], [3, 3], [3, 3]]):
+            q, runs, reviews = self.acceptance_fixture()
+            runs[0]["rows"][0]["part_layout"] = layout
+            result = acceptance(q, "questions", runs, reviews)
+            self.assertEqual(result["accepted"], 0)
+            self.assertEqual(result["cases"][0]["pairs"][0]["delivery"], "invalid parts")
+
+    def test_three_timely_hooks_can_still_drop_the_tail_of_a_brief(self):
+        for planned, status in [(29420, "partial"), (None, "unknown"), (29000, "excess")]:
+            q, runs, reviews = self.acceptance_fixture()
+            brief = runs[1]["rows"][0]
+            brief["brief_bytes"] = 29276
+            if planned is None:
+                brief.pop("expected_brief_bytes", None)
+            else:
+                brief["expected_brief_bytes"] = planned
+            result = acceptance(q, "questions", runs, reviews)
+            self.assertEqual(result["accepted"], 0)
+            case = result["cases"][0]
+            self.assertEqual(case["reasons"], ["delivery"])
+            self.assertEqual(case["pairs"][1]["delivery"], status)
+            self.assertFalse(case["pairs"][1]["delivered"])
 
     def test_acceptance_rejects_stale_reviews_and_changed_experiments(self):
         for field, value in (("source_sha", "b" * 40), ("answer_sha256", "stale")):

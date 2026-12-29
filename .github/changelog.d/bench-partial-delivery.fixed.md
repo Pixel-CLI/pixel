@@ -1,0 +1,1 @@
+**bench:** The zero-call benchmark reports a partial brief when every hook runs but the combined output falls short of the planned byte count. Acceptance requires a complete set of parts and matching counts.
