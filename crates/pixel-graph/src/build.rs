@@ -299,7 +299,8 @@ pub const EXTRACTOR_VERSION_KEY: &str = "extractor_version";
 /// 114: keep typed and qualified Rust callers in partial source trees (#1349).
 /// 115: keep explicit Rust imports when only module fragments remain (#1349).
 /// 116: resolve Rust in source trees without Git or a root manifest (#1349).
-pub const EXTRACTOR_VERSION: &str = "116";
+/// 117: use the per-site Ruby merge by default when Ruby sources exist (#1349).
+pub const EXTRACTOR_VERSION: &str = "117";
 
 /// A root manifest changes crate boundaries and whether Rust can use
 /// permanent storage. Rebuild before serving either layout.
@@ -927,13 +928,15 @@ fn build_graph_batched(
     store.meta_set(RUST_ROOT_KEY, &has_manifest.to_string())?;
     // Avoid a second walk in non-Rust projects. Keep the requested
     // resolver ready for the first Rust save, with no generation yet.
-    let wants_rust = rust == RustSource::Mvp
-        && store.conn().query_row(
-            "SELECT EXISTS(SELECT 1 FROM files WHERE lang = 'rust')",
-            [],
+    let has_source = |language: &str| {
+        store.conn().query_row(
+            "SELECT EXISTS(SELECT 1 FROM files WHERE lang = ?1)",
+            [language],
             |row| row.get::<_, bool>(0),
-        )?;
-    let hybrid = ruby == RubySource::Hybrid;
+        )
+    };
+    let wants_rust = rust == RustSource::Mvp && has_source("rust")?;
+    let hybrid = ruby == RubySource::Hybrid && has_source("ruby")?;
     let index = if wants_rust || hybrid {
         GraphIndex::open(root, refresh_mvp(root, !hybrid), wants_rust).ok()
     } else {
@@ -950,14 +953,13 @@ fn build_graph_batched(
     // Before resolution: the resolver reads it (`rust_is_walled`).
     mvp_adapter::record_source(&store, source.as_deref())?;
     // Only Rust has a read path independent of the persistent index.
-    let ruby_index = index
-        .as_ref()
-        .filter(|i| ruby == RubySource::Hybrid && i.temporary.is_none());
+    let ruby_index = index.as_ref().filter(|i| hybrid && i.temporary.is_none());
     ruby_switch::record_source(
         &store,
         match (ruby, ruby_index) {
             (RubySource::V1, _) => None,
             (RubySource::Hybrid, Some(_)) => Some(ruby_switch::hybrid_source()),
+            (RubySource::Hybrid, None) if !hybrid => Some(ruby_switch::RUBY_PENDING.to_string()),
             (RubySource::Hybrid, None) => Some(ruby_switch::RUBY_MVP_UNAVAILABLE.to_string()),
         }
         .as_deref(),
@@ -2136,6 +2138,35 @@ fn write_rows_with(
                 .iter()
                 .any(|&(rel, removed)| !removed && lang_of(rel) == Some("rust")));
     let hybrid = ruby_switch::is_hybrid(store)?;
+    // There are no earlier Ruby rows to undo on the first save. As in
+    // a full build, allow native Ruby resolution if Git is unavailable.
+    // Once a merge exists, a failed refresh must still roll back the batch.
+    if !hybrid
+        && store.meta_get(ruby_switch::RUBY_SOURCE_KEY)?.as_deref()
+            == Some(ruby_switch::RUBY_PENDING)
+        && files.iter().any(|&(rel, removed)| {
+            !removed
+                && (lang_of(rel) == Some("ruby")
+                    || (is_binstub_candidate(rel)
+                        && read_source_file(&root.join(rel))
+                            .is_some_and(|bytes| lang_of_file(rel, &bytes) == Some("ruby"))))
+        })
+    {
+        let first = refresh(root, false);
+        let ready = first.is_ok();
+        let source = if ready {
+            ruby_switch::hybrid_source()
+        } else {
+            ruby_switch::RUBY_MVP_UNAVAILABLE.to_owned()
+        };
+        ruby_switch::record_source(store, Some(&source))?;
+        let mut first = Some(first);
+        return write_rows_in(root, store, files, walled, ready, &mut || {
+            first
+                .take()
+                .ok_or("the first Ruby refresh was already consumed")?
+        });
+    }
     // A native graph with no changed inputs keeps its symbol IDs and
     // cached analyses. The caller still checks and publishes freshness.
     // The Rust and Ruby sidecar merges have independent inputs to refresh.
