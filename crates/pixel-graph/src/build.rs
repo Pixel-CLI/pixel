@@ -973,7 +973,7 @@ fn build_graph_batched(
     phases.concepts_ms = millis(concepts);
 
     let clock = Instant::now();
-    resolve_staged_imports(root, &store)?;
+    resolve_staged_imports(root, &store, mvp.is_some())?;
     phases.imports_ms = millis(clock.elapsed());
 
     // Resolving writes edges and unresolved rows, never a symbol or an
@@ -1120,7 +1120,9 @@ const IMPORT_BATCH: i64 = 4096;
 /// Ruby projects are read from the stored manifests (`Gemfile`,
 /// `*.gemspec`) and the lockfiles beside them; the TS/JS projects from the
 /// `tsconfig.json` files above the stored TS/JS files.
-fn resolve_staged_imports(root: &Path, store: &GraphStore) -> Result<(), BoxErr> {
+/// Rust imports owned by the index stay unresolved until the adapter writes
+/// their targets. A filename guess can disagree with an inline re-export.
+fn resolve_staged_imports(root: &Path, store: &GraphStore, walled: bool) -> Result<(), BoxErr> {
     let manifests: Vec<String> = {
         let mut stmt = store.conn().prepare(
             "SELECT path FROM files WHERE basename = 'Gemfile' OR basename GLOB '?*.gemspec'
@@ -1144,9 +1146,10 @@ fn resolve_staged_imports(root: &Path, store: &GraphStore) -> Result<(), BoxErr>
         let rows: Vec<(i64, String, String)> = {
             let mut stmt = store.conn().prepare_cached(
                 "SELECT i.id, i.path, f.path FROM imports i JOIN files f ON f.id = i.file_id
-                  WHERE i.resolved_file_id IS NULL AND i.id > ?1 ORDER BY i.id LIMIT ?2",
+                  WHERE i.resolved_file_id IS NULL AND i.id > ?1 AND (NOT ?3 OR f.lang <> 'rust')
+                  ORDER BY i.id LIMIT ?2",
             )?;
-            let rows = stmt.query_map(rusqlite::params![after, IMPORT_BATCH], |r| {
+            let rows = stmt.query_map(rusqlite::params![after, IMPORT_BATCH, walled], |r| {
                 Ok((r.get(0)?, r.get(1)?, r.get(2)?))
             })?;
             rows.collect::<rusqlite::Result<_>>()?
@@ -2246,6 +2249,8 @@ fn write_rows_in(
     // precedence over target.js even if the importer and its old target
     // are byte-identical. Stage only importers whose binding changed so
     // their call and reference sites are decided with the new binding.
+    // For indexed Rust, merge_again follows actual redirections. Comparing
+    // them to filename guesses would restage unrelated importers.
     let paths_changed = st.paths_changed;
     let ruby_inputs = files.iter().any(|&(rel, _)| {
         ruby_projects::is_manifest(rel) || lang_of(rel) == Some("ruby") || is_binstub_candidate(rel)
@@ -2261,9 +2266,10 @@ fn write_rows_in(
         let mut stmt = store.conn().prepare(&format!(
             "SELECT f.path, i.path, t.path, i.resolved_file_id FROM imports i
              JOIN files f ON f.id = i.file_id LEFT JOIN files t ON t.id = i.resolved_file_id
-             WHERE ?1 OR (?2 AND f.lang = 'ruby') OR (?3 AND f.lang IN {SCRIPT_LANGS_SQL})"
+             WHERE (?1 AND (NOT ?4 OR f.lang <> 'rust'))
+                OR (?2 AND f.lang = 'ruby') OR (?3 AND f.lang IN {SCRIPT_LANGS_SQL})"
         ))?;
-        let mut rows = stmt.query([paths_changed, ruby_inputs, script_inputs])?;
+        let mut rows = stmt.query([paths_changed, ruby_inputs, script_inputs, walled])?;
         while let Some(row) = rows.next()? {
             let importer: String = row.get(0)?;
             if staged.contains(importer.as_str()) || callers.contains(&importer) {
@@ -2292,10 +2298,11 @@ fn write_rows_in(
     let mut affected = st.affected;
     // Every target now has its final file ID. Resolve just the imports
     // inserted by this update, including any re-extracted callers.
-    resolve_changed_imports(root, store, &st.importers)?;
     if walled {
+        st.importers.retain(|(rel, _)| lang_of(rel) != Some("rust"));
         staging::unstage_lang(store, "rust")?;
     }
+    resolve_changed_imports(root, store, &st.importers)?;
     staging::resolve_staged(store, staging::RESOLVE_LIMITS)?;
     staging::clear_pending(store)?;
     affected.record_changed_mixins(store, &[], &[])?;

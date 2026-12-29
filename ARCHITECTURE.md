@@ -1233,6 +1233,11 @@ envelope talks to the daemon socket directly.
   layout. With declarations, a nested `mod.rs` cannot serve as a standalone
   root for a child whose unconditional import requires a name it lacks.
   The remaining candidate roots still have to agree.
+  When the index owns Rust resolution it also supplies the only Rust
+  import targets. Full builds and updates skip the native filename
+  lookup, including its scan for changed bindings when paths move.
+  The index reports actual redirections to `mvp_adapter::merge_again`.
+  Explicit V1 and builds without either index keep the native lookup.
   With graph extractor 112, if the companion fails to refresh, the
   Rust build retries in a temporary directory with the same Git root
   and state safety checks. This index has no preceding generation, so
