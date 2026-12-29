@@ -44,9 +44,17 @@ pub struct Project {
 /// The Ruby projects of a tree, and its file list.
 #[derive(Debug, Default)]
 pub struct Projects {
-    /// Deepest root first, so the first containing one is the nearest.
-    projects: Vec<Project>,
+    paths: LoadPaths,
     files: HashSet<String>,
+}
+
+/// The graph reads manifests from disk and the index decodes saved facts.
+/// Both look up a feature with the same project boundaries and search order.
+#[derive(Debug, Default)]
+pub(crate) struct LoadPaths {
+    /// Nearest project first, including its local dependencies.
+    pub(crate) projects: Vec<Project>,
+    pub(crate) path_gems: HashMap<String, Vec<String>>,
 }
 
 /// What a project's manifests declare, before it becomes a [`Project`].
@@ -77,7 +85,7 @@ fn is_gemspec(path: &str) -> bool {
         .is_some_and(|f| f.ends_with(".gemspec") && f.len() > ".gemspec".len())
 }
 
-fn is_gemfile(path: &str) -> bool {
+pub(crate) fn is_gemfile(path: &str) -> bool {
     path == "Gemfile" || path.ends_with("/Gemfile")
 }
 
@@ -108,43 +116,91 @@ impl Projects {
     }
 
     fn build(files: &[String], read: impl Fn(&str) -> Option<Vec<u8>>) -> Self {
-        let mut roots: HashMap<String, Manifest> = HashMap::default();
-        for file in files {
-            if is_gemfile(file) || is_gemspec(file) {
-                roots.entry(dir_of(file).to_string()).or_default();
-            }
-        }
-        let mut gemspecs: Vec<&String> = files.iter().filter(|f| is_gemspec(f)).collect();
-        gemspecs.sort();
-        for (dir, manifest) in &mut roots {
-            let gemfile = join(dir, "Gemfile");
-            if let Some(content) = read(&gemfile) {
-                read_gemfile(&content, manifest);
-            }
-            for spec in gemspecs.iter().filter(|f| dir_of(f) == dir.as_str()) {
-                if let Some(content) = read(spec) {
-                    read_gemspec(&content, manifest);
+        let paths = LoadPaths::build(
+            files.iter().map(String::as_str),
+            |path, manifest| {
+                if let Some(content) = read(path) {
+                    if is_gemfile(path) {
+                        read_gemfile(&content, manifest);
+                    } else {
+                        read_gemspec(&content, manifest);
+                    }
                 }
-            }
+            },
+            |path| read(path).map_or_default(|bytes| lock_gems(&String::from_utf8_lossy(&bytes))),
+        );
+        Self {
+            paths,
+            files: files.iter().cloned().collect(),
         }
-        let mut locks: HashMap<String, Vec<String>> = HashMap::default();
-        for dir in roots.keys() {
-            if let Some(content) = read(&join(dir, "Gemfile.lock")) {
-                locks.insert(dir.clone(), lock_gems(&String::from_utf8_lossy(&content)));
+    }
+
+    /// The project `path` belongs to: the nearest root above it.
+    pub fn project_of(&self, path: &str) -> Option<&Project> {
+        self.paths.project_of(path)
+    }
+
+    /// The repository file a Ruby load of `path` (as `ruby_require_path`
+    /// stored it) from `importer` names, or `None`.
+    pub fn resolve(&self, path: &str, importer: &str) -> Option<String> {
+        self.paths.resolve(path, importer, |file| {
+            self.files.contains(&file).then_some(file)
+        })
+    }
+
+    /// [`Self::resolve`] against the files `files` answers for, which a
+    /// [`Projects`] built from the tree's manifests alone needs.
+    pub fn resolve_in(
+        &self,
+        path: &str,
+        importer: &str,
+        files: &(impl super::PathLookup + ?Sized),
+    ) -> Option<String> {
+        self.paths
+            .resolve(path, importer, |file| files.contains(&file).then_some(file))
+    }
+}
+
+impl LoadPaths {
+    pub(crate) fn build<'a>(
+        files: impl Iterator<Item = &'a str>,
+        read: impl Fn(&str, &mut Manifest),
+        lock_gems: impl Fn(&str) -> Vec<String>,
+    ) -> Self {
+        let mut roots: HashMap<String, Manifest> = HashMap::default();
+        let mut gemspecs = Vec::new();
+        for file in files {
+            if is_gemspec(file) {
+                gemspecs.push(file);
+            } else if !is_gemfile(file) {
+                continue;
+            }
+            roots.entry(dir_of(file).to_owned()).or_default();
+        }
+        gemspecs.sort_unstable();
+        for (dir, manifest) in &mut roots {
+            read(&join(dir, "Gemfile"), manifest);
+            for spec in gemspecs.iter().filter(|spec| dir_of(spec) == dir.as_str()) {
+                read(spec, manifest);
             }
         }
         let own_roots = |dir: &str, manifest: Option<&Manifest>| -> Vec<String> {
-            let paths = manifest
-                .and_then(|m| m.require_paths.clone())
-                .unwrap_or_else(|| vec!["lib".to_string()]);
-            paths.iter().map(|p| join(dir, p)).collect()
+            match manifest.and_then(|m| m.require_paths.as_ref()) {
+                Some(paths) => paths.iter().map(|p| join(dir, p)).collect(),
+                None => vec![join(dir, "lib")],
+            }
         };
         let mut projects = Vec::new();
+        let mut path_gems = HashMap::default();
         for (dir, manifest) in &roots {
             let mut load_roots = own_roots(dir, Some(manifest));
             let mut local: HashSet<String> = manifest.name.iter().cloned().collect();
             for gem_dir in &manifest.path_gems {
                 let gem_root = join(dir, gem_dir);
+                path_gems
+                    .entry(dir.clone())
+                    .or_insert_with(Vec::new)
+                    .push(gem_root.clone());
                 let gem = roots.get(&gem_root);
                 load_roots.extend(own_roots(&gem_root, gem));
                 if let Some(name) = gem.and_then(|g| g.name.clone()) {
@@ -158,18 +214,15 @@ impl Projects {
             let declared = manifest
                 .gems
                 .iter()
-                .map(|(gem, require)| (gem.clone(), require.clone()));
-            let locked = locks
-                .get(dir)
-                .into_iter()
-                .flatten()
-                .map(|gem| (gem.clone(), None));
+                .map(|(gem, require)| (gem, require.as_deref()));
+            let locked = lock_gems(&join(dir, "Gemfile.lock"));
+            let locked = locked.iter().map(|name| (name, None));
             for (gem, require) in declared.chain(locked) {
-                if local.contains(&gem) {
+                if local.contains(gem) {
                     continue;
                 }
-                external.extend(require_names(&gem));
-                if let Some(first) = require.as_deref().and_then(|r| r.split('/').next()) {
+                external.extend(require_names(gem));
+                if let Some(first) = require.and_then(|r| r.split('/').next()) {
                     external.insert(first.to_string());
                 }
             }
@@ -200,46 +253,36 @@ impl Projects {
         });
         Self {
             projects,
-            files: files.iter().cloned().collect(),
+            path_gems,
         }
     }
 
     /// The project `path` belongs to: the nearest root above it.
-    pub fn project_of(&self, path: &str) -> Option<&Project> {
-        self.projects
-            .iter()
-            .find(|p| p.root.is_empty() || path.starts_with(&format!("{}/", p.root)))
+    pub(crate) fn project_of(&self, path: &str) -> Option<&Project> {
+        self.projects.iter().find(|p| {
+            p.root.is_empty()
+                || path
+                    .strip_prefix(p.root.as_str())
+                    .is_some_and(|rest| rest.starts_with('/'))
+        })
     }
 
-    /// The repository file a Ruby load of `path` (as `ruby_require_path`
-    /// stored it) from `importer` names, or `None`.
-    pub fn resolve(&self, path: &str, importer: &str) -> Option<String> {
-        self.resolve_where(path, importer, &|file| self.files.contains(file))
-    }
-
-    /// [`Self::resolve`] against the files `files` answers for, which a
-    /// [`Projects`] built from the tree's manifests alone needs.
-    pub fn resolve_in(
+    /// The file a load of `path` from `importer` names, `path` as
+    /// extraction stores it: `./x` or `../x` for `require_relative`, the
+    /// bare feature name for a load-path `require`, `""` for a load written
+    /// as a path relative to the process's working directory.
+    pub(crate) fn resolve<T>(
         &self,
         path: &str,
         importer: &str,
-        files: &(impl super::PathLookup + ?Sized),
-    ) -> Option<String> {
-        self.resolve_where(path, importer, &|file| files.contains(file))
-    }
-
-    fn resolve_where(
-        &self,
-        path: &str,
-        importer: &str,
-        exists: &dyn Fn(&str) -> bool,
-    ) -> Option<String> {
+        lookup: impl Fn(String) -> Option<T>,
+    ) -> Option<T> {
         if path.is_empty() {
             return None;
         }
         if path.starts_with("./") || path.starts_with("../") {
             let target = with_rb(&join(dir_of(importer), path));
-            return exists(&target).then_some(target);
+            return lookup(target);
         }
         if path.starts_with('/') {
             return None;
@@ -252,8 +295,7 @@ impl Projects {
         let mut hits = project
             .load_roots
             .iter()
-            .map(|root| with_rb(&join(root, path)))
-            .filter(|candidate| exists(candidate));
+            .filter_map(|root| lookup(with_rb(&join(root, path))));
         let hit = hits.next()?;
         // Two load roots holding the file: Ruby takes the first on
         // `$LOAD_PATH`, an order the manifests do not fix.

@@ -27,41 +27,13 @@
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use super::Fact;
+use crate::imports::ruby::{LoadPaths, is_gemfile};
 
-/// One Ruby project: its root directory (`""` for the repository root),
-/// where its `require`s search, and the require names that belong to gems.
-#[derive(Debug)]
-struct Project {
-    root: String,
-    /// The directories of the local path gems its `Gemfile` declares.
-    path_gems: Vec<String>,
-    /// Searched by `require`, in order: the project's own require paths,
-    /// then each local path gem's.
-    load_roots: Vec<String>,
-    /// Require-path prefixes (whole segments) owned by an external gem:
-    /// `rails`, `net/http` for `net-http`.
-    external: HashSet<String>,
-}
-
-/// The Ruby projects of a generation, and its file list.
+/// The index borrows paths from a generation, including its manifest facts.
 #[derive(Debug, Default)]
 pub struct Projects<'a> {
-    /// Deepest root first, so the first containing one is the nearest.
-    projects: Vec<Project>,
+    paths: LoadPaths,
     files: HashSet<&'a str>,
-}
-
-/// What a project's manifests declare, before it becomes a [`Project`].
-#[derive(Debug, Default)]
-struct Manifest {
-    /// Gems from a remote source, with the literal `require:` name.
-    gems: Vec<(String, Option<String>)>,
-    /// Local path gems: directories relative to the project root.
-    path_gems: Vec<String>,
-    /// The gemspec's literal `name`.
-    name: Option<String>,
-    /// The gemspec's literal `require_paths`.
-    require_paths: Option<Vec<String>>,
 }
 
 impl<'a> Projects<'a> {
@@ -77,60 +49,38 @@ impl<'a> Projects<'a> {
                 .map(|facts| Fact::decode_all(facts))
                 .unwrap_or_default()
         };
-        let mut roots: HashMap<String, Manifest> = HashMap::default();
-        for path in facts.keys() {
-            if is_gemfile(path) || is_gemspec(path) {
-                roots.entry(dir_of(path).to_owned()).or_default();
-            }
-        }
-        let mut gemspecs: Vec<&str> = facts.keys().copied().filter(|p| is_gemspec(p)).collect();
-        gemspecs.sort_unstable();
-        for (dir, manifest) in &mut roots {
-            for fact in read(&join(dir, "Gemfile")) {
-                match fact {
-                    Fact::Gem { name, require } => manifest.gems.push((name, require)),
-                    Fact::PathGem { path } => manifest.path_gems.push(path),
-                    _ => {}
-                }
-            }
-            for spec in gemspecs.iter().filter(|spec| dir_of(spec) == dir.as_str()) {
-                for fact in read(spec) {
+        let paths = LoadPaths::build(
+            facts.keys().copied(),
+            |path, manifest| {
+                let gemfile = is_gemfile(path);
+                for fact in read(path) {
                     match fact {
-                        Fact::GemspecName { name } => {
+                        Fact::Gem { name, require } if gemfile => {
+                            manifest.gems.push((name, require))
+                        }
+                        Fact::PathGem { path } if gemfile => manifest.path_gems.push(path),
+                        Fact::GemspecName { name } if !gemfile => {
                             manifest.name.get_or_insert(name);
                         }
-                        Fact::RequirePaths { paths } if !paths.is_empty() => {
+                        Fact::RequirePaths { paths } if !gemfile && !paths.is_empty() => {
                             manifest.require_paths.get_or_insert(paths);
                         }
                         _ => {}
                     }
                 }
-            }
-        }
-        let locks: HashMap<&str, Vec<String>> = roots
-            .keys()
-            .map(|dir| {
-                let locked = read(&join(dir, "Gemfile.lock"))
+            },
+            |path| {
+                read(path)
                     .into_iter()
                     .filter_map(|fact| match fact {
                         Fact::LockGem { name } => Some(name),
                         _ => None,
                     })
-                    .collect();
-                (dir.as_str(), locked)
-            })
-            .collect();
-        let mut projects: Vec<Project> = roots
-            .iter()
-            .map(|(dir, manifest)| project(dir, manifest, &roots, &locks[dir.as_str()]))
-            .collect();
-        projects.sort_by(|a, b| {
-            depth(&b.root)
-                .cmp(&depth(&a.root))
-                .then_with(|| a.root.cmp(&b.root))
-        });
+                    .collect()
+            },
+        );
         Projects {
-            projects,
+            paths,
             files: facts.into_keys().collect(),
         }
     }
@@ -138,7 +88,7 @@ impl<'a> Projects<'a> {
     /// The root of the project `path` belongs to; `None` outside every
     /// project.
     pub fn root_of(&self, path: &str) -> Option<&str> {
-        self.project_of(path).map(|p| p.root.as_str())
+        self.paths.project_of(path).map(|p| p.root.as_str())
     }
 
     /// The projects whose definitions a site of the project rooted at
@@ -147,9 +97,9 @@ impl<'a> Projects<'a> {
     /// search them. Outside every project, the files outside every project.
     pub fn visible_from<'s>(&'s self, root: Option<&'s str>) -> Vec<Option<&'s str>> {
         let mut roots = vec![root];
-        if let Some(project) = root.and_then(|r| self.projects.iter().find(|p| p.root == r)) {
-            for gem in &project.path_gems {
-                if let Some(other) = self.projects.iter().find(|p| &p.root == gem)
+        if let Some(gems) = root.and_then(|r| self.paths.path_gems.get(r)) {
+            for gem in gems {
+                if let Some(other) = self.paths.projects.iter().find(|p| &p.root == gem)
                     && !roots.contains(&Some(other.root.as_str()))
                 {
                     roots.push(Some(other.root.as_str()));
@@ -165,7 +115,8 @@ impl<'a> Projects<'a> {
         let Some(root) = root else {
             return Vec::new();
         };
-        self.projects
+        self.paths
+            .projects
             .iter()
             .filter(|p| p.root != root)
             .map(|p| Some(p.root.as_str()))
@@ -173,172 +124,12 @@ impl<'a> Projects<'a> {
             .collect()
     }
 
-    /// The project `path` belongs to: the nearest root above it.
-    fn project_of(&self, path: &str) -> Option<&Project> {
-        self.projects.iter().find(|p| {
-            p.root.is_empty()
-                || path
-                    .strip_prefix(p.root.as_str())
-                    .is_some_and(|rest| rest.starts_with('/'))
+    /// Return the generation's borrowed filename for a uniquely resolved load.
+    pub fn resolve(&self, path: &str, importer: &str) -> Option<&'a str> {
+        self.paths.resolve(path, importer, |file| {
+            self.files.get(file.as_str()).copied()
         })
     }
-
-    /// The file a load of `path` from `importer` names, `path` as
-    /// extraction stores it: `./x` or `../x` for `require_relative`, the
-    /// bare feature name for a load-path `require`, `""` for a load written
-    /// as a path relative to the process's working directory.
-    pub fn resolve(&self, path: &str, importer: &str) -> Option<&'a str> {
-        if path.is_empty() {
-            return None;
-        }
-        if path.starts_with("./") || path.starts_with("../") {
-            let target = with_rb(&join(dir_of(importer), path));
-            return self.files.get(target.as_str()).copied();
-        }
-        if path.starts_with('/') {
-            return None;
-        }
-        let project = self.project_of(importer)?;
-        let mut prefix_ends = path.match_indices('/').map(|(i, _)| i).chain([path.len()]);
-        if prefix_ends.any(|end| project.external.contains(&path[..end])) {
-            return None;
-        }
-        let mut hits = project
-            .load_roots
-            .iter()
-            .filter_map(|root| self.files.get(with_rb(&join(root, path)).as_str()).copied());
-        let hit = hits.next()?;
-        // Two load roots holding the file: Ruby takes the first on
-        // `$LOAD_PATH`, an order the manifests do not fix.
-        hits.next().is_none().then_some(hit)
-    }
-}
-
-/// The project rooted at `dir`: its load roots and external gems.
-fn project(
-    dir: &str,
-    manifest: &Manifest,
-    roots: &HashMap<String, Manifest>,
-    locked: &[String],
-) -> Project {
-    let mut load_roots = own_roots(dir, Some(manifest));
-    let mut local: HashSet<String> = manifest.name.iter().cloned().collect();
-    let mut path_gems = Vec::new();
-    for gem_dir in &manifest.path_gems {
-        let gem_root = join(dir, gem_dir);
-        path_gems.push(gem_root.clone());
-        let gem = roots.get(&gem_root);
-        load_roots.extend(own_roots(&gem_root, gem));
-        if let Some(name) = gem.and_then(|g| g.name.clone()) {
-            local.insert(name);
-        }
-        if let Some(last) = gem_root.rsplit('/').next() {
-            local.insert(last.to_owned());
-        }
-    }
-    let mut external = HashSet::default();
-    let declared = manifest
-        .gems
-        .iter()
-        .map(|(gem, require)| (gem, require.as_deref()));
-    let locked = locked.iter().map(|gem| (gem, None));
-    for (gem, require) in declared.chain(locked) {
-        if local.contains(gem) {
-            continue;
-        }
-        external.extend(require_names(gem));
-        if let Some(first) = require.and_then(|r| r.split('/').next()) {
-            external.insert(first.to_owned());
-        }
-    }
-    for name in &local {
-        for alias in require_names(name) {
-            external.remove(&alias);
-        }
-    }
-    // A root listed twice (`gemspec path: "."`, two path gems on one
-    // directory) is one root: keep its first place.
-    let mut listed = HashSet::default();
-    load_roots.retain(|root| listed.insert(root.clone()));
-    Project {
-        root: dir.to_owned(),
-        path_gems,
-        load_roots,
-        external,
-    }
-}
-
-/// A project's own load roots: its gemspec's `require_paths`, or `lib`.
-fn own_roots(dir: &str, manifest: Option<&Manifest>) -> Vec<String> {
-    match manifest.and_then(|m| m.require_paths.as_ref()) {
-        Some(paths) => paths.iter().map(|p| join(dir, p)).collect(),
-        None => vec![join(dir, "lib")],
-    }
-}
-
-fn depth(root: &str) -> usize {
-    if root.is_empty() {
-        0
-    } else {
-        root.matches('/').count() + 1
-    }
-}
-
-/// The require-path prefixes of gem `gem`: its name, and the two spellings
-/// RubyGems' naming guide maps a dash to (`net-http` → `net/http`, `my-gem`
-/// → `my_gem`). A gem whose files use another name (`activesupport` →
-/// `active_support`) is known only by an explicit `require:`.
-/// <https://guides.rubygems.org/name-your-gem/>
-fn require_names(gem: &str) -> Vec<String> {
-    let mut names = vec![gem.to_owned()];
-    if gem.contains('-') {
-        names.push(gem.replace('-', "/"));
-        names.push(gem.replace('-', "_"));
-    }
-    names
-}
-
-/// `path` with the `.rb` Ruby adds to a feature name without an extension.
-fn with_rb(path: &str) -> String {
-    if path.ends_with(".rb") {
-        path.to_owned()
-    } else {
-        format!("{path}.rb")
-    }
-}
-
-fn dir_of(path: &str) -> &str {
-    path.rfind('/').map_or("", |i| &path[..i])
-}
-
-fn is_gemspec(path: &str) -> bool {
-    path.rsplit('/')
-        .next()
-        .is_some_and(|f| f.ends_with(".gemspec") && f.len() > ".gemspec".len())
-}
-
-fn is_gemfile(path: &str) -> bool {
-    path == "Gemfile" || path.ends_with("/Gemfile")
-}
-
-/// `rel` joined to `dir`, `.` and `..` segments resolved; `..` past the
-/// top stays at the top.
-fn join(dir: &str, rel: &str) -> String {
-    let mut parts: Vec<&str> = if dir.is_empty() {
-        Vec::new()
-    } else {
-        dir.split('/').collect()
-    };
-    for segment in rel.split('/') {
-        match segment {
-            "" | "." => {}
-            ".." => {
-                parts.pop();
-            }
-            segment => parts.push(segment),
-        }
-    }
-    parts.join("/")
 }
 
 #[cfg(test)]
@@ -586,5 +377,67 @@ mod tests {
         let dst = g.resolve();
         assert_eq!(dst[own], file_uid("engines/billing/lib/billing/invoice.rb"));
         assert_eq!(dst[app], None);
+    }
+
+    #[test]
+    fn disk_and_index_should_agree_on_gem_visibility_and_ambiguous_loads() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut files = Vec::new();
+        let mut indexed = Vec::new();
+        for (path, body) in [
+            ("Gemfile", "gem 'invoice', path: 'engines/invoice'\n"),
+            ("Gemfile.lock", "GEM\n  specs:\n    net-http (1.0)\n"),
+            (
+                "engines/invoice/invoice.gemspec",
+                "Gem::Specification.new do |s|\n  s.name = 'invoice'\n  s.require_paths = ['src']\nend\n",
+            ),
+            ("engines/invoice/src/invoice.rb", ""),
+            ("engines/invoice/src/common.rb", ""),
+            ("lib/common.rb", ""),
+            ("lib/net/http.rb", ""),
+            ("lib/only_here.rb", ""),
+            ("app/read.rb", ""),
+        ] {
+            let dst = dir.path().join(path);
+            std::fs::create_dir_all(dst.parent().unwrap()).unwrap();
+            std::fs::write(dst, body).unwrap();
+            let extracted = crate::mvp_index::ruby::extract::extract(path, body.as_bytes());
+            indexed.push((path.to_owned(), extracted.facts));
+            files.push(path.to_owned());
+        }
+        let disk = crate::imports::ruby::Projects::load(dir.path(), &files);
+        let index = super::Projects::build(&indexed);
+        for (caller, feature, expected) in [
+            (
+                "app/read.rb",
+                "invoice",
+                Some("engines/invoice/src/invoice.rb"),
+            ),
+            ("app/read.rb", "common", None),
+            ("app/read.rb", "net/http", None),
+            ("app/read.rb", "../lib/net/http", Some("lib/net/http.rb")),
+            ("engines/invoice/src/invoice.rb", "only_here", None),
+            (
+                "engines/invoice/src/invoice.rb",
+                "common",
+                Some("engines/invoice/src/common.rb"),
+            ),
+        ] {
+            assert_eq!(
+                disk.resolve(feature, caller).as_deref(),
+                expected,
+                "disk: {caller} {feature}"
+            );
+            assert_eq!(
+                index.resolve(feature, caller),
+                expected,
+                "index: {caller} {feature}"
+            );
+        }
+        assert_eq!(
+            index.visible_from(Some("")),
+            [Some(""), Some("engines/invoice")]
+        );
+        assert_eq!(index.loaders_of(Some("engines/invoice")), [Some("")]);
     }
 }
