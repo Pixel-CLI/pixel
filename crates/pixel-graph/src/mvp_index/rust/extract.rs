@@ -647,6 +647,9 @@ impl<'a> Walker<'a> {
             Container::Impl(owner) | Container::Trait(owner) => {
                 let qualified = self.method_name(owner, &name);
                 let (def, uid) = self.def(SymbolKind::Method, &qualified, node);
+                if owner.kind() == "impl_item" && self.self_kind(node) != SelfKind::None {
+                    bindings::payload::callbacks(self.src, node, &uid, &mut self.facts.outputs);
+                }
                 self.push_assoc(node, name, uid, true);
                 def
             }
@@ -712,6 +715,35 @@ impl<'a> Walker<'a> {
         let Some(outer) = layer.path.last() else {
             return;
         };
+        // A resolved call can supply a stronger witness than a bare
+        // function name. Keep the declaration UID for incremental relinks.
+        if !layer.dynamic && outer != "Self" {
+            let signature = match (method, refs.as_slice(), layer.args.as_slice()) {
+                (true, [], [_, err])
+                    if outer == "Result"
+                        && err != "Self"
+                        && err.starts_with(char::is_uppercase)
+                        && err.chars().all(|c| c.is_alphanumeric() || c == '_')
+                        && !generics.contains(err) =>
+                {
+                    Some(("Err", err.clone()))
+                }
+                (false, [], [])
+                    if layer.path.len() == 1 && outer.starts_with(char::is_uppercase) =>
+                {
+                    Some(("value", outer.clone()))
+                }
+                (true, [false], []) if layer.path.len() >= 3 => {
+                    Some(("path", layer.path.join("::")))
+                }
+                _ => None,
+            };
+            if let Some((kind, ty)) = signature {
+                self.facts
+                    .outputs
+                    .push((format!("returned {kind} {uid}"), ty));
+            }
+        }
         let prefix = if method { "." } else { "" };
         if let Some(output) =
             bindings::payload::declared(self.src, ty, &generics, &format!("{prefix}{name}()"))

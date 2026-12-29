@@ -282,7 +282,8 @@ pub const EXTRACTOR_VERSION_KEY: &str = "extractor_version";
 /// 97: refresh Rust caller hints for loops over trait objects (#1349).
 /// 98: refresh trait caller hints in loose Rust crate layouts (#1349).
 /// 99: refresh Rust caller hints for loose Cargo targets (#1349).
-pub const EXTRACTOR_VERSION: &str = "99";
+/// 100: retain Rust callback and result signatures for caller hints (#1349).
+pub const EXTRACTOR_VERSION: &str = "100";
 
 /// A full build alone chooses the Rust resolver. The unavailable marker
 /// cannot distinguish a missing Cargo.toml from a failed index refresh

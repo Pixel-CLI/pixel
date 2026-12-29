@@ -330,6 +330,24 @@ impl Index<'_> {
         name: &str,
     ) -> Option<(usize, String)> {
         use super::{Ns, Pos, Res};
+        if let Some(call) = key.strip_prefix("qualified ") {
+            let (line, fun) = call.split_once(' ')?;
+            let uid = (*pairs.calls.get(&(src, line.parse().ok()?, fun))?)?;
+            let types = pairs.outputs.get(&format!("returned path {uid}"))?;
+            if types.len() != 1 {
+                return None;
+            }
+            let written = *types.iter().next()?;
+            let (module, owner) = written.rsplit_once("::")?;
+            let target = (*pairs.methods.get(&(owner, name))?)?;
+            let actual = crate::resolve::RustModule::new(&self.world.symbols[target].file);
+            return actual
+                .path()
+                .iter()
+                .map(String::as_str)
+                .eq(module.split("::"))
+                .then(|| (target, format!("{fun}() -> {written}")));
+        }
         let mut words = key.strip_prefix("project ")?.split(' ');
         let shape = words.next()?;
         let scope = words.next()?.parse().ok()?;
@@ -428,7 +446,7 @@ impl Index<'_> {
         // A callback or return type belongs to a specific function. If
         // two calls on one line could supply it, neither is a witness.
         for (edge, answer) in self.world.edges.iter().zip(proven) {
-            if edge.kind == EdgeKind::Call && !edge.target.contains(['.', ':']) {
+            if edge.kind == EdgeKind::Call {
                 pairs
                     .calls
                     .entry((&edge.src, edge.line, &edge.target))
