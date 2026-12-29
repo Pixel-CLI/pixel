@@ -120,7 +120,7 @@ mod extract;
 mod manifest;
 mod require;
 mod resolve;
-mod routes;
+pub(crate) mod routes;
 mod unread;
 
 #[cfg(test)]
