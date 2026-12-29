@@ -279,7 +279,8 @@ pub const EXTRACTOR_VERSION_KEY: &str = "extractor_version";
 /// 94: refresh Rust caller hints for match bindings (#1349).
 /// 95: refresh Rust conversion caller hints (#1349).
 /// 96: refresh Rust implementation suggestions for trait callers (#1349).
-pub const EXTRACTOR_VERSION: &str = "96";
+/// 97: refresh Rust caller hints for loops over trait objects (#1349).
+pub const EXTRACTOR_VERSION: &str = "97";
 
 /// A full build alone chooses the Rust resolver. The unavailable marker
 /// cannot distinguish a missing Cargo.toml from a failed index refresh

@@ -4556,3 +4556,87 @@ fn projected_error_preserves_the_trait_and_checks_the_declaring_file() {
     update_file(&root, &db, traits).unwrap();
     check(true);
 }
+
+#[test]
+fn trait_slice_callers_follow_membership_not_every_provider() {
+    let (_dir, root, db) = built(RustSource::Mvp);
+    let lib = "src/lib.rs";
+    let items = "src/items.rs";
+    let source = "pub trait Report { fn value(&self); }
+pub struct A;
+pub struct B;
+impl Report for A { fn value(&self) {} }
+impl Report for B { fn value(&self) {} }
+pub const REPORTS: &[&dyn Report] = &[
+    &A, // B is a valid provider but cannot receive these calls.
+];
+";
+    let caller = "mod items;
+use items::{REPORTS as LIST, Report, B};
+fn run() {
+    for item in LIST.iter() { item.value(); }
+    for &item in LIST.iter() { item.value(); }
+    for item in LIST.iter().copied() { item.value(); }
+    for (_, item) in LIST.iter().enumerate() { item.value(); }
+}
+fn other() {
+    for item in LIST.iter() { let item = &B; item.value(); }
+    for item in LIST.iter() { if skip(*item) { continue; } item.value(); }
+    for item in LIST.iter() { if !skip(*item) { item.value(); } }
+    for item in LIST.iter().filter(|x| !skip(**x)) { item.value(); }
+    for item in LIST.iter() { if skip(*item) { break; } item.value(); }
+    for item in LIST.iter() { if skip(*item) { return; } item.value(); }
+}
+fn skip(_: &dyn Report) -> bool { true }
+fn shadow(values: &[&dyn Report]) {
+    for item in values.iter() { item.value(); }
+}
+";
+    fs::write(root.join(items), source).unwrap();
+    fs::write(root.join(lib), caller).unwrap();
+    crate::mvp_adapter::git(&root, &["add", "src"]);
+    let check = |a: &[u32], b: &[u32]| {
+        let store = GraphStore::open(&db).unwrap();
+        for (name, expected) in [("A::value", a), ("B::value", b)] {
+            let target = store
+                .symbol_by_id(id(&store, items, name))
+                .unwrap()
+                .unwrap();
+            let hits = pixel_graph::mvp_adapter::rust_via::indirect_callers(&root, &store, &target)
+                .unwrap();
+            let mut lines = Vec::new();
+            for (edge, via) in hits {
+                if via == "possible implementation of Report::value" {
+                    assert_eq!(edge.tier, Tier::Probable);
+                    assert_eq!(edge.site_byte, None);
+                    lines.push(edge.site_line);
+                }
+            }
+            lines.sort_unstable();
+            assert_eq!(lines, expected, "{name}");
+            let plan = pixel_graph::rename::plan(&store, &root, &target, "renamed").unwrap();
+            assert!(
+                !plan
+                    .files
+                    .get(lib)
+                    .is_some_and(|edits| edits.iter().any(|e| (4..=7).contains(&e.line)))
+            );
+        }
+    };
+    build_graph_from(&root, &db, RustSource::Mvp).unwrap();
+    check(&[4, 5, 6, 7], &[]);
+    fs::write(root.join(items), source.replace("&A,", "&B,")).unwrap();
+    check(&[], &[]);
+    update_file(&root, &db, items).unwrap();
+    check(&[], &[4, 5, 6, 7]);
+    fs::write(
+        root.join(lib),
+        caller.replace("item.value(); }", "let _ = item; }"),
+    )
+    .unwrap();
+    update_file(&root, &db, lib).unwrap();
+    check(&[], &[]);
+    fs::write(root.join(lib), caller).unwrap();
+    build_graph_from(&root, &db, RustSource::Mvp).unwrap();
+    check(&[], &[4, 5, 6, 7]);
+}

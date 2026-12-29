@@ -162,7 +162,7 @@ use crate::mvp_index::codec;
 use crate::mvp_index::lang::{Extraction, Rules, World};
 
 /// Bumped by any change to the grammar or these rules.
-pub const VERSION: u32 = 44;
+pub const VERSION: u32 = 45;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LocalBinding {
@@ -261,7 +261,7 @@ pub enum Form {
         byte: Option<u32>,
         /// Declaration byte for grouping local calls, never an edit location.
         local: Option<LocalBinding>,
-        /// Terminal field or call producing this value, for suggestions only.
+        /// Terminal field, call or iterated constant producing this value, for suggestions only.
         producer: String,
         /// Separate query-only witness for a component of a container.
         payload: String,
@@ -541,6 +541,11 @@ pub enum ItemKind {
         generic: bool,
     },
     Const,
+    /// A constant slice of trait objects initialized by named unit structs.
+    TraitSlice {
+        contract: String,
+        members: Vec<String>,
+    },
     Static,
     /// `type A = …;`. On `target`, an argument that is the alias's own
     /// parameter `k` is written `$k` (`types::alias_args`), so that what is
@@ -1323,6 +1328,9 @@ impl Facts {
                     record.extend(["trait".to_owned(), flag(*generic)]);
                 }
                 ItemKind::Const => record.push("const".to_owned()),
+                ItemKind::TraitSlice { contract, members } => {
+                    record.extend(["slice".to_owned(), contract.clone(), codec::record(members)]);
+                }
                 ItemKind::Static => record.push("static".to_owned()),
                 ItemKind::Alias { target, params } => {
                     record.extend([
@@ -1550,6 +1558,10 @@ fn decode_item(record: &[String]) -> Option<Item> {
             generic: field(7).is_none_or(|flag| !flag.is_empty()),
         },
         "const" => ItemKind::Const,
+        "slice" => ItemKind::TraitSlice {
+            contract: field(7)?.to_owned(),
+            members: list(8)?,
+        },
         "static" => ItemKind::Static,
         "alias" => ItemKind::Alias {
             target: Layer::decode(field(7)?),
