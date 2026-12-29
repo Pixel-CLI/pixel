@@ -1121,6 +1121,15 @@ envelope talks to the daemon socket directly.
   A matching input type, a named variant field or a shared borrow
   distinguishes these suggestions from identity conversions. They
   remain probable and supply no edit location for rename.
+  Rust rule 52 and graph extractor 104 let the loose layout use
+  a single prefix in a crate name. Two distinct public re-exports
+  must show the same naming convention for sibling libraries. The
+  caller must use both the prefix crate and the prefixed name. An
+  existing matching library takes precedence. The query checks all
+  three root files. For an explicit drop of a local guard, it can also
+  follow a probable same-file constructor from the current index.
+  The constructor must still return the expected wrapper around Self.
+  These suggestions stay outside the direct graph and rename.
   Rust rule 51 and graph extractor 103 distinguish tuple constructors
   from unit structs for probable incoming calls. A flat test file can
   be a child of a single suite. In a workspace missing package manifests,

@@ -143,6 +143,18 @@ pub fn wire(index: &mut Index<'_>, roots: &[usize]) -> Links {
             .and_modify(|v| *v = None)
             .or_insert(Some(file));
     }
+    // Cargo's package name can have a prefix missing from the
+    // directory. Require two different public exports of real siblings
+    // to show that convention. A single rename says nothing about peers.
+    let mut families = HashMap::default();
+    for (key, export) in &exports {
+        if let Some((facade, full)) = export
+            && matches!(names.get(key), Some(Some(_)))
+            && !names.contains_key(&(key.0, full.clone()))
+        {
+            *families.entry(*facade).or_insert(0usize) += 1;
+        }
+    }
     let mut imports: HashMap<usize, HashSet<&str>> = HashMap::default();
     let mut aliases = Vec::new();
     let owner = |file| {
@@ -207,23 +219,67 @@ pub fn wire(index: &mut Index<'_>, roots: &[usize]) -> Links {
             continue;
         };
         let package = index.tree.crates[caller].package;
+        // A caller using both kit and kit_jobs may mean crates/jobs.
+        // Only try one unambiguous prefix split. A competing name or an
+        // actual kit-jobs library takes priority over this convention.
+        let mut inferred = HashMap::default();
+        for &candidate in used {
+            let Some((prefix, suffix)) = candidate.split_once('_') else {
+                continue;
+            };
+            if suffix.contains('_')
+                || !used.contains(prefix)
+                || matches!(prefix, "std" | "core" | "alloc" | "proc_macro")
+                || names.contains_key(&(parent, candidate.to_owned()))
+                || index.tree.libs.contains_key(prefix)
+            {
+                continue;
+            }
+            if let Some(&Some(facade)) = names.get(&(parent, prefix.to_owned()))
+                && facade != src
+                && families.get(&facade).is_some_and(|&n| n >= 2)
+            {
+                inferred
+                    .entry(suffix)
+                    .and_modify(|v| *v = None)
+                    .or_insert(Some((facade, candidate)));
+            }
+        }
         for (key, &lib) in &names {
             let Some(lib) = lib else { continue };
             if parent != key.0 || src == lib {
                 continue;
             }
+            let mut via = None;
             let name = match exports.get(key) {
                 Some(Some((facade, name))) if !names.contains_key(&(parent, name.clone())) => {
                     if *facade == src {
                         facades.push((src, lib));
+                    } else {
+                        via = Some(*facade);
                     }
-                    name
+                    name.as_str()
                 }
                 Some(_) => continue,
-                None => &key.1,
+                // A local mod jobs accounts for jobs::list() even
+                // when the same crate also calls kit_jobs::Job::new().
+                None if let Some(&Some((facade, name))) = inferred.get(key.1.as_str())
+                    && facade != lib
+                    && (!used.contains(key.1.as_str())
+                        || index.files[src].facts.items.iter().any(|item| {
+                            item.scope == 0
+                                && item.name == key.1
+                                && item.cfg.is_empty()
+                                && matches!(item.kind, ItemKind::Module { .. })
+                        })) =>
+                {
+                    via = Some(facade);
+                    name
+                }
+                None => key.1.as_str(),
             };
-            if !used.contains(name.as_str())
-                || matches!(name.as_str(), "core" | "std" | "alloc" | "proc_macro")
+            if !used.contains(name)
+                || matches!(name, "core" | "std" | "alloc" | "proc_macro")
                 || index.tree.libs.contains_key(name)
             {
                 continue;
@@ -245,11 +301,6 @@ pub fn wire(index: &mut Index<'_>, roots: &[usize]) -> Links {
                 .or_default()
                 .renamed
                 .push((n, dep));
-            let via = exports
-                .get(key)
-                .and_then(|e| e.as_ref())
-                .map(|e| e.0)
-                .filter(|&f| f != src);
             links.insert((src, lib), via);
         }
         // A missing root manifest can leave the libraries and their real
