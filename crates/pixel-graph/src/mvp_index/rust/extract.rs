@@ -684,6 +684,11 @@ impl<'a> Walker<'a> {
                 let (def, uid) = self.def(SymbolKind::Method, &qualified, node);
                 if owner.kind() == "impl_item" && self.self_kind(node) != SelfKind::None {
                     bindings::payload::callbacks(self.src, node, &uid, &mut self.facts.outputs);
+                    if self.cfg_now().is_empty()
+                        && let Some(input) = bindings::generic::argument(self.src, node)
+                    {
+                        self.facts.outputs.push(input);
+                    }
                     if owner.child_by_field_name("trait").is_some()
                         && node
                             .child_by_field_name("return_type")
@@ -715,6 +720,11 @@ impl<'a> Walker<'a> {
                         bindings::payload::declared(self.src, ty, &generics_at(self.src, ty), &uid)
                 {
                     self.facts.outputs.push((format!("returned {key}"), owner));
+                }
+                if self.cfg_now().iter().all(|c| c == "test")
+                    && let Some(input) = bindings::generic::factory(self, node)
+                {
+                    self.facts.outputs.push(input);
                 }
                 self.record_output(node, &name, &uid, false);
                 self.push_item(name, uid, vis, ItemKind::Fn);
@@ -1161,6 +1171,15 @@ impl<'a> Walker<'a> {
                 if let Some(output) = bindings::payload::field_items(self.src, ty, &generics, &name)
                 {
                     self.facts.outputs.push(output);
+                }
+                if let [param] = generics.as_slice()
+                    && ty.kind() == "type_identifier"
+                    && text(self.src, ty) == *param
+                    && let Some(host) = self.field(node, "name")
+                {
+                    self.facts
+                        .outputs
+                        .push((format!("generic {host}"), name.clone()));
                 }
                 let layers = types::layers(self.src, ty, &generics);
                 (!layers.is_empty()).then_some((name, TypeRef { scope: 0, layers }))
@@ -1786,11 +1805,11 @@ impl<'a> Walker<'a> {
                             .filter(|v| v.kind() != "identifier" || local.is_some())
                             .and_then(|v| bindings::chain(self, v))
                             .map(String::into_boxed_str),
-                        payload: witness
+                        payload: value.and_then(|v|bindings::generic::receiver(self,v,&name)).or_else(||witness
                             .and_then(|v| {
                                 bindings::payload::witness(self, v)
                                     .or_else(|| bindings::parameter_bound(self, v))
-                            })
+                            }))
                             .or_else(|| {
                                 if let Receiver::Type(ty) = &receiver
                                     && matches!(ty.layers.as_slice(), [t] if t.dynamic && t.args.is_empty())

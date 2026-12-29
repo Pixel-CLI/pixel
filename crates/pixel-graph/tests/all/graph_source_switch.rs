@@ -6275,3 +6275,130 @@ impl Read for Empty {
     build_graph_from(&root, &db, RustSource::Mvp).unwrap();
     check(false);
 }
+
+#[test]
+fn rust_generic_inputs_need_the_concrete_argument_and_its_matching_impl() {
+    const LIB: &str = "mod engine;
+use engine::{Score, Key};
+struct Reader<T: Score> { scorer: T }
+impl<T: Score> Reader<T> {
+    fn new(scorer:T) -> Self { Self { scorer } }
+    fn read(&self) { self.scorer.score(); }
+}
+#[cfg(test)]
+mod tests {
+    use super::*; use external::prelude::*;
+    use crate::engine::Fast;
+    fn example() -> Reader<Fast> { Reader::new(Fast) } cases! {}
+}
+struct Batch { keys: Vec<Key> }
+impl Batch {
+    fn submit(&self) { ReaderSet::load(self.keys.iter()); }
+}
+struct ReaderSet;
+impl ReaderSet {
+    fn load<I, G>(values:I) where I: IntoIterator<Item=G>, G: AsRef<Key> {
+        let mut it = values.into_iter().peekable(); if it.peek().is_none() { return; }
+        for (i,key) in it.enumerate() {
+            let item = key.as_ref();
+            let key = String::new();
+            let _: &str = key.as_ref();
+        }
+    }
+}
+";
+    const ENGINE: &str = "pub trait Score { fn score(&self); }
+pub struct Fast;
+pub struct Slow;
+impl Score for Fast { fn score(&self) {} }
+impl Score for Slow { fn score(&self) {} }
+pub struct Key;
+impl AsRef<Key> for Key { fn as_ref(&self)->&Key { self } }
+pub struct Alternative(pub Key);
+impl AsRef<Key> for Alternative { fn as_ref(&self)->&Key { &self.0 } }
+";
+    let (_dir, root, db) = built(RustSource::Mvp);
+    let lib = "src/lib.rs";
+    let engine = "src/engine.rs";
+    fs::write(root.join(lib), LIB).unwrap();
+    fs::write(root.join(engine), ENGINE).unwrap();
+    crate::mvp_adapter::git(&root, &["add", "src"]);
+    build_graph_from(&root, &db, RustSource::Mvp).unwrap();
+    let check = |scorer: &str, keys: bool| {
+        let store = GraphStore::open(&db).unwrap();
+        for (name, caller, line, expect) in [
+            ("Fast::score", "Reader::read", 6, scorer == "Fast"),
+            ("Slow::score", "Reader::read", 6, scorer == "Slow"),
+            ("Key::as_ref", "ReaderSet::load", 23, keys),
+        ] {
+            let target = store
+                .symbol_by_id(id(&store, engine, name))
+                .unwrap()
+                .unwrap();
+            let hits = pixel_graph::mvp_adapter::rust_via::indirect_callers(&root, &store, &target)
+                .unwrap();
+            assert_eq!(hits.len(), usize::from(expect), "call on line {line}");
+            for (edge, label) in hits {
+                assert_eq!(
+                    (edge.src_id, edge.site_line),
+                    (id(&store, lib, caller), line)
+                );
+                assert_eq!((edge.tier, edge.site_byte), (Tier::Probable, None));
+                assert!(!label.is_empty());
+            }
+            assert!(
+                store
+                    .edges_to(target.id, Some(EdgeKind::Calls))
+                    .unwrap()
+                    .is_empty()
+            );
+            let plan = pixel_graph::rename::plan(&store, &root, &target, "replaced").unwrap();
+            assert!(!plan.files.contains_key(lib));
+        }
+    };
+    check("Fast", true);
+    for (path, text, scorer, keys) in [
+        (
+            lib,
+            LIB.replace("Fast", "Slow")
+                .replace("Vec<Key>", "Vec<engine::Alternative>"),
+            "Slow",
+            false,
+        ),
+        (
+            lib,
+            LIB.replace("scorer: T", "scorer: Alternative")
+                .replace("key.as_ref()", "another.as_ref()"),
+            "",
+            false,
+        ),
+        (
+            lib,
+            LIB.replace("cfg(test)", "cfg(any())")
+                .replace("for (i,key)", "it = alt; for (i,key)"),
+            "",
+            false,
+        ),
+        (
+            lib,
+            LIB.replace("use super::*;", "struct Reader<T>(T);"),
+            "",
+            true,
+        ),
+        (lib, LIB.to_owned(), "Fast", true),
+        (
+            engine,
+            ENGINE
+                .replace("impl Score for Fast", "impl Alternative for Fast")
+                .replace("AsRef<Key>", "AsRef<Alternative>"),
+            "",
+            false,
+        ),
+    ] {
+        fs::write(root.join(path), text).unwrap();
+        update_file(&root, &db, path).unwrap();
+        check(scorer, keys);
+    }
+    build_graph_from(&root, &db, RustSource::Mvp).unwrap();
+    check("", false);
+}

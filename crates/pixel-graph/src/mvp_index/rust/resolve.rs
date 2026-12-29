@@ -137,6 +137,7 @@
 //! has each site decided in each; the site resolves only when every crate
 //! agrees.
 
+mod generic;
 mod imports;
 
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};

@@ -235,7 +235,9 @@ impl Index<'_> {
         }
         let mut out = Vec::new();
         for (edge, answer) in self.world.edges.iter().zip(proven) {
-            if answer.is_some() || edge.kind != EdgeKind::Call || !edge.context.starts_with("path")
+            if answer.is_some()
+                || edge.kind != EdgeKind::Call
+                || !(edge.context.starts_with("path") || edge.context.contains("generic "))
             {
                 continue;
             }
@@ -273,6 +275,11 @@ impl Index<'_> {
                 }
             };
             match ctx.form {
+                Form::Method { name, payload, .. } if payload.starts_with("generic ") => {
+                    if let Some((target, evidence)) = self.generic_input(pos, &name, &payload) {
+                        suggest(target, evidence);
+                    }
+                }
                 Form::Path(path) if path.len() == 1 => {
                     if let Some((targets, root)) = self.imported_functions(pos, &path[0], &libs) {
                         for target in targets {
