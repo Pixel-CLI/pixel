@@ -16,6 +16,7 @@ struct Pairs<'a> {
     unique: HashMap<&'a str, Option<&'a str>>,
     aliases: HashMap<&'a str, Option<&'a str>>,
     calls: HashMap<(&'a str, u32, &'a str), Option<&'a str>>,
+    fields: HashMap<(&'a str, &'a str, &'a str), Option<&'a super::super::Layer>>,
     units: HashMap<&'a str, bool>,
 }
 
@@ -78,7 +79,13 @@ impl<'a> Pairs<'a> {
                     .replace("ArcRwLock .", "read guard on ."),
             )
         };
-        if types.len() != 1 || !types.contains(owner) {
+        if types.len() != 1
+            || !(types.contains(owner)
+                || key.starts_with("returned ")
+                    && types
+                        .iter()
+                        .any(|ty| self.aliases.get(ty) == Some(&Some(owner))))
+        {
             return None;
         }
         Some((index, format!("{label} -> {owner}")))
@@ -125,7 +132,10 @@ impl Index<'_> {
             for (key, output) in &source.facts.outputs {
                 // Extraction writes a file-local UID. Qualify it exactly
                 // as Index::symbol does before joining resolved calls.
-                if (key.starts_with("callback ") || key.starts_with("returned "))
+                if (key.starts_with("callback ")
+                    || key.starts_with("returned ")
+                    || key.starts_with("passed ")
+                    || key.starts_with("nested "))
                     && let Some((shape, uid)) = key.rsplit_once(' ')
                 {
                     pairs.record(
@@ -177,6 +187,11 @@ impl Index<'_> {
                         .or_insert(unit);
 
                     for (field, ty) in fields {
+                        pairs
+                            .fields
+                            .entry((source.path, &item.name, field))
+                            .and_modify(|v| *v = None)
+                            .or_insert_with(|| ty.layers.first().filter(|ty| !ty.dynamic));
                         if let Some(layer) = ty.layers.first()
                             && !layer.dynamic
                             && let Some(t) = layer.path.last()
@@ -437,6 +452,106 @@ impl Index<'_> {
         .then(|| (target, format!("{written}() -> Result<Option<{owner}>>")))
     }
 
+    fn passed(
+        &self,
+        pairs: &Pairs<'_>,
+        src: &str,
+        key: &str,
+        name: &str,
+    ) -> Option<(usize, String)> {
+        use super::{Ns, Pos, Res};
+        let mut words = key.split_whitespace();
+        let line = words.next()?.parse().ok()?;
+        let fun = words.next()?;
+        let slot = words.next()?;
+        let uid = (*pairs.calls.get(&(src, line, fun))?)?;
+        let types = pairs.outputs.get(&format!("passed {slot} {uid}"))?;
+        if types.len() != 1 {
+            return None;
+        }
+        let path: Vec<_> = types
+            .iter()
+            .next()?
+            .split("::")
+            .map(str::to_owned)
+            .collect();
+        let owner = path.last()?.as_str();
+        let target = (*pairs.methods.get(&(owner, name))?)?;
+        // Check a qualified parameter in the callee's module. A
+        // different library may export a type with the same leaf.
+        let file = *self
+            .by_path
+            .get(self.world.symbols[*self.symbols.get(uid)?].file.as_str())?;
+        let pos = Pos {
+            file,
+            scope: 0,
+            module: self.sole_instance(file, 0)?,
+        };
+        let Res::Found(Def::Item(f, i)) = self.path(pos, &path, Ns::Type, 0) else {
+            return None;
+        };
+        (self.is_type((f, i))
+            && self.files[f].facts.items[i as usize].name == owner
+            && self.files[f].path == self.world.symbols[target].file)
+            .then(|| (target, format!("argument to {fun} -> {owner}")))
+    }
+
+    // A field name alone is ambiguous. Read its declaration in the
+    // caller's struct and follow at most one concrete type alias.
+    fn member_hint(
+        &self,
+        pairs: &Pairs<'_>,
+        src: &str,
+        name: &str,
+        key: &str,
+    ) -> Option<(usize, String)> {
+        let symbol = &self.world.symbols[*self.symbols.get(src)?];
+        // A trait implementation spells its owner as <Type as Trait>.
+        let (qualified, _) = symbol.name.rsplit_once("::")?;
+        let owner = qualified
+            .strip_prefix('<')
+            .and_then(|q| q.split_once(" as "))
+            .map_or(qualified, |(ty, _)| ty);
+        let field = |key: &str| *pairs.fields.get(&(symbol.file.as_str(), owner, key))?;
+        let (ty, label) = if let Some(key) = key.strip_prefix("member ") {
+            let layer = field(key)?;
+            if layer.path.last()? != "Option" {
+                return None;
+            }
+            let [arg] = layer.args.as_slice() else {
+                return None;
+            };
+            let ty = arg.split('<').next()?.rsplit("::").next()?;
+            if let Some(old) = pairs.component(src, &format!("Option .{key}"), name)
+                && pairs.methods.get(&(ty, name)) == Some(&Some(old.0))
+            {
+                return Some(old);
+            }
+            if arg.contains("::") {
+                return None;
+            }
+            (ty, format!("{owner}.{key}"))
+        } else {
+            let key = key.strip_prefix("mapped ")?;
+            let (key, fun) = key.split_once(' ')?;
+            let [inner] = field(key)?.path.as_slice() else {
+                return None;
+            };
+            let method = (*pairs.methods.get(&(inner, fun))?)?;
+            let uid = &self.world.symbols[method].uid;
+            let types = pairs.outputs.get(&format!("nested {uid}"))?;
+            if types.len() != 1 {
+                return None;
+            }
+            (*types.iter().next()?, format!("{owner}.{key}.{fun}()"))
+        };
+        let ty = pairs.aliases.get(ty).copied().flatten().unwrap_or(ty);
+        let target = (*pairs.methods.get(&(ty, name))?)?;
+        // The field's declared type alone cannot prove which trait is in scope.
+        (!self.world.symbols[target].name.starts_with('<'))
+            .then(|| (target, format!("{label} -> {ty}")))
+    }
+
     pub(in crate::mvp_index::rust) fn pair_hints(
         &self,
         proven: &[Option<usize>],
@@ -472,12 +587,17 @@ impl Index<'_> {
                     producer,
                     payload,
                     local,
+                    chain,
                     ..
                 } = ctx.form
                 else {
                     return None;
                 };
-                if (producer.is_empty() && payload.is_empty()) || cfg::is_false(&ctx.cfg) {
+                if (producer.is_empty()
+                    && payload.is_empty()
+                    && !local.as_ref().is_some_and(|l| l.passed.is_some()))
+                    || cfg::is_false(&ctx.cfg)
+                {
                     return None;
                 }
                 let (index, label) = pairs
@@ -486,7 +606,7 @@ impl Index<'_> {
                         if !producer.starts_with('.') && producer.contains('(') {
                             self.imported_result(
                                 &edge.src,
-                                local?.scope,
+                                local.as_ref()?.scope,
                                 &producer,
                                 (*pairs.unique.get(name.as_str())?)?,
                             )?;
@@ -494,7 +614,14 @@ impl Index<'_> {
                         Some(dest)
                     })
                     .or_else(|| pairs.component(&edge.src, &payload, &name))
-                    .or_else(|| self.projected(&pairs, &edge.src, &payload, &name))?;
+                    .or_else(|| self.projected(&pairs, &edge.src, &payload, &name))
+                    .or_else(|| {
+                        if chain.is_some() {
+                            return None;
+                        }
+                        self.passed(&pairs, &edge.src, local.as_ref()?.passed.as_deref()?, &name)
+                    })
+                    .or_else(|| self.member_hint(&pairs, &edge.src, &name, &payload))?;
                 let dst = &self.world.symbols[index].uid;
                 if known.contains(&(&edge.src, edge.line, dst)) {
                     return None;

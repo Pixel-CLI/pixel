@@ -145,6 +145,44 @@ fn annotated(w: &Walker, ty: Node, kind: &str) -> Option<String> {
     (!layer.dynamic && owner != "Self").then(|| format!("typed {kind} {owner}"))
 }
 
+// Result<Option<T>, E>::map followed by Option::map. Each closure
+// must pass its own parameter directly to the next projection.
+fn mapped(w: &Walker, inner: Node, name: &str) -> Option<String> {
+    fn source<'a>(w: &Walker, c: Node<'a>) -> Option<(Node<'a>, Node<'a>)> {
+        let [param]: [Node; 1] = slots(c.child_by_field_name("parameters")?)?
+            .try_into()
+            .ok()?;
+        let args = c.parent()?;
+        let f = args.parent()?.child_by_field_name("function")?;
+        (param.kind() == "identifier"
+            && args.named_child_count() == 1
+            && text(w.src, f.child_by_field_name("field")?) == "map")
+            .then_some((param, f.child_by_field_name("value")?))
+    }
+    let (param, receiver) = source(w, inner)?;
+    if text(w.src, param) != name || receiver.kind() != "identifier" {
+        return None;
+    }
+    let outer = inner.parent()?.parent()?.parent()?;
+    if outer.kind() != "closure_expression" {
+        return None;
+    }
+    let (first, call) = source(w, outer)?;
+    if text(w.src, first) != text(w.src, receiver) {
+        return None;
+    }
+    let method = call.child_by_field_name("function")?;
+    let field = method.child_by_field_name("value")?;
+    if field.child_by_field_name("value")?.kind() != "self" {
+        return None;
+    }
+    Some(format!(
+        "mapped {} {}",
+        text(w.src, field.child_by_field_name("field")?),
+        text(w.src, method.child_by_field_name("field")?)
+    ))
+}
+
 enum Source<'a> {
     Expr(Node<'a>),
     Witness(String),
@@ -158,7 +196,28 @@ fn binding<'a>(w: &Walker, value: Node<'a>, container: &mut &'static str) -> Opt
             if let Some(key) = callback(w, b, &name) {
                 return Some(Source::Witness(key));
             }
+            if let Some(key) = mapped(w, b, &name) {
+                return Some(Source::Witness(key));
+            }
             let (base, kind) = closure(w.src, b, &name)?;
+            if kind == "Option"
+                && let Some(function) = base.child_by_field_name("function")
+                && function
+                    .child_by_field_name("field")
+                    .is_some_and(|f| text(w.src, f) == "and_then")
+                && let [closure] = slots(base.child_by_field_name("arguments")?)?.as_slice()
+                && closure.kind() == "closure_expression"
+                && let Some(callee) = closure
+                    .child_by_field_name("body")?
+                    .child_by_field_name("function")
+                && callee.kind() == "scoped_identifier"
+            {
+                return Some(Source::Witness(format!(
+                    "returned {} {} Option",
+                    types::line(callee.child_by_field_name("name")?),
+                    types::squash(w.src, callee)
+                )));
+            }
             *container = kind;
             return Some(Source::Expr(base));
         }
@@ -272,6 +331,63 @@ fn slots(node: Node) -> Option<Vec<Node>> {
     (!list.iter().any(|n| n.kind() == "attribute_item")).then_some(list)
 }
 
+// Do not take evidence from another branch. Scan a bounded prefix
+// of the direct statements following the receiver's declaration.
+pub(super) fn passed(w: &Walker, binding: Node, value: Node) -> Option<String> {
+    const MAX_STATEMENTS: usize = 24;
+    let name = text(w.src, value);
+    let mut statement = binding;
+    for _ in 0..MAX_STATEMENTS {
+        statement = statement.next_named_sibling()?;
+        if statement.end_byte() > value.start_byte() {
+            break;
+        }
+        let mut call = match statement.kind() {
+            "let_declaration" => statement.child_by_field_name("value")?,
+            "expression_statement" => statement.named_child(0)?,
+            _ => continue,
+        };
+        if !super::super::extract::attribute_items(statement).is_empty() {
+            continue;
+        }
+        if call.kind() == "try_expression" {
+            call = call.named_child(0)?;
+        }
+        if let Some(f) = call
+            .child_by_field_name("function")
+            .filter(|n| n.kind() == "field_expression")
+        {
+            call = f.child_by_field_name("value")?;
+        }
+        let Some(f) = call
+            .child_by_field_name("function")
+            .filter(|n| matches!(n.kind(), "identifier" | "scoped_identifier"))
+        else {
+            continue;
+        };
+        let args = slots(call.child_by_field_name("arguments")?)?;
+        let mut positions = args.iter().enumerate().filter(|(_, a)| {
+            let inner = if a.kind() == "reference_expression" {
+                a.child_by_field_name("value")
+            } else {
+                Some(**a)
+            };
+            inner.is_some_and(|v| v.kind() == "identifier" && text(w.src, v) == name)
+        });
+        if let Some((i, _)) = positions.next()
+            && positions.next().is_none()
+        {
+            let line = types::line(f.child_by_field_name("name").unwrap_or(f));
+            return Some(format!(
+                "{line} {} {i}/{}",
+                types::squash(w.src, f),
+                args.len()
+            ));
+        }
+    }
+    None
+}
+
 fn callback(w: &Walker, node: Node, name: &str) -> Option<String> {
     let args = node.parent()?;
     if args.kind() != "arguments" {
@@ -314,6 +430,23 @@ pub(in crate::mvp_index::rust) fn callbacks(
         all => all,
     };
     for (position, param) in params.iter().enumerate() {
+        if node.parent().is_some_and(|p| p.kind() == "source_file")
+            && let Some(ty) = param.child_by_field_name("type")
+            && ty.kind() == "reference_type"
+            && let Some(inner) = ty.child_by_field_name("type")
+            && let Some(layer) = types::outer_layer(src, inner, &generics_at(src, inner))
+            && !layer.dynamic
+            && layer.args.is_empty()
+            && layer
+                .path
+                .last()
+                .is_some_and(|o| o.starts_with(char::is_uppercase) && o != "Self")
+        {
+            outputs.push((
+                format!("passed {position}/{} {uid}", params.len()),
+                layer.path.join("::"),
+            ));
+        }
         if let Some((arity, owner)) = callback_type(src, *param) {
             outputs.push((
                 format!("callback {position}/{}/{arity} {uid}", params.len()),
@@ -387,6 +520,12 @@ pub(in crate::mvp_index::rust) fn witness(w: &Walker, mut v: Node) -> Option<Str
                 v.named_child(0)?
             }
             "field_expression" if !container.is_empty() => {
+                if container == "Option" && v.child_by_field_name("value")?.kind() == "self" {
+                    return Some(format!(
+                        "member {}",
+                        text(w.src, v.child_by_field_name("field")?)
+                    ));
+                }
                 return Some(format!(
                     "{container} .{}",
                     text(w.src, v.child_by_field_name("field")?)
@@ -472,6 +611,9 @@ pub(in crate::mvp_index::rust) fn witness(w: &Walker, mut v: Node) -> Option<Str
                         return Some(format!("returned {line} self.{name} Err"));
                     }
                     ("map_err", "ResultOption") => {}
+                    ("take", "Option")
+                        if base.kind() == "field_expression"
+                            && base.child_by_field_name("value")?.kind() == "self" => {}
                     ("read", "unwrap") if base.kind() == "field_expression" => {
                         container = "ArcRwLock"
                     }
