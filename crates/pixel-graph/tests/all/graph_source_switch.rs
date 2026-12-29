@@ -6123,3 +6123,155 @@ fn wrong() { use other::launch; launch(); }
     build_graph_from(&root, &db, RustSource::Mvp).unwrap();
     check(false, false, false);
 }
+
+#[test]
+fn rust_supplied_callbacks_need_the_right_slot_and_live_sibling_modules() {
+    const PARENT: &str = "pub mod task; pub mod hook;";
+    const TASK: &str = "fn start() { run(|| (), super::hook::check); }
+fn run<F: Fn()>(n: fn(), action: F) { (move || { action(); })(); }
+fn shadow<F: Fn()>(action: F) { let action = || (); action(); }
+fn other() { shadow(super::hook::check); }
+fn changed<F: Fn()>(mut action: F) { action(); }
+fn more() { changed(super::hook::check); }
+";
+    // Only names carried by a graph symbol have individual unresolved rows.
+    // The local parameter must win even when a sibling also defines action.
+    const HOOK: &str = "pub(super) fn check() {} fn action() {}";
+    let (_dir, root, db) = built(RustSource::Mvp);
+    let parent = "src/jobs.rs";
+    let caller = "src/jobs/task.rs";
+    let target = "src/jobs/hook.rs";
+    fs::create_dir_all(root.join("src/jobs")).unwrap();
+    for (path, body) in [
+        ("src/lib.rs", "mod jobs;"),
+        (parent, PARENT),
+        (caller, TASK),
+        (target, HOOK),
+    ] {
+        fs::write(root.join(path), body).unwrap();
+    }
+    crate::mvp_adapter::git(&root, &["add", "src"]);
+    build_graph_from(&root, &db, RustSource::Mvp).unwrap();
+    let check = |present: bool| {
+        let store = GraphStore::open(&db).unwrap();
+        let symbol = store
+            .symbol_by_id(id(&store, target, "check"))
+            .unwrap()
+            .unwrap();
+        let hits =
+            pixel_graph::mvp_adapter::rust_via::indirect_callers(&root, &store, &symbol).unwrap();
+        assert_eq!(hits.len(), usize::from(present));
+        for (edge, label) in hits {
+            assert_eq!(
+                (edge.src_id, edge.site_line),
+                (id(&store, caller, "run"), 2)
+            );
+            assert_eq!((edge.tier, edge.site_byte), (Tier::Probable, None));
+            assert!(label.contains("run(action)"));
+        }
+        let plan = pixel_graph::rename::plan(&store, &root, &symbol, "review").unwrap();
+        if let Some(edits) = plan.files.get(caller) {
+            let input = fs::read_to_string(root.join(caller)).unwrap();
+            assert!(
+                edits
+                    .iter()
+                    .all(|edit| &input[edit.start_byte..edit.end_byte] == "check")
+            );
+        }
+        assert!(
+            store
+                .edges_to(symbol.id, Some(EdgeKind::Calls))
+                .unwrap()
+                .is_empty()
+        );
+    };
+    check(true);
+    for (path, body, expected) in [
+        (
+            caller,
+            TASK.replace("|| (), super::hook::check", "super::hook::check, || ()"),
+            false,
+        ),
+        (caller, TASK.to_owned(), true),
+        (
+            parent,
+            "mod task; #[path = \"other.rs\"] /* selected */ mod hook;".to_owned(),
+            false,
+        ),
+        (parent, PARENT.to_owned(), true),
+        (target, "fn check() {}".to_owned(), false),
+    ] {
+        fs::write(root.join(path), body).unwrap();
+        check(false);
+        update_file(&root, &db, path).unwrap();
+        check(expected);
+    }
+    build_graph_from(&root, &db, RustSource::Mvp).unwrap();
+    check(false);
+}
+
+#[test]
+fn rust_supplied_trait_result_requires_a_success_path_in_the_same_implementation() {
+    const LIB: &str = "mod sources;
+pub trait Read { fn find(&self)->Result<u8, ()>; fn load(&self); }
+fn run(r:&dyn Read) {
+    match r.find() {
+        Ok(v) => { r.load(); }
+        Err(_) => r.load(),
+    }
+}";
+    const SOURCES: &str = "use super::Read;
+struct Data;
+impl Read for Data {
+    fn find(&self)->Result<u8, ()> { match true { true => Ok(1), false => Err(()) } }
+    fn load(&self) {}
+}
+struct Empty;
+impl Read for Empty {
+    fn find(&self)->Result<u8, ()> { let ignored = || Ok::<u8,()>(1); Err(()) }
+    fn load(&self) {}
+}";
+    let (_dir, root, db) = built(RustSource::Mvp);
+    let lib = "src/lib.rs";
+    let types = "src/sources.rs";
+    fs::write(root.join(lib), LIB).unwrap();
+    fs::write(root.join(types), SOURCES).unwrap();
+    crate::mvp_adapter::git(&root, &["add", "src"]);
+    build_graph_from(&root, &db, RustSource::Mvp).unwrap();
+    let check = |ok: bool| {
+        let store = GraphStore::open(&db).unwrap();
+        for name in ["Data::load", "Empty::load"] {
+            let target = store
+                .symbol_by_id(id(&store, types, name))
+                .unwrap()
+                .unwrap();
+            let hits = pixel_graph::mvp_adapter::rust_via::indirect_callers(&root, &store, &target)
+                .unwrap();
+            assert_eq!(hits.len(), usize::from(ok && name == "Data::load"));
+            for (edge, label) in hits {
+                assert_eq!((edge.src_id, edge.site_line), (id(&store, lib, "run"), 5));
+                assert_eq!((edge.tier, edge.site_byte), (Tier::Probable, None));
+                assert!(label.contains("Read::load"));
+            }
+            let plan = pixel_graph::rename::plan(&store, &root, &target, "fetch").unwrap();
+            assert!(!plan.files.contains_key(lib));
+        }
+    };
+    check(true);
+    fs::write(root.join(types), SOURCES.replace("Ok(1)", "Err(())")).unwrap();
+    update_file(&root, &db, types).unwrap();
+    check(false);
+    fs::write(root.join(types), SOURCES).unwrap();
+    update_file(&root, &db, types).unwrap();
+    check(true);
+    fs::write(
+        root.join(lib),
+        LIB.replace("Ok(v) =>", "Ok(v) if v > 1 =>")
+            .replace("Err(_) =>", "_ =>"),
+    )
+    .unwrap();
+    update_file(&root, &db, lib).unwrap();
+    check(false);
+    build_graph_from(&root, &db, RustSource::Mvp).unwrap();
+    check(false);
+}

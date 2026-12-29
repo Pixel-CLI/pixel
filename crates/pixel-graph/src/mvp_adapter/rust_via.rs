@@ -6,7 +6,7 @@
 //! invocation may supply something else, so report only probable callers.
 //! The evidence belongs to who-calls alone, never to the rename graph.
 
-use crate::mvp_index::rust::{PARSE_BUDGET, callback_name_visible, parse_within};
+use crate::mvp_index::rust::{PARSE_BUDGET, attribute_items, callback_name_visible, parse_within};
 use crate::store::{EdgeKind, EdgeRow, GraphStore, StoreError, SymbolKind, SymbolRow, Tier};
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use std::collections::{BTreeMap, VecDeque};
@@ -268,7 +268,8 @@ fn add_index_hints(
 }
 
 /// Follow a supplied callback through a direct call and at most one
-/// forwarding call between free functions in the same file.
+/// forwarding call between free functions in the same file. The supplied
+/// function may live in a sibling module named by a super path.
 pub fn via_callback(
     root: &Path,
     store: &GraphStore,
@@ -277,16 +278,55 @@ pub fn via_callback(
     if target.kind != SymbolKind::Function || !super::rust_is_walled(store)? {
         return Ok(vec![]);
     }
-    let refs = store.edges_to(target.id, Some(EdgeKind::References))?;
-    if refs.is_empty() {
-        return Ok(vec![]);
-    }
     let Some(file) = store
         .file_by_id(target.file_id)?
         .filter(|f| f.lang == "rust")
     else {
         return Ok(vec![]);
     };
+    // A stripped workspace may retain the qualified reference but have
+    // no crate root. Keep the written path and validate both mod items.
+    let path = Path::new(&file.path);
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default();
+    let mut origins = HashSet::default();
+    let refs = store.edges_to(target.id, Some(EdgeKind::References))?;
+    if !refs.is_empty() {
+        let mut files = store.conn().prepare_cached(
+            "SELECT DISTINCT s.file_id FROM edges e JOIN symbols s ON s.id=e.src_id
+             WHERE e.dst_id=?1 AND e.kind='references'",
+        )?;
+        for id in files.query_map([target.id], |r| r.get::<_, i64>(0))? {
+            origins.insert(id?);
+        }
+    }
+    let mut stmt = store.conn().prepare_cached(
+        "SELECT file_id,enclosing_symbol_id,site_line FROM unresolved_calls
+         WHERE name=?1 AND receiver=?2 AND kind='references' AND enclosing_symbol_id IS NOT NULL",
+    )?;
+    let rows = stmt.query_map(
+        rusqlite::params![target.name, format!("super::{stem}")],
+        |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, u32>(2)?,
+            ))
+        },
+    )?;
+    let mut supplied = HashSet::default();
+    for row in rows {
+        let (origin, sym, line) = row?;
+        if origin != file.id {
+            origins.insert(origin);
+            supplied.insert((sym, line));
+        }
+    }
+    if origins.is_empty() {
+        return Ok(vec![]);
+    }
     let Some(src) = super::indexed_source(root, &file) else {
         return Ok(vec![]);
     };
@@ -295,17 +335,105 @@ pub fn via_callback(
     };
     let symbols = store.symbols_in_file(file.id)?;
     let functions = free_functions(&src, tree.root_node(), &symbols);
-    if functions
+    let Some(&(_, def)) = functions
         .get(target.name.as_str())
-        .is_none_or(|(s, _)| s.id != target.id)
-    {
+        .filter(|(s, _)| s.id == target.id)
+    else {
         return Ok(vec![]);
+    };
+    let mut hits = vec![];
+    if origins.remove(&file.id) {
+        hits.extend(callback_sites(
+            store,
+            target,
+            &src,
+            &functions,
+            &refs,
+            &HashSet::default(),
+            &target.name,
+        )?);
     }
+    if origins.is_empty()
+        || !def.named_children(&mut def.walk()).any(|n| {
+            n.kind() == "visibility_modifier"
+                && matches!(token(&src, n), "pub" | "pub(super)" | "pub(crate)")
+        })
+        || !crate::mvp_index::rust::item_guards(&src, def).is_empty()
+    {
+        return Ok(hits);
+    }
+    let qualified = format!("super::{stem}::{}", target.name);
+    for origin in origins {
+        let Some(caller) = store.file_by_id(origin)? else {
+            continue;
+        };
+        if caller.lang != "rust" || !siblings(root, store, path, Path::new(&caller.path))? {
+            continue;
+        }
+        let Some(text) = super::indexed_source(root, &caller) else {
+            continue;
+        };
+        let Some(ast) = parse_within(&text, PARSE_BUDGET) else {
+            continue;
+        };
+        let items = store.symbols_in_file(origin)?;
+        let defs = free_functions(&text, ast.root_node(), &items);
+        hits.extend(callback_sites(
+            store, target, &text, &defs, &refs, &supplied, &qualified,
+        )?);
+    }
+    hits.sort_by_key(|(e, _)| (e.src_id, e.site_line));
+    Ok(hits)
+}
+
+// Rust Reference, "Module source filenames". A path attribute or a
+// conditional declaration can redirect either child to a different file.
+fn siblings(root: &Path, store: &GraphStore, a: &Path, b: &Path) -> Result<bool, StoreError> {
+    let Some(dir) = a.parent().filter(|d| Some(*d) == b.parent()) else {
+        return Ok(false);
+    };
+    let mut parent = None;
+    for p in [dir.with_extension("rs"), dir.join("mod.rs")] {
+        if let Some(f) = store.file_by_path(&p.to_string_lossy())?
+            && parent.replace(f).is_some()
+        {
+            return Ok(false);
+        }
+    }
+    let Some(src) = parent.and_then(|f| super::indexed_source(root, &f)) else {
+        return Ok(false);
+    };
+    let Some(tree) = parse_within(&src, PARSE_BUDGET) else {
+        return Ok(false);
+    };
+    let node = tree.root_node();
+    Ok([a, b].iter().all(|p| {
+        let mut cursor = node.walk();
+        let mut mods = node.named_children(&mut cursor).filter(|m| {
+            m.kind() == "mod_item"
+                && m.child_by_field_name("name")
+                    .is_some_and(|n| Some(token(&src, n)) == p.file_stem().and_then(|s| s.to_str()))
+        });
+        mods.next().is_some_and(|m| {
+            m.child_by_field_name("body").is_none() && attribute_items(m).is_empty()
+        }) && mods.next().is_none()
+    }))
+}
+
+fn callback_sites<'a>(
+    store: &GraphStore,
+    target: &SymbolRow,
+    src: &'a [u8],
+    functions: &HashMap<&'a str, (&'a SymbolRow, Node<'a>)>,
+    refs: &[EdgeRow],
+    supplied: &HashSet<(i64, u32)>,
+    initial: &str,
+) -> Result<Vec<(EdgeRow, String)>, StoreError> {
     // Breadth first so a converging route keeps the shortest explanation.
     let mut pending = VecDeque::new();
     for (sym, node) in functions.values() {
-        if refs.iter().any(|e| e.src_id == sym.id) {
-            pending.push_back((*sym, *node, target.name.as_str(), String::new(), 0));
+        if refs.iter().any(|e| e.src_id == sym.id) || supplied.iter().any(|(s, _)| *s == sym.id) {
+            pending.push_back((*sym, *node, initial, String::new(), 0));
         }
     }
     let mut seen = HashSet::default();
@@ -320,12 +448,12 @@ pub fn via_callback(
         }
         let calls = store.edges_from(sym.id, Some(EdgeKind::Calls))?;
         for (expr, name) in direct_calls(node) {
-            let callee = token(&src, name);
+            let callee = token(src, name);
             let site = line(name);
             if depth > 0
                 && callee == value
-                && callback_name_visible(&src, name, value, true)
-                && unknown.query_row(rusqlite::params![file.id, sym.id, value, site], |r| {
+                && callback_name_visible(src, name, value, true)
+                && unknown.query_row(rusqlite::params![sym.file_id, sym.id, value, site], |r| {
                     r.get::<_, bool>(0)
                 })?
             {
@@ -353,16 +481,16 @@ pub fn via_callback(
                     && e.site_line == site
                     && e.dst_id == next.id
                     && e.receiver.is_none()
-            }) || !callback_name_visible(&src, name, callee, false)
+            }) || !callback_name_visible(src, name, callee, false)
             {
                 continue;
             }
             for (arg, binding) in argument_pairs(expr, def) {
-                if token(&src, arg) != value || !callback_name_visible(&src, arg, value, depth > 0)
-                {
+                if token(src, arg) != value || !callback_name_visible(src, arg, value, depth > 0) {
                     continue;
                 }
                 if depth == 0
+                    && !supplied.contains(&(sym.id, line(arg)))
                     && !refs.iter().any(|e| {
                         e.src_id == sym.id
                             && e.site_line == line(arg)
@@ -371,7 +499,7 @@ pub fn via_callback(
                 {
                     continue;
                 }
-                let formal = token(&src, binding);
+                let formal = token(src, binding);
                 let mut path = format!("{callee}({formal})");
                 if depth > 0 {
                     path = format!("{via} -> {path}");
@@ -406,7 +534,7 @@ fn identifier(node: Node) -> Option<Node> {
     } else {
         node
     };
-    (inner.kind() == "identifier").then_some(inner)
+    matches!(inner.kind(), "identifier" | "scoped_identifier").then_some(inner)
 }
 
 fn free_functions<'a>(

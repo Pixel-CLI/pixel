@@ -1121,6 +1121,12 @@ envelope talks to the daemon socket directly.
   A matching input type, a named variant field or a shared borrow
   distinguishes these suggestions from identity conversions. They
   remain probable and supply no edit location for rename.
+  Rust rule 56 and graph extractor 109 retain an implementation as
+  a probable caller target inside the first unguarded Ok arm when
+  that same impl has an explicit Ok result for the tested operation.
+  Callback queries can follow a function supplied by a sibling module
+  through a `super` path. Both module declarations and the argument
+  position must agree. Neither suggestion changes rename locations.
   Rust rule 55 and graph extractor 108 follow explicit imports in
   unresolved calls. A local path can name both sides of a complementary
   cfg pair. A standalone file can name a public function through a
