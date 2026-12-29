@@ -12,8 +12,9 @@ use std::fs;
 use std::path::Path;
 
 use pixel_graph::GraphStore;
-use pixel_graph::build::build_graph_from;
+use pixel_graph::build::build_graph_sources;
 use pixel_graph::mvp_adapter::ruby::{RubyPlan, ruby_plan};
+use pixel_graph::mvp_adapter::ruby_switch::RubySource;
 use pixel_graph::mvp_adapter::{RustSource, refresh};
 
 /// The tree. Line numbers are the assertions'.
@@ -90,7 +91,9 @@ fn planned() -> (tempfile::TempDir, GraphStore, RubyPlan) {
     fixture(&root);
     let db = root.join(".pixel/graph.db");
     fs::create_dir_all(db.parent().unwrap()).unwrap();
-    build_graph_from(&root, &db, RustSource::V1).unwrap();
+    // Plan the merge against native rows. The default has already
+    // removed the spurious Book#title edge this test needs to inspect.
+    build_graph_sources(&root, &db, RustSource::V1, RubySource::V1).unwrap();
     let store = GraphStore::open(&db).unwrap();
     let mvp = refresh(&root, &root.join(".pixel")).unwrap();
     let plan = ruby_plan(&store, &mvp).unwrap();

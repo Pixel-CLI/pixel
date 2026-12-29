@@ -75,6 +75,8 @@ fn decisions(db: &Path) -> Vec<String> {
 fn the_hybrid_drops_the_guess_pixel_mvp_disproves_and_keeps_every_other_edge() {
     let (_dir, _root, own) = built(RubySource::V1);
     let (_dir2, _root2, merged) = built(RubySource::Hybrid);
+    let (_dir3, _root3, default) = built(RubySource::parse(None));
+    assert_eq!(decisions(&default), decisions(&merged));
     let before = edges(&own);
     let after = edges(&merged);
     let gone: Vec<&String> = before.iter().filter(|e| !after.contains(e)).collect();
@@ -186,10 +188,10 @@ fn outside_a_git_work_tree_the_switch_keeps_this_resolver_and_says_so() {
 }
 
 #[test]
-fn the_switch_reads_hybrid_as_on_and_anything_else_as_off() {
+fn the_default_uses_ruby_proofs_and_keeps_the_explicit_v1_comparison() {
     assert_eq!(RubySource::parse(Some("hybrid")), RubySource::Hybrid);
     assert_eq!(RubySource::parse(Some(" hybrid\n")), RubySource::Hybrid);
-    assert_eq!(RubySource::parse(None), RubySource::V1);
+    assert_eq!(RubySource::parse(None), RubySource::Hybrid);
     assert_eq!(RubySource::parse(Some("v1")), RubySource::V1);
     assert_eq!(RubySource::parse(Some("Hybrid")), RubySource::V1);
 }
@@ -448,4 +450,85 @@ fn a_first_rust_save_without_cargo_shares_the_hybrid_generation() {
         assert_eq!(store.meta_get(RUST_GENERATION_KEY).unwrap(), ruby);
     }
     assert_eq!(decisions(&db), decisions(&reference));
+}
+
+#[test]
+fn the_first_ruby_save_activates_the_default_without_indexing_unrelated_projects() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    crate::mvp_adapter::git(&root, &["init", "-q"]);
+    write(&root, "entry.py", "def initial(): return 1\n");
+    let db = root.join(".pixel/graph.db");
+    build_graph_sources(&root, &db, RustSource::Mvp, RubySource::parse(None)).unwrap();
+    assert!(!root.join(".pixel/.pixel-mvp").exists());
+    write(&root, "entry.py", "def initial(): return 2\n");
+    update_file(&root, &db, "entry.py").unwrap();
+    assert!(!root.join(".pixel/.pixel-mvp").exists());
+
+    let caller = "app/models/post.rb";
+    write(
+        &root,
+        caller,
+        "class Post\n  def show\n    title\n  end\nend\n",
+    );
+    update_file(&root, &db, caller).unwrap();
+    let store = GraphStore::open(&db).unwrap();
+    assert_eq!(
+        store.meta_get(RUBY_SOURCE_KEY).unwrap(),
+        Some(hybrid_source())
+    );
+    assert!(store.meta_get(RUBY_GENERATION_KEY).unwrap().is_some());
+    drop(store);
+    assert_eq!(decisions(&db), decisions(&reference(&root)));
+}
+
+#[test]
+fn the_first_ruby_save_outside_git_keeps_the_native_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let db = root.join(".pixel/graph.db");
+    write(&root, "entry.py", "def initial(): return 1\n");
+    build_graph_sources(&root, &db, RustSource::Mvp, RubySource::Hybrid).unwrap();
+    write(
+        &root,
+        "post.rb",
+        "class Post\n def run\n read\n end\n def read\n end\nend\n",
+    );
+    update_file(&root, &db, "post.rb").unwrap();
+    assert_eq!(
+        GraphStore::open(&db)
+            .unwrap()
+            .meta_get(RUBY_SOURCE_KEY)
+            .unwrap()
+            .as_deref(),
+        Some(RUBY_MVP_UNAVAILABLE)
+    );
+    assert!(!calls(&db).is_empty());
+    assert_eq!(decisions(&db), decisions(&reference(&root)));
+}
+
+#[test]
+fn changing_a_binstub_to_ruby_also_activates_the_first_merge() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    crate::mvp_adapter::git(&root, &["init", "-q"]);
+    let db = root.join(".pixel/graph.db");
+    let script = "bin/launch";
+    write(&root, script, "#!/bin/sh\necho ok\n");
+    build_graph_sources(&root, &db, RustSource::Mvp, RubySource::parse(None)).unwrap();
+    assert!(!root.join(".pixel/.pixel-mvp").exists());
+    write(
+        &root,
+        script,
+        "#!/usr/bin/env ruby\ndef launch\n  puts 'ok'\nend\nlaunch\n",
+    );
+    update_file(&root, &db, script).unwrap();
+    assert_eq!(
+        GraphStore::open(&db)
+            .unwrap()
+            .meta_get(RUBY_SOURCE_KEY)
+            .unwrap(),
+        Some(hybrid_source())
+    );
+    assert_eq!(decisions(&db), decisions(&reference(&root)));
 }

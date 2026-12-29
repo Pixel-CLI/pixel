@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: MIT
 
 //! The Ruby source switch, `PIXEL_GRAPH_SOURCE_RUBY` ([`RubySource`]):
-//! `hybrid` writes the merge of [`super::ruby`] into the graph, anything
-//! else leaves this graph's own Ruby rows, byte for byte.
+//! an unset value or `hybrid` applies [`super::ruby`] to the graph.
+//! Other values preserve the native Ruby rows byte for byte.
 //!
 //! The merge is written over this graph's own rows, and an incremental
 //! update needs those rows back: a site pixel-mvp resolved at the last
@@ -54,6 +54,9 @@ pub const RUBY_GENERATION_KEY: &str = "ruby_hybrid_generation";
 /// is on; the next full build tries again.
 pub const RUBY_MVP_UNAVAILABLE: &str = "ruby=v1, pixel-mvp unavailable";
 
+/// A graph without Ruby sources can defer indexing until its first Ruby save.
+pub(crate) const RUBY_PENDING: &str = "ruby=waiting for source";
+
 /// Where a graph takes its Ruby edges from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RubySource {
@@ -70,11 +73,11 @@ impl RubySource {
         Self::parse(std::env::var(RUBY_SOURCE_ENV).ok().as_deref())
     }
 
-    /// `hybrid` is [`RubySource::Hybrid`]; anything else, or nothing, is
+    /// The default and `hybrid` select [`RubySource::Hybrid`]. Other values select
     /// [`RubySource::V1`].
     pub fn parse(value: Option<&str>) -> Self {
         match value.map(str::trim) {
-            Some("hybrid") => RubySource::Hybrid,
+            None | Some("hybrid") => RubySource::Hybrid,
             _ => RubySource::V1,
         }
     }
@@ -100,7 +103,8 @@ pub fn source_is_current(stored: Option<&str>, wanted: RubySource) -> bool {
     match wanted {
         RubySource::V1 => stored.is_none(),
         RubySource::Hybrid => {
-            stored == Some(RUBY_MVP_UNAVAILABLE) || stored.is_some_and(|s| s == hybrid_source())
+            matches!(stored, Some(RUBY_MVP_UNAVAILABLE | RUBY_PENDING))
+                || stored.is_some_and(|s| s == hybrid_source())
         }
     }
 }

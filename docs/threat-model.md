@@ -242,10 +242,11 @@ checks the device and inode of `history.db` before every facts or status
 request: the store, and the trust verdict that came with it, are reused only
 on that same file. A db written by a checkout, another process or a relinked
 `.pixel/` is another file, so it is opened again, `sidecar::check` included.
-With the Rust source switch on (the default unless
-`PIXEL_GRAPH_SOURCE_RUST=v1`) and a `Cargo.toml` at the root, or with
-`PIXEL_GRAPH_SOURCE_RUBY=hybrid`, the
-vendored pixel-mvp store keeps its own index in `.pixel/.pixel-mvp/`:
+At the root of a Git worktree, Rust sources with a root `Cargo.toml`
+or Ruby sources enable a persistent index by default. Setting the corresponding
+`PIXEL_GRAPH_SOURCE_RUST` or `PIXEL_GRAPH_SOURCE_RUBY` to `v1` disables it
+for that language. The vendored store keeps this index in `.pixel/.pixel-mvp/`.
+
 `pixel_graph::mvp_adapter::refresh` runs `sidecar::check` before reading
 it, the store refuses a `.pixel-mvp` that is a link or not a directory,
 treats a link, directory or special file at `graph.db` or its journals as
