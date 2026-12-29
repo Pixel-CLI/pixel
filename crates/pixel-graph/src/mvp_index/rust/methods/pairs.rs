@@ -33,6 +33,11 @@ impl<'a> Pairs<'a> {
         self.outputs.entry(key).or_default().insert(owner);
     }
 
+    fn single(&self, key: &str) -> Option<&'a str> {
+        let types = self.outputs.get(key)?;
+        (types.len() == 1).then(|| types.iter().next().copied())?
+    }
+
     fn component(&self, src: &str, key: &str, name: &str) -> Option<(usize, String)> {
         if let Some(field) = key.strip_prefix("clone .") {
             let types = self.outputs.get(&format!(".{field}"))?;
@@ -135,9 +140,12 @@ impl Index<'_> {
             for (key, output) in &source.facts.outputs {
                 // Extraction writes a file-local UID. Qualify it exactly
                 // as Index::symbol does before joining resolved calls.
-                if (key.starts_with("callback ")
+                if key.starts_with("guard ") || key.starts_with("iterator ") {
+                    pairs.record(format!("{} {key}", source.path), output);
+                } else if (key.starts_with("callback ")
                     || key.starts_with("returned ")
                     || key.starts_with("passed ")
+                    || key.starts_with("chain-result ")
                     || key.starts_with("nested "))
                     && let Some((shape, uid)) = key.rsplit_once(' ')
                 {
@@ -257,6 +265,12 @@ impl Index<'_> {
                 let Some(idx) = self.symbol(Def::Assoc(file, i as u32)) else {
                     continue;
                 };
+                if let Some(layer) = returns.as_ref().filter(|ty| !ty.dynamic)
+                    && let [seq] = layer.path.as_slice()
+                    && let Some(item) = pairs.single(&format!("{} iterator {seq}", source.path))
+                {
+                    pairs.record(format!("predicate {owner} {}", a.name), item);
+                }
                 pairs
                     .methods
                     .entry((owner, &a.name))
@@ -388,6 +402,27 @@ impl Index<'_> {
         }
         let owner = (*pairs.unique.get(name)?)?;
         let target = (*pairs.methods.get(&(owner, name))?)?;
+        if shape == "boxed" {
+            let Res::Found(Def::Item(f, i)) = self.path(pos, &path, Ns::Type, 0) else {
+                return None;
+            };
+            let source = &self.files[f];
+            let item = &source.facts.items[i as usize];
+            if !matches!(item.kind, ItemKind::Enum { .. }) {
+                return None;
+            }
+            let variant = words.next()?;
+            let key = format!("boxed {} {variant}", item.uid);
+            let mut types = source.facts.outputs.iter().filter(|(k, _)| k == &key);
+            let inner = types.next()?.1.as_str();
+            let ty = pairs.aliases.get(inner).copied().flatten().unwrap_or(inner);
+            return (types.next().is_none() && ty == owner).then(|| {
+                (
+                    target,
+                    format!("{written}::{variant}(Box<{inner}>) -> {owner}"),
+                )
+            });
+        }
         if shape == "clone" {
             let Res::Found(Def::Item(f, i)) = self.path(pos, &path, Ns::Type, 0) else {
                 return None;
@@ -555,6 +590,75 @@ impl Index<'_> {
             .then(|| (target, format!("{label} -> {ty}")))
     }
 
+    // An ambiguous accessor spelling is useful only once the type
+    // of each intermediate value is known. A global method name on
+    // its own never supplies a receiver.
+    fn declared_projection(
+        &self,
+        pairs: &Pairs<'_>,
+        src: &str,
+        name: &str,
+        key: &str,
+        receiver: &super::super::Receiver,
+        cfg: &[String],
+    ) -> Option<(usize, String)> {
+        let result = (*pairs.unique.get(name)?)?;
+        let target = (*pairs.methods.get(&(result, name))?)?;
+        let caller = &self.world.symbols[*self.symbols.get(src)?];
+        let path = &caller.file;
+        let method = |ty: &str, fun: &str| {
+            let id = (*pairs.methods.get(&(ty, fun))?)?;
+            let symbol = &self.world.symbols[id];
+            if symbol.name.starts_with('<') {
+                return None;
+            }
+            let ret = pairs.single(&format!("chain-result {}", symbol.uid))?;
+            Some((symbol, ret))
+        };
+        let (ty, label) = if let Some(key) = key.strip_prefix("iterator ") {
+            let (owner, producer) = key.split_once(' ')?;
+            let id = (*pairs.methods.get(&(owner, producer))?)?;
+            if self.world.symbols[id].name.starts_with('<') {
+                return None;
+            }
+            (
+                pairs.single(&format!("predicate {key}"))?,
+                format!("{owner}::{producer}() item"),
+            )
+        } else {
+            let (owner, _) = caller.name.rsplit_once("::")?;
+            if let Some(key) = key.strip_prefix("through ") {
+                let mut words = key.split_whitespace();
+                let accessor = words.next()?;
+                let member = words.next()?;
+                let fun = words.next()?;
+                let (getter, view) = method(owner, accessor)?;
+                if getter.file != *path {
+                    return None;
+                }
+                let field = (*pairs.fields.get(&(path, view, member))?)?;
+                let [inner] = field.path.as_slice() else {
+                    return None;
+                };
+                let (_, ret) = method(inner, fun)?;
+                (ret, format!("{view}.{member}.{fun}()"))
+            } else {
+                let super::super::Receiver::SelfField(fields) = receiver else {
+                    return None;
+                };
+                let ([field], [guard]) = (fields.as_slice(), cfg) else {
+                    return None;
+                };
+                let key = format!("{path} guard {owner}.{field} {guard}");
+                (
+                    pairs.single(&key)?,
+                    format!("{owner}.{field} under cfg({guard})"),
+                )
+            }
+        };
+        (ty == result).then(|| (target, format!("{label} -> {result}")))
+    }
+
     pub(in crate::mvp_index::rust) fn pair_hints(
         &self,
         proven: &[Option<usize>],
@@ -590,6 +694,7 @@ impl Index<'_> {
                     producer,
                     payload,
                     local,
+                    receiver,
                     chain,
                     ..
                 } = ctx.form
@@ -598,6 +703,7 @@ impl Index<'_> {
                 };
                 if (producer.is_empty()
                     && payload.is_empty()
+                    && ctx.cfg.is_empty()
                     && !local.as_ref().is_some_and(|l| l.passed.is_some()))
                     || cfg::is_false(&ctx.cfg)
                 {
@@ -624,7 +730,12 @@ impl Index<'_> {
                         }
                         self.passed(&pairs, &edge.src, local.as_ref()?.passed.as_deref()?, &name)
                     })
-                    .or_else(|| self.member_hint(&pairs, &edge.src, &name, &payload))?;
+                    .or_else(|| self.member_hint(&pairs, &edge.src, &name, &payload))
+                    .or_else(|| {
+                        self.declared_projection(
+                            &pairs, &edge.src, &name, &payload, &receiver, &ctx.cfg,
+                        )
+                    })?;
                 let dst = &self.world.symbols[index].uid;
                 if known.contains(&(&edge.src, edge.line, dst)) {
                     return None;

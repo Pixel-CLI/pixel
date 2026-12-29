@@ -5901,3 +5901,118 @@ fn run(queue: &Queue) -> Option<()> {
     build_graph_from(&root, &db, RustSource::Mvp).unwrap();
     check(&[]);
 }
+
+#[test]
+fn rust_projected_callers_need_the_declared_intermediate_types() {
+    const LIB: &str = "mod api;
+use api::{Task, Queue, Route, route, Other};
+struct View { queue: Queue, #[cfg(test)] pending: Task, #[cfg(not(test))] pending: Other }
+struct Panel;
+impl Panel {
+    fn view(&self) -> &View { todo!() }
+    fn show(&self) { self.view().queue.current().run_pending(); }
+}
+impl View {
+    #[cfg(test)]
+    fn check(&self) { self.pending.run_pending(); }
+    #[cfg(not(test))]
+    fn skip(&self) { self.pending.run_pending(); }
+}
+fn run(queue: &Queue) {
+    queue.jobs().take_while(|job| job.run_pending());
+    queue.jobs().map(convert).take_while(|job| job.run_pending());
+    let Route::Ready(msg) = route() else { return };
+    let msg = *msg;
+    msg.run_pending();
+    let msg = other();
+    msg.run_pending();
+    let Route::Later(mail) = route() else { return };
+    let mail = *mail;
+    mail.run_pending();
+}
+";
+    const API: &str = "pub struct Task;
+pub struct Other;
+pub struct Queue;
+pub struct Jobs;
+impl Queue {
+    pub fn current(&self) -> &Task { todo!() }
+    pub fn jobs(&self) -> Jobs { todo!() }
+}
+impl Iterator for Jobs {
+    type Item = Task;
+    fn next(&mut self) -> Option<Self::Item> { todo!() }
+}
+impl Task { pub fn run_pending(&self) -> bool { true } }
+impl Other { pub fn current(&self) -> &Other { self } }
+pub type Message = Task;
+pub enum Route { Ready(Box<Message>), Later(Box<Other>) }
+pub fn route() -> Route { todo!() }
+";
+    let (_dir, root, db) = built(RustSource::Mvp);
+    let lib = "src/lib.rs";
+    let api = "src/api.rs";
+    fs::write(root.join(lib), LIB).unwrap();
+    fs::write(root.join(api), API).unwrap();
+    crate::mvp_adapter::git(&root, &["add", "src"]);
+    build_graph_from(&root, &db, RustSource::Mvp).unwrap();
+    let check = |expected: &[u32]| {
+        let store = GraphStore::open(&db).unwrap();
+        let target = store
+            .symbol_by_id(id(&store, api, "Task::run_pending"))
+            .unwrap()
+            .unwrap();
+        let mut lines = vec![];
+        for (edge, label) in
+            pixel_graph::mvp_adapter::rust_via::indirect_callers(&root, &store, &target).unwrap()
+        {
+            assert_eq!((edge.tier, edge.site_byte), (Tier::Probable, None));
+            let (caller, evidence) = match edge.site_line {
+                7 => ("Panel::show", "View.queue.current() -> Task"),
+                11 => ("View::check", "View.pending under cfg(test) -> Task"),
+                16 => ("run", "Queue::jobs() item -> Task"),
+                20 => ("run", "Route::Ready(Box<Message>) -> Task"),
+                other => panic!("unexpected caller at {other}"),
+            };
+            assert_eq!(edge.src_id, id(&store, lib, caller));
+            assert!(label.ends_with(evidence), "{label}");
+            lines.push(edge.site_line);
+        }
+        lines.sort_unstable();
+        assert_eq!(lines, expected);
+        assert!(
+            store
+                .edges_to(target.id, Some(EdgeKind::Calls))
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            !pixel_graph::rename::plan(&store, &root, &target, "resume")
+                .unwrap()
+                .files
+                .contains_key(lib)
+        );
+    };
+    check(&[7, 11, 16, 20]);
+    // The method is still unique after these three result types change.
+    let other = API
+        .replace("-> &Task", "-> &Other")
+        .replace("Item = Task", "Item = Other")
+        .replace("Message = Task", "Message = Other");
+    fs::write(root.join(api), other).unwrap();
+    update_file(&root, &db, api).unwrap();
+    check(&[11]);
+    fs::write(root.join(api), API).unwrap();
+    update_file(&root, &db, api).unwrap();
+    check(&[7, 11, 16, 20]);
+    let changed = LIB
+        .replace("queue: Queue", "queue: Other")
+        .replace("pending: Task", "pending: Other")
+        .replace("let msg = *msg;", "let msg = other();")
+        .replace("queue.jobs()", "queue.unrelated()");
+    fs::write(root.join(lib), changed).unwrap();
+    update_file(&root, &db, lib).unwrap();
+    check(&[]);
+    build_graph_from(&root, &db, RustSource::Mvp).unwrap();
+    check(&[]);
+}

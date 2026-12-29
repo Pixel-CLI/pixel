@@ -1074,6 +1074,20 @@ impl<'a> Walker<'a> {
                 let name = self.field(f, "name")?;
                 let ty = f.child_by_field_name("type")?;
                 let attrs = attribute_items(f);
+                // A conditional field is evidence only inside a method with
+                // the same guard. Keep it out of strict field resolution.
+                if let [attr] = attrs.as_slice()
+                    && let [guard] = self.conjuncts(*attr).as_slice()
+                    && guard.chars().all(|c| c.is_alphanumeric() || c == '_')
+                    && let Some(owner) = self.field(node, "name")
+                    && let Some(layer) = outer_layer(self.src, ty, &generics)
+                    && !layer.dynamic
+                    && let [target] = layer.path.as_slice()
+                {
+                    self.facts
+                        .outputs
+                        .push((format!("guard {owner}.{name} {guard}"), target.clone()));
+                }
                 if !attrs.iter().all(|&a| {
                     applied(self.src, a)
                         .is_some_and(|items| items.iter().all(|a| a.path == ["serde"]))
@@ -1193,6 +1207,23 @@ impl<'a> Walker<'a> {
                 }
             }
         }
+        // The only component of a tuple variant can name a boxed
+        // value. Its type belongs to this enum, even across imports.
+        if let Some(fields) = node.child_by_field_name("body")
+            && fields.kind() == "ordered_field_declaration_list"
+            && attribute_items(node).is_empty()
+            && let [ty] = *named_children(fields).as_slice()
+            && let Some(layer) = outer_layer(self.src, ty, &generics_at(self.src, owner))
+            && layer.path == ["Box"]
+            && let [inner] = layer.args.as_slice()
+            && !types::is_param(inner)
+            && inner.chars().all(|c| c.is_alphanumeric() || c == '_')
+        {
+            let uid = &self.facts.items[item as usize].uid;
+            self.facts
+                .outputs
+                .push((format!("boxed {uid} {name}"), inner.clone()));
+        }
         self.facts.variants.push(Variant {
             tuple: node
                 .child_by_field_name("body")
@@ -1290,6 +1321,24 @@ impl<'a> Walker<'a> {
     /// `type A = B;`, a `Type`; an associated type of an impl or a trait is
     /// not an alias and is not recorded.
     fn alias(&mut self, node: Node) {
+        // Rust Reference, "Associated types". Only the iterator's own
+        // Item declaration explains the argument to a predicate.
+        if let Container::Impl(imp) = self.container(node)
+            && self.field(node, "name").as_deref() == Some("Item")
+            && self.field(imp, "trait").as_deref() == Some("Iterator")
+            && self.cfg_now().is_empty()
+            && let Some(ty) = imp.child_by_field_name("type")
+            && let Some(seq) = outer_layer(self.src, ty, &generics_at(self.src, imp))
+            && let [iter] = seq.path.as_slice()
+            && let Some(value) = node.child_by_field_name("type")
+            && let Some(item) = outer_layer(self.src, value, &generics_at(self.src, node))
+            && !item.dynamic
+            && let [name] = item.path.as_slice()
+        {
+            self.facts
+                .outputs
+                .push((format!("iterator {iter}"), name.clone()));
+        }
         if !matches!(self.container(node), Container::Free) {
             return;
         }
