@@ -3,8 +3,8 @@
 
 //! Rails routes: `config/routes.rb` and drawn files to controller actions.
 //!
-//! The literal Rails routing DSL, read statically (v1
-//! `crates/pixel-graph/src/extract/ruby_routes.rs`): verb declarations
+//! One walker reads the literal Rails routing DSL for standalone graph
+//! extraction and the index. It handles verb declarations
 //! (`get`, `post`, `put`, `patch`, `delete`, `match ... via:`), `root`,
 //! `resources` and `resource` with `only:`, `except:`, `controller:`,
 //! `path:`, `param:`, `member` and `collection`, `namespace`, `scope` (path
@@ -19,11 +19,9 @@
 //! with the module of the one scope every draw of the file is written in
 //! ([`Fact::Draw`]).
 //!
-//! Two changes from v1: a `%i[...]` or `%w[...]` list is read like `[...]`
-//! wherever a literal list is (`only:`, `except:`, `via:`); v1 dropped those
-//! declarations whole (MVP decision 7). A region the grammar could not
-//! parse yields no route, where v1 read its declarations in the scope
-//! around it.
+//! Only indexed routes carry draw facts, accept percent lists and skip
+//! parse errors. The standalone reader preserves the existing graph
+//! concepts, reference sites and comparison baseline.
 //! <https://guides.rubyonrails.org/routing.html>
 
 use rustc_hash::FxHashSet as HashSet;
@@ -64,6 +62,18 @@ impl Route {
         self.controller
             .as_deref()
             .map(|c| format!("{}Controller", camelize_path(c)))
+    }
+
+    /// The handler as a reader names it: `admin/orders#create
+    /// (Admin::OrdersController#create)`, `mount Sidekiq::Web`.
+    pub fn handler(&self) -> String {
+        if let Some(mounted) = &self.mounted {
+            return format!("mount {mounted}");
+        }
+        match (&self.controller, &self.action, self.controller_constant()) {
+            (Some(c), Some(a), Some(k)) => format!("{c}#{a} ({k}#{a})"),
+            _ => "handler not static".to_string(),
+        }
     }
 }
 
@@ -108,7 +118,7 @@ pub fn read(root: Node, src: &[u8], path: &str) -> (Vec<Site>, Vec<Fact>) {
     let drawn = drawn_name(path).is_some();
     let mut seen = HashSet::default();
     let mut sites = Vec::new();
-    let (routes, draws) = walk(root, src, drawn);
+    let (routes, draws) = walk(root, src, Input::Indexed { drawn });
     for route in routes {
         let (Some(action), Some(constant)) = (route.action.clone(), route.controller_constant())
         else {
@@ -147,18 +157,30 @@ pub fn read(root: Node, src: &[u8], path: &str) -> (Vec<Site>, Vec<Fact>) {
 /// level (a drawn file in [`DRAWN`]'s module).
 #[cfg(test)]
 pub fn routes(root: Node, src: &[u8], drawn: bool) -> Vec<Route> {
-    walk(root, src, drawn).0
+    walk(root, src, Input::Indexed { drawn }).0
 }
 
-fn walk(root: Node, src: &[u8], drawn: bool) -> (Vec<Route>, Vec<Fact>) {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Input {
+    Standalone,
+    Indexed { drawn: bool },
+}
+
+/// The graph reads a file in isolation, including files loaded by `draw`.
+pub(crate) fn standalone(root: Node, src: &[u8]) -> Vec<Route> {
+    walk(root, src, Input::Standalone).0
+}
+
+fn walk(root: Node, src: &[u8], input: Input) -> (Vec<Route>, Vec<Fact>) {
     let mut walker = RouteWalker {
+        input,
         src,
         routes: Vec::new(),
         draws: Vec::new(),
         visits: 0,
     };
     let scope = Scope {
-        module: if drawn {
+        module: if matches!(input, Input::Indexed { drawn: true }) {
             DRAWN.to_owned()
         } else {
             String::new()
@@ -253,6 +275,7 @@ pub const MAX_ROUTES: usize = 10_000;
 const MAX_VISITS: usize = 1_000_000;
 
 struct RouteWalker<'a> {
+    input: Input,
     src: &'a [u8],
     routes: Vec<Route>,
     draws: Vec<Fact>,
@@ -300,7 +323,7 @@ impl RouteWalker<'_> {
     fn literal_list(&self, node: Node) -> Option<Vec<String>> {
         match node.kind() {
             "array" => named(node).into_iter().map(|n| self.literal(n)).collect(),
-            "symbol_array" | "string_array" => named(node)
+            "symbol_array" | "string_array" if self.input != Input::Standalone => named(node)
                 .into_iter()
                 .map(|n| {
                     matches!(n.kind(), "bare_symbol" | "bare_string")
@@ -350,7 +373,7 @@ impl RouteWalker<'_> {
         if depth > MAX_DEPTH
             || self.visits > MAX_VISITS
             || self.routes.len() >= MAX_ROUTES
-            || node.is_error()
+            || (self.input != Input::Standalone && node.is_error())
         {
             return;
         }
@@ -462,6 +485,7 @@ impl RouteWalker<'_> {
             // Another file, read in this scope (D04): its module, unless
             // the scope holds a resource or a controller, which the rules
             // do not carry over.
+            "draw" if self.input == Input::Standalone => true,
             "draw" => {
                 let name = self.positional(args).first().and_then(|n| self.literal(*n));
                 let carried = scope.resource.is_none() && scope.controller.is_none();

@@ -1480,7 +1480,10 @@ envelope talks to the daemon socket directly.
   import; a config reached through `extends` under another name is read but
   not hashed, so its edit waits for the next full build.
 - Rails routes (`config/routes.rb` and drawn `config/routes/*.rb`) are read
-  statically by `pixel-graph/src/extract/ruby_routes.rs`: verbs, `root`,
+  by a shared walker in `pixel-graph/src/mvp_index/ruby/routes.rs`.
+  Standalone extraction keeps the file's own scope and the original
+  literal lists. The index also reads percent lists, records draw scopes
+  and skips parse errors. Both use the same rules for verbs, `root`,
   `resources`/`resource` (`only`/`except`/`controller`/`path`/`param`),
   `member`/`collection`, `namespace`, `scope`, `controller` blocks and
   `mount`. Each route is a `route` concept (`raw` `POST /admin/orders`,

@@ -417,3 +417,67 @@ fn inflections_follow_the_regular_english_rules() {
     }
     assert_eq!(camelize_path("admin/order_items"), "Admin::OrderItems");
 }
+
+#[test]
+fn the_graph_keeps_literal_routes_while_the_index_also_reads_percent_lists() {
+    let source = b"namespace :admin do\n  resources :orders, only: [:show]\n  resources :notes, only: %i[index]\nend";
+    let tree = parse(source, PARSE_BUDGET).unwrap();
+    let isolated = crate::extract::ruby_routes::routes(source);
+    let indexed = routes(tree.root_node(), source, false);
+    assert_eq!(isolated.len(), 1);
+    assert_eq!(indexed.len(), 2);
+    assert_eq!(isolated[0], indexed[0]);
+    assert_eq!(
+        isolated[0].handler(),
+        "admin/orders#show (Admin::OrdersController#show)"
+    );
+    assert_eq!(indexed[1].path, "/admin/notes");
+    assert_eq!(indexed[1].action.as_deref(), Some("index"));
+}
+
+#[test]
+fn walking_should_accept_exact_depth_and_visit_caps_and_stop_when_either_is_exceeded() {
+    let source = b"get '/x', to: 'items#show'";
+    let tree = parse(source, PARSE_BUDGET).unwrap();
+    let call = tree.root_node().named_child(0).unwrap();
+    for (depth, visits, expected) in [
+        (MAX_DEPTH, 0, 1),
+        (MAX_DEPTH + 1, 0, 0),
+        (0, MAX_VISITS - 1, 1),
+        (0, MAX_VISITS, 0),
+    ] {
+        let mut walker = RouteWalker {
+            src: source,
+            routes: vec![],
+            draws: vec![],
+            input: Input::Standalone,
+            visits,
+        };
+        walker.walk(call, &Scope::default(), depth);
+        assert_eq!(
+            walker.routes.len(),
+            expected,
+            "depth={depth} visits={visits}"
+        );
+        assert!(walker.visits > visits);
+    }
+}
+
+#[test]
+fn block_depth_should_advance_before_reading_a_nested_route() {
+    let source = b"constraints do\n get '/one', to: 'items#show'\nend";
+    let tree = parse(source, PARSE_BUDGET).unwrap();
+    let mut walker = RouteWalker {
+        src: source,
+        routes: vec![],
+        draws: vec![],
+        input: Input::Standalone,
+        visits: 0,
+    };
+    walker.walk(
+        tree.root_node().named_child(0).unwrap(),
+        &Scope::default(),
+        MAX_DEPTH,
+    );
+    assert_eq!(walker.routes, vec![]);
+}
