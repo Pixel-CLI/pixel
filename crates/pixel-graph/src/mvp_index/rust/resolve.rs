@@ -620,6 +620,27 @@ fn layout_hints(
         }))
         .unwrap_or_default();
         if !functions.is_empty() {
+            // A fully qualified call in a test can already name its
+            // library without relying on a particular test driver.
+            use mvp_model::CallEvidence::{CrateRoot, SiblingRoots};
+            let direct: HashSet<_> = functions
+                .iter()
+                .filter_map(|h| {
+                    let CrateRoot(lib) = &h.evidence else {
+                        return None;
+                    };
+                    Some((&h.src, h.line, &h.dst, lib))
+                })
+                .collect();
+            for hint in out.iter_mut() {
+                if let SiblingRoots(paths) = &hint.evidence
+                    && let [root, lib] = paths.as_slice()
+                    && direct.contains(&(&hint.src, hint.line, &hint.dst, lib))
+                    && modules::siblings::auxiliary(root).is_some()
+                {
+                    hint.evidence = CrateRoot(lib.clone());
+                }
+            }
             let known: HashSet<_> = prior
                 .iter()
                 .chain(deferred)
@@ -1630,7 +1651,7 @@ impl<'w> Index<'w> {
             // segment. Require it to reach the crate in the extern prelude.
             let krate = self.extern_crate(module, name);
             if !matches!(krate, Res::Found(Def::Module(_)))
-                || !self.single_external_glob(pos)
+                || !self.single_external_glob(pos, !self.siblings.is_empty())
                 || self.lookup(pos, name, Ns::Type, 1, false) != Res::Unknown
                 || self.lookup(pos, name, Ns::Type, 1, true) != krate
             {

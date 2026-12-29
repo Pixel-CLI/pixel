@@ -267,6 +267,12 @@ fn target_of(rel: &str, manifest: &Manifest) -> Option<Target> {
     {
         return Some(Target::Bin);
     }
+    automatic_target(rel)
+}
+
+/// Cargo Book, "Package Layout". Reuse Cargo's target conventions for
+/// incoming hints when a package manifest is missing.
+fn automatic_target(rel: &str) -> Option<Target> {
     let parts: Vec<&str> = rel.split('/').collect();
     let kind = |dir: &str| match dir {
         "tests" => Some(Target::Test),
@@ -403,13 +409,17 @@ pub fn build(
 pub(super) const MAX_BARE_ENTRIES: usize = 32;
 
 /// Rust Reference, "Crates and source files". Even without a package,
-/// a lib.rs or main.rs may anchor explicit file modules. Retain all
+/// a lib.rs, main.rs or test driver may anchor explicit file modules. Retain all
 /// such roots or none so the cap cannot hide a competing entry.
 fn possible_entries(files: &[SourceFile<'_>], packages: &[Option<usize>]) -> Vec<usize> {
     let mut entries = Vec::new();
     for (i, file) in files.iter().enumerate() {
         if packages[i].is_none()
-            && matches!(file.path.rsplit('/').next(), Some("lib.rs" | "main.rs"))
+            && (matches!(file.path.rsplit('/').next(), Some("lib.rs" | "main.rs"))
+                || file
+                    .path
+                    .rsplit_once('/')
+                    .is_some_and(|(dir, _)| dir.rsplit('/').next() == Some("tests")))
             && file.facts.items.iter().any(|item| {
                 matches!(
                     item.kind,

@@ -591,7 +591,7 @@ impl Index<'_> {
 
     /// Exclude local or competing wildcards even when an earlier opaque
     /// import caused strict lookup to stop before examining the others.
-    pub(super) fn single_external_glob(&self, pos: Pos) -> bool {
+    pub(super) fn single_external_glob(&self, pos: Pos, inferred: bool) -> bool {
         let source = &self.files[pos.file];
         let mut current = Some(pos.scope);
         let mut found = false;
@@ -607,12 +607,27 @@ impl Index<'_> {
                 let Some(first) = declared.path.first() else {
                     return false;
                 };
-                if found
-                    || self.extern_crate(pos.module, first) != Res::External
-                    || self.use_path(Pos { scope, ..pos }, &declared.path, Ns::Type, 1)
-                        != Res::External
-                {
+                // Only a speculative layout can lack a declaration for an
+                // imported dependency. Require the exact name::prelude::*
+                // shape and reject roots visible anywhere in local lookup.
+                let at = Pos { scope, ..pos };
+                if found {
                     return false;
+                }
+                match self.extern_crate(pos.module, first) {
+                    Res::External
+                        if self.use_path(at, &declared.path, Ns::Type, 1) == Res::External => {}
+                    Res::Absent
+                        if inferred
+                            && scope == 0
+                            && matches!(declared.path.as_slice(), [_, n] if n=="prelude")
+                            && !matches!(first.as_str(), "self" | "super" | "crate" | "")
+                            && !prelude(first, Ns::Type)
+                            && self
+                                .explicit(pos.file, scope, pos.module, first, Ns::Type, 1, None)
+                                .res
+                                == Res::Absent => {}
+                    _ => return false,
                 }
                 found = true;
             }
