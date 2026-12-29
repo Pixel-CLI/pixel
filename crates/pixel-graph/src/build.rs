@@ -302,7 +302,8 @@ pub const EXTRACTOR_VERSION_KEY: &str = "extractor_version";
 /// 116: resolve Rust in source trees without Git or a root manifest (#1349).
 /// 117: use the per-site Ruby merge by default when Ruby sources exist (#1349).
 /// 118: projected Ruby calls no longer need a second decision in the undo tables (#1349).
-pub const EXTRACTOR_VERSION: &str = "118";
+/// 119: pair split and out-of-graph Ruby calls before native resolution (#1349).
+pub const EXTRACTOR_VERSION: &str = "119";
 
 /// A root manifest changes crate boundaries and whether Rust can use
 /// permanent storage. Rebuild before serving either layout.
@@ -981,12 +982,14 @@ fn build_graph_batched(
     // Resolving writes edges and unresolved rows, never a symbol or an
     // import, so every batch reads the graph the walk stored.
     let dispatch = Instant::now();
-    let ruby_sites = ruby_index
-        .map(|index| mvp_adapter::ruby::mvp_sites(&store, &index.reader))
-        .transpose()?;
-    if let Some(sites) = &ruby_sites {
-        ruby_calls::claim(&store, sites)?;
-    }
+    let ruby_sites = if let Some(index) = ruby_index {
+        let sites = mvp_adapter::ruby::mvp_sites(&store, &index.reader)?;
+        let enclosing = mvp_adapter::ruby::spans_in(&store, mvp_adapter::ruby::Scope::All)?;
+        ruby_calls::claim(&store, &sites, &enclosing)?;
+        Some((index, sites, enclosing))
+    } else {
+        None
+    };
     let dispatch = dispatch.elapsed();
     let (calls, references) = staging::resolve_staged(&store, limits.resolve, false)?;
     phases.resolve_calls_ms = millis(dispatch + calls);
@@ -995,8 +998,14 @@ fn build_graph_batched(
         mvp_adapter::merge_into(&store, &mvp.reader)?;
         mvp.record_storage(&store)?;
     }
-    if let Some((index, sites)) = ruby_index.zip(ruby_sites) {
-        ruby_switch::finish(&store, &index.reader, mvp_adapter::ruby::Scope::All, &sites)?;
+    if let Some((index, sites, enclosing)) = ruby_sites {
+        ruby_switch::finish(
+            &store,
+            &index.reader,
+            mvp_adapter::ruby::Scope::All,
+            &sites,
+            enclosing,
+        )?;
     }
     phases.resolve_references_ms = millis(references + clock.elapsed());
 

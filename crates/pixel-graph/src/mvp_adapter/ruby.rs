@@ -189,13 +189,13 @@ fn tier_of(kind: EdgeKind) -> Tier {
 }
 
 /// A site: its kind (`calls`, `references`), file, line and name.
-type Key<'s> = (&'static str, i64, u32, &'s str);
+pub(crate) type Key<'s> = (&'static str, i64, u32, &'s str);
 
 /// Sites left unpaired by key, grouped for pairing in line order: kind,
 /// file, name and enclosing symbol.
 type Bucket<'s> = (&'static str, i64, &'s str, i64);
 
-fn key_of(kind: EdgeKind, file_id: i64, line: u32, name: &str) -> Key<'_> {
+pub(crate) fn key_of(kind: EdgeKind, file_id: i64, line: u32, name: &str) -> Key<'_> {
     (kind.as_str(), file_id, line, name)
 }
 
@@ -228,30 +228,15 @@ fn enclosing_of(rows: &[&V1Row]) -> Option<i64> {
     rows.iter().all(|r| r.enclosing == first).then_some(first)?
 }
 
-/// Merges this graph's rows at its Ruby sites (`v1`) with pixel-mvp's sites
-/// (`mvp`) as the module comment says. `enclosing` names the symbol of this
-/// graph enclosing a line of a file, for a site only pixel-mvp has.
-pub fn merge(
-    v1: &[V1Row],
-    mvp: &[MvpSite],
+/// Use the same correspondence for staged calls and stored rows. A
+/// split expression can pair only within a single caller, after removing
+/// exact line matches, with equal counts and compatible source order.
+pub(crate) fn pair_sites<'a, O, T>(
+    ours: &HashMap<Key<'a>, O>,
+    theirs: &HashMap<Key<'a>, T>,
+    enclosing_of: impl Fn(&O) -> Option<i64>,
     enclosing: impl Fn(i64, u32) -> Option<i64>,
-) -> RubyPlan {
-    let mut plan = RubyPlan::default();
-    let mut ours: HashMap<Key, Vec<&V1Row>> = HashMap::default();
-    for row in v1 {
-        ours.entry(key_of(row.kind, row.file_id, row.line, &row.name))
-            .or_default()
-            .push(row);
-    }
-    let mut theirs: HashMap<Key, MvpGroup> = HashMap::default();
-    for site in mvp {
-        theirs
-            .entry(key_of(site.kind, site.file_id, site.line, &site.name))
-            .or_default()
-            .sites
-            .push(site);
-    }
-
+) -> HashMap<Key<'a>, Key<'a>> {
     // Exact keys, then the rest in line order within one enclosing symbol.
     let mut paired: HashMap<Key, Key> = ours
         .keys()
@@ -259,7 +244,7 @@ pub fn merge(
         .map(|k| (*k, *k))
         .collect();
     let mut ours_left: HashMap<Bucket, Vec<u32>> = HashMap::default();
-    for (k, rows) in &ours {
+    for (k, rows) in ours {
         if let (false, Some(enc)) = (paired.contains_key(k), enclosing_of(rows)) {
             ours_left.entry((k.0, k.1, k.3, enc)).or_default().push(k.2);
         }
@@ -295,6 +280,35 @@ pub fn merge(
             }
         }
     }
+
+    paired
+}
+
+/// Merges this graph's rows at its Ruby sites (`v1`) with pixel-mvp's sites
+/// (`mvp`) as the module comment says. `enclosing` names the symbol of this
+/// graph enclosing a line of a file, for a site only pixel-mvp has.
+pub fn merge(
+    v1: &[V1Row],
+    mvp: &[MvpSite],
+    enclosing: impl Fn(i64, u32) -> Option<i64>,
+) -> RubyPlan {
+    let mut plan = RubyPlan::default();
+    let mut ours: HashMap<Key, Vec<&V1Row>> = HashMap::default();
+    for row in v1 {
+        ours.entry(key_of(row.kind, row.file_id, row.line, &row.name))
+            .or_default()
+            .push(row);
+    }
+    let mut theirs: HashMap<Key, MvpGroup> = HashMap::default();
+    for site in mvp {
+        theirs
+            .entry(key_of(site.kind, site.file_id, site.line, &site.name))
+            .or_default()
+            .sites
+            .push(site);
+    }
+
+    let paired = pair_sites(&ours, &theirs, |rows| enclosing_of(rows), &enclosing);
 
     let mut used: HashSet<&Key> = HashSet::default();
     let mut keys: Vec<&Key> = ours.keys().collect();

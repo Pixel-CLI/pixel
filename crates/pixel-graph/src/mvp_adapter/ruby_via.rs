@@ -77,7 +77,7 @@ pub fn via_super(
 
 /// A generated method the main graph could not pair may be a Rails
 /// delegate to a view context. Only an exact call to that delegate can
-/// explain a removed helper candidate. The context's actual class and
+/// explain an unresolved helper call. The context's actual class and
 /// mixins are dynamic, so the helper itself remains probable.
 pub fn via_view_context(
     root: &Path,
@@ -97,19 +97,20 @@ pub fn via_view_context(
     {
         return Ok(vec![]);
     }
-    // Read the hybrid's undo log, never restore its guesses to the graph.
-    // Require the very same token to have been left unresolved.
+    // A proven delegate may bypass native resolution entirely. Read
+    // the original unresolved token even when no guess needed undoing.
+    // Require one helper definition and one position per source line.
     let mut query = store.conn().prepare(
-        "SELECT h.src_id,h.site_line,h.site_byte,f.path
-         FROM ruby_hybrid_edges h JOIN files f ON f.id=h.file_id
-         WHERE h.dst_id=?1 AND h.op='removed' AND h.kind='calls' AND h.tier='probable'
-           AND h.receiver IS NULL AND h.callee=?2 AND f.path GLOB 'app/helpers/*'
+        "SELECT u.enclosing_symbol_id,u.site_line,u.site_byte,f.path
+         FROM unresolved_calls u JOIN files f ON f.id=u.file_id
+         WHERE u.kind='calls' AND u.name=?2 AND u.receiver IS NULL
+           AND u.enclosing_symbol_id IS NOT NULL AND u.site_byte IS NOT NULL
+           AND f.lang='ruby' AND f.path GLOB 'app/helpers/*'
            AND NOT EXISTS (SELECT 1 FROM symbols x JOIN files z ON z.id=x.file_id
              WHERE x.id<>?1 AND x.kind='method' AND x.name=?2 AND z.lang='ruby')
-           AND EXISTS (SELECT 1 FROM unresolved_calls u
-             WHERE u.kind=h.kind AND u.file_id=h.file_id AND u.enclosing_symbol_id=h.src_id
-               AND u.site_line=h.site_line AND u.site_byte=h.site_byte
-               AND u.name=h.callee AND u.receiver IS NULL)",
+           AND NOT EXISTS (SELECT 1 FROM unresolved_calls other
+             WHERE other.file_id=u.file_id AND other.kind=u.kind AND other.name=u.name
+               AND other.site_line=u.site_line AND other.id<>u.id)",
     )?;
     let rows = query
         .query_map(rusqlite::params![target.id, name], |row| {
