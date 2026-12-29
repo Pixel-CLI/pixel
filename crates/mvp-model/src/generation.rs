@@ -47,6 +47,8 @@ pub enum CallEvidence {
     SameLocal(String),
     /// The local name or its initializer agrees with the method owner.
     UniqueMethod(String),
+    /// UID of the required trait method selected at the call site.
+    TraitDispatch(String),
     /// A named crate which an external wildcard import might shadow.
     ExternPrelude(String),
 }

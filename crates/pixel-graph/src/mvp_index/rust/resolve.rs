@@ -193,7 +193,10 @@ pub fn resolve(
             {
                 out.extend(found);
             }
-            let mut chains = method_hints(&index, &proven, blocked, out);
+            let chains = method_hints(&index, &proven, blocked, out);
+            let dispatch =
+                std::panic::catch_unwind(AssertUnwindSafe(|| dispatch_hints(&index, &proven, out)))
+                    .unwrap_or_default();
             if let Ok(found) = std::panic::catch_unwind(AssertUnwindSafe(|| {
                 layout_hints(index, &proven, out, &chains)
             })) {
@@ -201,15 +204,158 @@ pub fn resolve(
             }
             // Keep the existing explanation when another probe already
             // supplied the same caller, even through a different witness.
-            if !chains.is_empty() {
-                let known: HashSet<_> = out.iter().map(|h| (&h.src, h.line, &h.dst)).collect();
-                chains.retain(|h| !known.contains(&(&h.src, h.line, &h.dst)));
-                out.extend(chains);
+            for mut group in [chains, dispatch] {
+                if !group.is_empty() {
+                    let known: HashSet<_> = out.iter().map(|h| (&h.src, h.line, &h.dst)).collect();
+                    group.retain(|h| !known.contains(&(&h.src, h.line, &h.dst)));
+                    out.extend(group);
+                }
             }
         }
         proven
     }))
     .unwrap_or_else(|_| vec![None; world.edges.len()])
+}
+
+// Key implementations by the resolved declaration, not a shared
+// method spelling. Resolve the trait independently of the self type:
+// a local trait may have a provider on a type outside the workspace.
+fn trait_providers(index: &Index<'_>) -> HashMap<usize, Vec<usize>> {
+    use super::{AssocKind, ScopeKind, SelfKind};
+    let mut providers: HashMap<_, Vec<_>> = HashMap::default();
+    for (file, source) in index.files.iter().enumerate() {
+        let Some(module) = index.sole_instance(file, 0) else {
+            continue;
+        };
+        if !index.tree.modules[module].cfg.is_empty() {
+            continue;
+        }
+        let pos = Pos {
+            file,
+            module,
+            scope: 0,
+        };
+        for (i, assoc) in source.facts.assocs.iter().enumerate() {
+            let Some(scope) = source.facts.scopes.get(assoc.owner as usize) else {
+                continue;
+            };
+            let ScopeKind::Impl {
+                plain_top_level: true,
+                blanket: false,
+                by_ref: false,
+                self_type: Some(_),
+                trait_path,
+                trait_args,
+                ..
+            } = &scope.kind
+            else {
+                continue;
+            };
+            if trait_path.is_empty()
+                || !trait_args.is_empty()
+                || !assoc.cfg.is_empty()
+                || !scope.cfg.is_empty()
+            {
+                continue;
+            }
+            let AssocKind::Fn { receiver, .. } = assoc.kind else {
+                continue;
+            };
+            let Res::Found(Def::Item(f, j)) = index.path(pos, trait_path, Ns::Type, 0) else {
+                continue;
+            };
+            let Res::Found(Def::Assoc(g, a)) =
+                index.trait_item((f, j), &assoc.name, receiver != SelfKind::None)
+            else {
+                continue;
+            };
+            let signature = &index.files[g].facts.assocs[a as usize];
+            if !matches!(signature.kind, AssocKind::Fn { body: false, .. })
+                || !signature.cfg.is_empty()
+            {
+                continue;
+            }
+            if let Some(sig) = index.symbol(Def::Assoc(g, a))
+                && let Some(id) = index.symbol(Def::Assoc(file, i as u32))
+            {
+                providers.entry(sig).or_default().push(id);
+            }
+        }
+    }
+    providers
+}
+
+/// Rust Reference, "Trait objects". Preserve the original declaration
+/// and offer implementation bodies only as additional incoming hints.
+fn dispatch_hints(
+    index: &Index<'_>,
+    proven: &[Option<usize>],
+    prior: &[mvp_model::CallHint],
+) -> Vec<mvp_model::CallHint> {
+    use mvp_model::{CallEvidence, CallHint};
+    let providers = trait_providers(index);
+    // Keep only declaration hints, never chain a guess about a concrete
+    // implementation into another guess. Ambiguous lines stop here.
+    let mut possible: HashMap<_, Vec<_>> = HashMap::default();
+    for h in prior {
+        let projection = match h.evidence {
+            CallEvidence::Macro => false,
+            CallEvidence::UniqueMethod(_) => true,
+            _ => continue,
+        };
+        if let Some(&id) = index.symbols.get(h.dst.as_str())
+            && providers.contains_key(&id)
+        {
+            possible
+                .entry((h.src.as_str(), h.line, projection))
+                .or_default()
+                .push(id);
+        }
+    }
+    let mut results = Vec::new();
+    for (edge, answer) in index.world.edges.iter().zip(proven) {
+        if edge.kind != EdgeKind::Call
+            || !(edge.context.starts_with("bound") || edge.context.ends_with("dispatch"))
+        {
+            continue;
+        }
+        let Some(context) = Context::decode(&edge.context) else {
+            continue;
+        };
+        let (name, projected) = match context.form {
+            Form::Method { payload, name, .. } if payload == "dispatch" => (name, false),
+            Form::Bound {
+                projection, name, ..
+            } if !projection.is_empty() => (name, true),
+            _ => continue,
+        };
+        let sig = match *answer {
+            Some(id) => id,
+            None => {
+                let Some(ids) = possible.get(&(edge.src.as_str(), edge.line, projected)) else {
+                    continue;
+                };
+                let [id] = ids.as_slice() else { continue };
+                *id
+            }
+        };
+        let Some(targets) = providers.get(&sig) else {
+            continue;
+        };
+        let decl = &index.world.symbols[sig];
+        if mvp_model::leaf(&decl.name) != name {
+            continue;
+        }
+        for &id in targets {
+            results.push(CallHint {
+                src: edge.src.clone(),
+                dst: index.world.symbols[id].uid.clone(),
+                line: edge.line,
+                evidence: CallEvidence::TraitDispatch(decl.uid.clone()),
+            });
+        }
+    }
+    results
 }
 
 /// The trait declaration explains the call. A concrete impl may override

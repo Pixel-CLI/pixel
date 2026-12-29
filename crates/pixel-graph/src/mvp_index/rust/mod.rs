@@ -162,7 +162,7 @@ use crate::mvp_index::codec;
 use crate::mvp_index::lang::{Extraction, Rules, World};
 
 /// Bumped by any change to the grammar or these rules.
-pub const VERSION: u32 = 43;
+pub const VERSION: u32 = 44;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LocalBinding {

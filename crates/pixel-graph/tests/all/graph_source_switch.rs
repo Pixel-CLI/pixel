@@ -4435,3 +4435,124 @@ fn disabled(value: Input) { Owned::from(value); }
     update_file(&root, &db, types).unwrap();
     check(&[5, 10]);
 }
+
+#[test]
+fn trait_dispatch_preserves_the_signature_and_skips_guarded_implementations() {
+    let (_dir, root, db) = built(RustSource::Mvp);
+    let lib = "src/lib.rs";
+    let types = "src/model.rs";
+    let definitions = r#"pub trait Draw {
+    fn draw(&self);
+    fn enabled(&self) -> bool { false }
+}
+pub struct Pen;
+impl Draw for Pen { fn draw(&self) {} }
+pub struct Ink;
+impl Draw for Ink { fn draw(&self) {} }
+"#;
+    let input = r#"mod model;
+use model::Draw;
+fn run(item: &dyn Draw) {
+    item.draw();
+    if item.enabled() { item.draw(); }
+}
+fn specific(pen: &model::Pen) { pen.draw(); }
+trait Other { fn draw(&self); }
+fn other(item: &dyn Other) { item.draw(); }
+"#;
+    fs::write(root.join(types), definitions).unwrap();
+    fs::write(root.join(lib), input).unwrap();
+    crate::mvp_adapter::git(&root, &["add", "src"]);
+    build_graph_from(&root, &db, RustSource::Mvp).unwrap();
+    let check = |visible: bool| {
+        let store = GraphStore::open(&db).unwrap();
+        for name in ["Pen::draw", "Ink::draw"] {
+            let target = store
+                .symbol_by_id(id(&store, types, name))
+                .unwrap()
+                .unwrap();
+            let hits = pixel_graph::mvp_adapter::rust_via::indirect_callers(&root, &store, &target)
+                .unwrap();
+            let calls: Vec<_> = hits
+                .iter()
+                .filter(|(_, via)| via.starts_with("possible implementation"))
+                .collect();
+            assert!(calls.iter().all(|(_, via)| via.ends_with("Draw::draw")));
+            assert_eq!(calls.len(), usize::from(visible), "{name} {hits:?}");
+            if let Some((edge, _)) = calls.first() {
+                assert_eq!(
+                    (edge.site_line, edge.tier, edge.site_byte),
+                    (4, Tier::Probable, None)
+                );
+            }
+            assert!(
+                store
+                    .edges_to(target.id, Some(EdgeKind::Calls))
+                    .unwrap()
+                    .iter()
+                    .all(|edge| edge.site_line == 7 && name == "Pen::draw")
+            );
+        }
+        let direct = store
+            .edges_to(id(&store, types, "Draw::draw"), Some(EdgeKind::Calls))
+            .unwrap();
+        assert_eq!(direct.len(), 2);
+        assert!(direct.iter().all(|e| e.tier == Tier::Exact));
+    };
+    check(true);
+    // The dynamic call still goes to Draw, but a default body changes
+    // which implementations can inherit it. Require a bodyless signature.
+    let default = definitions.replacen("draw(&self);", "draw(&self) {}", 1);
+    fs::write(root.join(types), default).unwrap();
+    update_file(&root, &db, types).unwrap();
+    check(false);
+    build_graph_from(&root, &db, RustSource::Mvp).unwrap();
+    check(false);
+    fs::write(root.join(types), definitions).unwrap();
+    update_file(&root, &db, types).unwrap();
+    check(true);
+}
+
+#[test]
+fn projected_error_preserves_the_trait_and_checks_the_declaring_file() {
+    let (_dir, root, db) = built(RustSource::Mvp);
+    let lib = "src/lib.rs";
+    let traits = "src/contract.rs";
+    let types = "src/model.rs";
+    let declarations = "pub trait Report { fn fail(); }\npub trait Sink { type Error: Report; }\n";
+    fs::write(root.join(traits), declarations).unwrap();
+    fs::write(root.join(types),"use crate::contract::Report;\npub struct Failure;\nimpl Report for Failure { fn fail() {} }\n").unwrap();
+    fs::write(root.join(lib),"mod contract;\nmod model;\nuse contract::{Report,Sink};\nfn run<S: Sink>() { S::Error::fail(); }\n").unwrap();
+    crate::mvp_adapter::git(&root, &["add", "src"]);
+    build_graph_from(&root, &db, RustSource::Mvp).unwrap();
+    let check = |visible: bool| {
+        let store = GraphStore::open(&db).unwrap();
+        let target = store
+            .symbol_by_id(id(&store, types, "Failure::fail"))
+            .unwrap()
+            .unwrap();
+        let hits =
+            pixel_graph::mvp_adapter::rust_via::indirect_callers(&root, &store, &target).unwrap();
+        assert_eq!(hits.len(), usize::from(visible), "{hits:?}");
+        if let Some((edge, via)) = hits.first() {
+            assert_eq!(edge.site_line, 4);
+            assert!(via.contains("Report::fail"));
+            let plan = pixel_graph::rename::plan(&store, &root, &target, "report_failure").unwrap();
+            assert!(!plan.files.contains_key(lib));
+        }
+    };
+    check(true);
+    // The target and caller are unchanged. Stale trait evidence alone
+    // must hide this suggestion, even before a refresh.
+    fs::write(
+        root.join(traits),
+        declarations.replace("type Error: Report", "type Error"),
+    )
+    .unwrap();
+    check(false);
+    update_file(&root, &db, traits).unwrap();
+    check(false);
+    fs::write(root.join(traits), declarations).unwrap();
+    update_file(&root, &db, traits).unwrap();
+    check(true);
+}

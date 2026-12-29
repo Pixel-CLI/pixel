@@ -48,6 +48,7 @@ impl Store {
                             .collect(),
                     ),
                     crate::schema::HINT_ROOT => mvp_model::CallEvidence::CrateRoot(r.get(3)?),
+                    crate::schema::HINT_TRAIT => mvp_model::CallEvidence::TraitDispatch(r.get(3)?),
                     crate::schema::HINT_UNIQUE => mvp_model::CallEvidence::UniqueMethod(r.get(3)?),
                     crate::schema::HINT_WILDCARD => {
                         mvp_model::CallEvidence::ExternPrelude(r.get(3)?)

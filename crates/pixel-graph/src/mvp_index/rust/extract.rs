@@ -1603,6 +1603,17 @@ impl<'a> Walker<'a> {
                                 bindings::payload::witness(self, v)
                                     .or_else(|| bindings::parameter_bound(self, v))
                             })
+                            .or_else(|| {
+                                if let Receiver::Type(ty) = &receiver
+                                    && matches!(ty.layers.as_slice(), [t] if t.dynamic && t.args.is_empty())
+                                    && let Some(v) = value
+                                    && v.kind() == "identifier"
+                                    && !self.receiver_guarded(v)
+                                {
+                                    return Some("dispatch".to_owned());
+                                }
+                                None
+                            })
                             .unwrap_or_default(),
                         producer,
                         local,
@@ -1620,6 +1631,35 @@ impl<'a> Walker<'a> {
             }
             _ => {}
         }
+    }
+
+    // A branch can rule out an implementation even with the correct
+    // trait. For example, a provider whose enabled() always returns
+    // false cannot receive a draw() guarded by that condition.
+    fn receiver_guarded(&self, value: Node) -> bool {
+        let name = text(self.src, value);
+        let mut node = value;
+        while let Some(parent) = node.parent() {
+            let field = match parent.kind() {
+                "function_item" => break,
+                "match_expression" => "value",
+                "if_expression" | "while_expression" => "condition",
+                _ => {
+                    node = parent;
+                    continue;
+                }
+            };
+            if let Some(test) = parent.child_by_field_name(field)
+                && test.end_byte() <= value.start_byte()
+                && text(self.src, test)
+                    .split(|c: char| !c.is_alphanumeric() && c != '_')
+                    .any(|word| word == name)
+            {
+                return true;
+            }
+            node = parent;
+        }
+        false
     }
 
     fn path_argument(&self, call: Node, path: &[String]) -> Argument {
