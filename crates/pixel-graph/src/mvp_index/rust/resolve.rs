@@ -311,6 +311,62 @@ fn trait_providers(index: &Index<'_>) -> HashMap<usize, Vec<Provider>> {
     providers
 }
 
+struct Slice {
+    signature: usize,
+    contract: (usize, u32),
+    members: HashSet<Def>,
+    filter: String,
+}
+
+impl Slice {
+    fn accepts(&self, index: &Index<'_>, file: usize, scope: u32, owner: Option<Def>) -> bool {
+        if !owner.is_some_and(|def| self.members.contains(&def)) {
+            return false;
+        }
+        if self.filter.is_empty() {
+            return true;
+        }
+        let literal = |method: &str| {
+            let Res::Found(Def::Assoc(f, i)) = index.trait_item(self.contract, method, true) else {
+                return None;
+            };
+            let local = &index.files[file].facts;
+            let defaults = &index.files[f].facts;
+            let mut matching = local
+                .assocs
+                .iter()
+                .filter(|a| a.owner == scope && a.name == method);
+            let (facts, assoc) = match matching.next() {
+                Some(a) if matching.next().is_none() => (local, a),
+                Some(_) => return None,
+                None => (defaults, &defaults.assocs[i as usize]),
+            };
+            if !assoc.cfg.is_empty() {
+                return None;
+            }
+            facts
+                .outputs
+                .iter()
+                .find(|(k, _)| k.strip_prefix("literal ") == Some(&assoc.uid))
+                .map(|(_, v)| v.as_str())
+        };
+        match self
+            .filter
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .as_slice()
+        {
+            ["match", op, variant, choices] => {
+                literal(op) == Some(*variant) && literal(choices) == Some("&[]")
+            }
+            ["key", method, excluded @ ..] => {
+                literal(method).is_some_and(|key| key.starts_with('"') && !excluded.contains(&key))
+            }
+            _ => false,
+        }
+    }
+}
+
 // Resolve the iterable at the loop header, the trait and the values
 // at the constant. Require the list, the unit struct and its impl to
 // share a file so the existing provider freshness check covers all three.
@@ -320,7 +376,8 @@ fn slice_dispatch(
     scope: u32,
     constant: &str,
     name: &str,
-) -> Option<(usize, HashSet<Def>)> {
+) -> Option<Slice> {
+    let (constant, filter) = constant.split_once(' ').unwrap_or((constant, ""));
     let caller = &index.world.symbols[*index.symbols.get(edge.src.as_str())?];
     let file = *index.by_path.get(caller.file.as_str())?;
     let at = Pos {
@@ -363,7 +420,12 @@ fn slice_dispatch(
             allowed.insert(def);
         }
     }
-    Some((index.symbol(method)?, allowed))
+    Some(Slice {
+        signature: index.symbol(method)?,
+        contract: (f, j),
+        members: allowed,
+        filter: filter.into(),
+    })
 }
 
 /// Rust Reference, "Trait objects". Preserve the original declaration
@@ -421,21 +483,24 @@ fn dispatch_hints(
             }
             Form::Method { payload, name, .. } if payload == "dispatch" => (name, false),
             Form::Method {
-                local: Some(binding),
+                local,
                 producer,
+                payload,
                 name,
                 ..
             } if signature.is_none() && !cfg::is_false(&context.cfg) => {
-                let Some(constant) = producer.strip_prefix("slice ") else {
+                let (scope, origin) = match local {
+                    Some(binding) => (binding.scope, producer),
+                    None => (context.scope, payload),
+                };
+                let Some(constant) = origin.strip_prefix("slice ") else {
                     continue;
                 };
-                let Some((sig, members)) =
-                    slice_dispatch(index, edge, binding.scope, constant, &name)
-                else {
+                let Some(slice) = slice_dispatch(index, edge, scope, constant, &name) else {
                     continue;
                 };
-                signature = Some(sig);
-                allowed = Some(members);
+                signature = Some(slice.signature);
+                allowed = Some(slice);
                 (name, false)
             }
             Form::Bound {
@@ -479,8 +544,8 @@ fn dispatch_hints(
                     continue;
                 }
             }
-            if let Some(members) = &allowed
-                && !owner.is_some_and(|def| members.contains(&def))
+            if let Some(slice) = &allowed
+                && !slice.accepts(index, file, scope, owner)
             {
                 continue;
             }

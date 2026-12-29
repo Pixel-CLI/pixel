@@ -1121,6 +1121,13 @@ envelope talks to the daemon socket directly.
   A matching input type, a named variant field or a shared borrow
   distinguishes these suggestions from identity conversions. They
   remain probable and supply no edit location for rename.
+  Rust rule 58 and graph extractor 111 restrict probable callers
+  through a constant slice of trait objects. A match guard can require
+  a particular variant and an empty slice returned by the same provider.
+  An indexed lookup can pass along a stored trait object when the key
+  and tag avoid earlier branches. Only a literal override or an inherited
+  literal default can satisfy a condition. Neither path adds a rename
+  location.
   Rust rule 57 and graph extractor 110 use a concrete generic input
   to suggest probable callers. A factory can supply a type for a field
   bound by a local trait. An associated function can receive shared

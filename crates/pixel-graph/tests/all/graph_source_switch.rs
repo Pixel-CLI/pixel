@@ -6402,3 +6402,163 @@ impl AsRef<Key> for Alternative { fn as_ref(&self)->&Key { &self.0 } }
     build_graph_from(&root, &db, RustSource::Mvp).unwrap();
     check("", false);
 }
+
+#[test]
+fn guarded_slice_dispatch_checks_defaults_keys_and_the_table_that_supplied_the_receiver() {
+    const ITEMS: &str = r#"pub enum Kind { Plain, Other }
+pub trait Render {
+    fn draw(&self) -> bool;
+    fn key(&self) -> &'static str;
+    fn kind(&self) -> Kind { Kind::Plain }
+    fn choices(&self) -> &'static [&'static str] { &[] }
+}
+pub struct A;
+pub struct B;
+pub struct C;
+pub struct D;
+impl Render for A {
+    fn draw(&self) -> bool { true }
+    fn key(&self) -> &'static str { "first" }
+}
+impl Render for B {
+    fn draw(&self) -> bool { false }
+    fn key(&self) -> &'static str { "second" }
+    fn choices(&self) -> &'static [&'static str] { &["skip"] }
+}
+impl Render for C {
+    fn draw(&self) -> bool { false }
+    fn key(&self) -> &'static str { "third" }
+    fn kind(&self) -> Kind { Kind::Other }
+}
+impl Render for D {
+    fn draw(&self) -> bool { true }
+    fn key(&self) -> &'static str { "last" }
+}
+pub const ALL: &[&dyn Render] = &[&A, &B, &C];
+"#;
+    const SOURCE: &str = r#"mod items;
+use items::{ALL, Render, Kind};
+fn show() {
+    for entry in ALL.iter() {
+        match entry.kind() {
+            Kind::Other => (),
+            Kind::Plain if !entry.choices().is_empty() => (),
+            Kind::Plain if !entry.draw() => (),
+            Kind::Plain => (),
+        }
+    }
+}
+enum Tag { Normal, Disabled }
+struct Row { item: &'static dyn Render, name: Result<&'static str, u8>, tag: Tag }
+struct Table { map: Map, rows: Vec<Row> }
+enum Lookup<'a> { Hit(&'a Row), Miss }
+enum Arg<'a> { Text(&'a str) }
+impl Table {
+    fn new() -> Table {
+        let mut data = vec![];
+        for &item in ALL.iter() {
+            data.push(Row { item, name: Ok(item.key()), tag: Tag::Normal });
+        }
+        let map = Map::new(&data);
+        Table { map, rows: data }
+    }
+    fn lookup(&self, name: &str) -> Lookup<'_> {
+        let Some(i) = self.map.find(name.as_bytes()) else { return Lookup::Miss; };
+        Lookup::Hit(&self.rows[i])
+    }
+    fn run(&self, args: Vec<Arg>) {
+        for arg in args {
+            let result = match arg {
+                Arg::Text(name) if name == "second" => { continue; }
+                Arg::Text(name) => self.lookup(name),
+            };
+            let row = match result {
+                Lookup::Hit(row) => row,
+                Lookup::Miss => continue,
+            };
+            if matches!(row.tag, Tag::Disabled) {} else if row.item.draw() {}
+        }
+    }
+}
+struct Map(Vec<&'static str>);
+impl Map {
+    fn new(data: &[Row]) -> Self { Self(data.iter().map(|r| r.name.unwrap()).collect()) }
+    fn find(&self, key: &[u8]) -> Option<usize> { self.0.iter().position(|v| v.as_bytes() == key) }
+}
+"#;
+    let (_dir, root, db) = built(RustSource::Mvp);
+    let lib = "src/lib.rs";
+    let items = "src/items.rs";
+    fs::write(root.join(items), ITEMS).unwrap();
+    fs::write(root.join(lib), SOURCE).unwrap();
+    crate::mvp_adapter::git(&root, &["add", "src"]);
+    let check = |expected: &[(&str, &[u32])]| {
+        let store = GraphStore::open(&db).unwrap();
+        for name in ["A::draw", "B::draw", "C::draw", "D::draw"] {
+            let target = store
+                .symbol_by_id(id(&store, items, name))
+                .unwrap()
+                .unwrap();
+            let hits = pixel_graph::mvp_adapter::rust_via::indirect_callers(&root, &store, &target)
+                .unwrap();
+            let mut lines = Vec::new();
+            for (edge, via) in hits {
+                assert_eq!(via, "possible implementation of Render::draw");
+                assert_eq!((edge.tier, edge.site_byte), (Tier::Probable, None));
+                lines.push(edge.site_line);
+            }
+            lines.sort_unstable();
+            let want = expected
+                .iter()
+                .find(|(k, _)| *k == name)
+                .map_or(&[][..], |(_, lines)| *lines);
+            assert_eq!(lines, want, "{name}");
+            assert!(
+                store
+                    .edges_to(target.id, Some(EdgeKind::Calls))
+                    .unwrap()
+                    .is_empty()
+            );
+            let plan = pixel_graph::rename::plan(&store, &root, &target, "repaint").unwrap();
+            assert!(!plan.files.contains_key(lib));
+        }
+    };
+    build_graph_from(&root, &db, RustSource::Mvp).unwrap();
+    check(&[("A::draw", &[8, 41]), ("C::draw", &[41])]);
+    fs::write(root.join(items), ITEMS.replace("&A, &B", "&D, &B")).unwrap();
+    check(&[]);
+    update_file(&root, &db, items).unwrap();
+    check(&[("D::draw", &[8, 41]), ("C::draw", &[41])]);
+    // A changed bypass key should remove exactly its former provider
+    // and make the previously bypassed provider reachable.
+    fs::write(
+        root.join(lib),
+        SOURCE.replace("== \"second\"", "== \"last\""),
+    )
+    .unwrap();
+    update_file(&root, &db, lib).unwrap();
+    check(&[("B::draw", &[41]), ("C::draw", &[41]), ("D::draw", &[8])]);
+    for source in [
+        SOURCE
+            .replace("entry.choices()", "entry.unknown()")
+            .replace("tag: Tag::Normal });", "tag: Tag::Normal }); data.clear();"),
+        SOURCE
+            .replace("!entry.choices()", "entry.choices()")
+            .replace("Tag::Normal", "Tag::Disabled"),
+        SOURCE
+            .replace(
+                "Kind::Plain if !entry.draw()",
+                "Kind::Other if !entry.draw()",
+            )
+            .replace("self.rows[i]", "self.rows[0]"),
+        SOURCE
+            .replace("entry.kind()", "other.kind()")
+            .replace("self.lookup(name)", "self.lookup(other)"),
+    ] {
+        fs::write(root.join(lib), source).unwrap();
+        update_file(&root, &db, lib).unwrap();
+        check(&[]);
+    }
+    build_graph_from(&root, &db, RustSource::Mvp).unwrap();
+    check(&[]);
+}

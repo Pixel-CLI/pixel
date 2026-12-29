@@ -682,6 +682,12 @@ impl<'a> Walker<'a> {
             Container::Impl(owner) | Container::Trait(owner) => {
                 let qualified = self.method_name(owner, &name);
                 let (def, uid) = self.def(SymbolKind::Method, &qualified, node);
+                if (owner.kind() == "trait_item" || owner.child_by_field_name("trait").is_some())
+                    && self.self_kind(node) == SelfKind::Ref
+                    && let Some(literal) = bindings::slices::literal(self.src, node)
+                {
+                    self.facts.outputs.push((format!("literal {uid}"), literal));
+                }
                 if owner.kind() == "impl_item" && self.self_kind(node) != SelfKind::None {
                     bindings::payload::callbacks(self.src, node, &uid, &mut self.facts.outputs);
                     if self.cfg_now().is_empty()
@@ -1805,9 +1811,11 @@ impl<'a> Walker<'a> {
                             .filter(|v| v.kind() != "identifier" || local.is_some())
                             .and_then(|v| bindings::chain(self, v))
                             .map(String::into_boxed_str),
-                        payload: value.and_then(|v|bindings::generic::receiver(self,v,&name)).or_else(||witness
-                            .and_then(|v| {
-                                bindings::payload::witness(self, v)
+                        payload: value
+                            .and_then(|v| bindings::generic::receiver(self, v, &name))
+                            .or_else(|| witness.and_then(|v| {
+                                bindings::slices::table(self, v)
+                                    .or_else(|| bindings::payload::witness(self, v))
                                     .or_else(|| bindings::parameter_bound(self, v))
                             }))
                             .or_else(|| {
@@ -1846,7 +1854,7 @@ impl<'a> Walker<'a> {
         self.receiver_test(value, value).is_some()
     }
 
-    fn receiver_test<'t>(
+    pub(super) fn receiver_test<'t>(
         &self,
         value: Node<'t>,
         mut node: Node<'t>,
