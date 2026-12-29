@@ -104,6 +104,7 @@ fn closure<'a>(src: &[u8], node: Node<'a>, name: &str) -> Option<(Node<'a>, &'st
         {
             "Vec"
         }
+        "take_while" => "Iterator",
         "and_then" | "is_some_and" | "filter" => "Option",
         "is_ok_and" => "Result",
         _ => return None,
@@ -313,6 +314,23 @@ fn binding<'a>(w: &Walker, value: Node<'a>, container: &mut &'static str) -> Opt
                 return Some(Source::Witness(key));
             }
             let (base, kind) = closure(w.src, b, &name)?;
+            if kind == "Iterator" {
+                let function = base.child_by_field_name("function")?;
+                let obj = function.child_by_field_name("value")?;
+                let method = text(w.src, function.child_by_field_name("field")?);
+                if obj.kind() != "identifier" {
+                    return None;
+                }
+                let param = super::parameter_type(w, base, obj)?;
+                let [ty] = param.layers.as_slice() else {
+                    return None;
+                };
+                let [owner] = ty.path.as_slice() else {
+                    return None;
+                };
+                return (!ty.dynamic)
+                    .then(|| Source::Witness(format!("iterator {owner} {method}")));
+            }
             if kind == "Option"
                 && let Some(function) = base.child_by_field_name("function")
                 && function
@@ -626,6 +644,38 @@ fn callback_type(src: &[u8], node: Node) -> Option<(usize, String)> {
         .then(|| (args.len(), owner.clone()))
 }
 
+// A dereference can unwrap a box only when the local still names
+// the tuple variant's component. Never project through a new binding.
+fn boxed(w: &Walker, value: Node) -> Option<String> {
+    if value.kind() != "identifier" {
+        return None;
+    }
+    let (_, binding) = local_until(w, value, &text(w.src, value), false)?;
+    let pat = binding.child_by_field_name("pattern")?;
+    if binding.kind() != "let_declaration"
+        || pat.kind() != "tuple_struct_pattern"
+        || binding.has_error()
+    {
+        return None;
+    }
+    let [variant, arg] = *named_children(pat).as_slice() else {
+        return None;
+    };
+    if arg.kind() != "identifier" || text(w.src, arg) != text(w.src, value) {
+        return None;
+    }
+    let path = segments(w.src, variant)?;
+    let (case, owner) = path.split_last()?;
+    if owner.is_empty() || types::rooted_at(&path, &generics_at(w.src, pat)) {
+        return None;
+    }
+    Some(format!(
+        "project boxed {} {} {case}",
+        w.scope_at(pat),
+        owner.join("::")
+    ))
+}
+
 pub(in crate::mvp_index::rust) fn witness(w: &Walker, mut v: Node) -> Option<String> {
     let mut container = "";
     // Keep repeated local lookups bounded even across long let chains.
@@ -635,6 +685,9 @@ pub(in crate::mvp_index::rust) fn witness(w: &Walker, mut v: Node) -> Option<Str
                 Source::Expr(expr) => expr,
                 Source::Witness(key) => return Some(key),
             },
+            "unary_expression" if container.is_empty() && v.child(0)?.kind() == "*" => {
+                return boxed(w, v.named_child(0)?);
+            }
             "reference_expression" => v.child_by_field_name("value")?,
             "parenthesized_expression" => v.named_child(0)?,
             "index_expression" if container.is_empty() => {
@@ -694,6 +747,21 @@ pub(in crate::mvp_index::rust) fn witness(w: &Walker, mut v: Node) -> Option<Str
             }
             "call_expression" => {
                 let f = v.child_by_field_name("function")?;
+                if depth == 0
+                    && let Some(field) = f.child_by_field_name("value")
+                    && field.kind() == "field_expression"
+                    && let Some(get) = field
+                        .child_by_field_name("value")?
+                        .child_by_field_name("function")
+                    && get
+                        .child_by_field_name("value")
+                        .is_some_and(|v| v.kind() == "self")
+                {
+                    let accessor = text(w.src, get.child_by_field_name("field")?);
+                    let member = text(w.src, field.child_by_field_name("field")?);
+                    let method = text(w.src, f.child_by_field_name("field")?);
+                    return Some(format!("through {accessor} {member} {method}"));
+                }
                 if container == "Result"
                     && let Some(key) = locked_field(w, v)
                 {

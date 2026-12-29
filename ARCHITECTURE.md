@@ -1121,6 +1121,12 @@ envelope talks to the daemon socket directly.
   A matching input type, a named variant field or a shared borrow
   distinguishes these suggestions from identity conversions. They
   remain probable and supply no edit location for rename.
+  Rust rule 54 and graph extractor 107 connect method calls to
+  the item of a named iterator in a take_while predicate, a field
+  under a matching cfg guard, a borrowed result reached through
+  a field, or a dereferenced boxed enum payload. The declared type
+  must agree with a single method body. These suggestions appear
+  only in `who-calls` and never supply a rename location.
   Graph extractor 106 pairs Rust caller hints with the same symbol IDs
   as direct calls. Each target's ordered hints live in `rust_caller_hints`,
   separate from edges and rename. A Rust update replaces the set because
