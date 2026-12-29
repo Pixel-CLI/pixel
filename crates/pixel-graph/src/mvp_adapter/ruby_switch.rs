@@ -5,14 +5,12 @@
 //! an unset value or `hybrid` applies [`super::ruby`] to the graph.
 //! Other values preserve the native Ruby rows byte for byte.
 //!
-//! The merge is written over this graph's own rows, and an incremental
-//! update needs those rows back: a site pixel-mvp resolved at the last
-//! build and abstains on now must get this graph's own edge again, not the
-//! one pixel-mvp no longer proves. So [`apply`] records what it removes and
-//! adds in two side tables, and [`restore`] undoes it, before the update's
-//! own passes run on the graph this resolver alone would have written; the
-//! merge is then planned again on the result. Both tables exist only in a
-//! hybrid graph, and a full build drops them ([`forget`]).
+//! A unique indexed call is written directly. The remaining merge
+//! overlays native rows. [`apply`] records the overlay in two side tables,
+//! and [`restore`] undoes it before the next update. Direct proofs are
+//! replayed from the original call sites in the files being merged again,
+//! so a withdrawn proof can fall back to a native edge. Both tables exist
+//! only in a hybrid graph, and a full build drops them ([`forget`]).
 //!
 //! An update merges again only the files whose merge may have moved
 //! ([`merge_again`]): the merge is decided file by file, so a file whose
@@ -28,7 +26,7 @@ use std::path::Path;
 use mvp_model::Graph;
 use rusqlite::params;
 
-use super::ruby::{RubyPlan, Scope, ruby_plan, ruby_plan_in};
+use super::ruby::{self, MvpSite, RubyPlan, Scope, ruby_plan};
 use super::{BoxErr, Changes, MVP_COMMIT, refresh};
 use crate::mvp_index;
 use crate::store::{EdgeKind, EdgeRow, ExecCached, GraphStore, StoreError, Tier};
@@ -548,6 +546,21 @@ pub fn merge_into(store: &GraphStore, mvp: &mvp_store::Store) -> Result<(), BoxE
     Ok(())
 }
 
+/// Finish the merge using the sites that claimed staged calls. The
+/// diagnostic shadow continues to compare the two independent answers.
+pub(crate) fn finish(
+    store: &GraphStore,
+    mvp: &mvp_store::Store,
+    scope: Scope<'_>,
+    sites: &[MvpSite],
+) -> Result<(), BoxErr> {
+    let rows = ruby::v1_rows_in(store, scope)?;
+    let plan = ruby::merge(&rows, sites, ruby::spans_in(store, scope)?);
+    apply(store, &plan)?;
+    store.meta_set(RUBY_GENERATION_KEY, &mvp.provenance()?.generation)?;
+    Ok(())
+}
+
 /// The merge again after an update, on a graph [`restore`]d to this
 /// resolver's rows (what it undid is `undo`) whose passes then moved the
 /// rows of the files `moved` ([`moved`]), the update's own files being
@@ -575,7 +588,7 @@ pub fn merge_again(
     let unplaced = undo.edges.iter().any(|r| r.path.is_none())
         || undo.unresolved.iter().any(|r| r.path.is_none());
     if changes.before.is_none() || merged_from != changes.before || unplaced {
-        return merge_into(store, mvp);
+        return replay(store, mvp, Scope::All);
     }
     let mut again: BTreeSet<String> = moved.clone();
     again.extend(batch.iter().map(|path| (*path).to_string()));
@@ -594,10 +607,13 @@ pub fn merge_again(
         .map(|f| (f.path, f.id))
         .collect();
     let files: HashSet<i64> = again.iter().filter_map(|p| ruby.get(p).copied()).collect();
-    let plan = ruby_plan_in(store, mvp, Scope::Files(&files))?;
-    apply(store, &plan)?;
-    store.meta_set(RUBY_GENERATION_KEY, &mvp.provenance()?.generation)?;
-    Ok(())
+    replay(store, mvp, Scope::Files(&files))
+}
+
+fn replay(store: &GraphStore, mvp: &mvp_store::Store, scope: Scope<'_>) -> Result<(), BoxErr> {
+    let sites = ruby::mvp_sites_in(store, mvp, scope)?;
+    crate::build::ruby_calls::resume(store, scope, &sites)?;
+    finish(store, mvp, scope, &sites)
 }
 
 /// Refreshes pixel-mvp's index of `root` under `state`, then

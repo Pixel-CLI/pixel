@@ -532,3 +532,37 @@ fn changing_a_binstub_to_ruby_also_activates_the_first_merge() {
     );
     assert_eq!(decisions(&db), decisions(&reference(&root)));
 }
+
+#[test]
+fn an_indexed_call_should_need_no_shadow_edge_and_recover_after_a_proof_is_withdrawn() {
+    let (_dir, root, db) = controllers();
+    let proven = || {
+        assert_eq!(
+            calls(&db),
+            ["DecksController#index -> BaseController#params_for @3 calls exact - params_for"]
+        );
+        // A second, probable answer to this call used to be restored and
+        // overwritten on every save, even in an unrelated file.
+        assert_eq!(
+            rows(
+                &db,
+                "SELECT op FROM ruby_hybrid_edges WHERE kind='calls' AND callee='params_for'"
+            ),
+            Vec::<String>::new(),
+            "a unique indexed call must have just one stored decision"
+        );
+    };
+    proven();
+    let patch = "config/initializers/patch.rb";
+    write(&root, patch, "BaseController.class_eval(ENV[\"X\"])\n");
+    update_file(&root, &db, patch).unwrap();
+    assert_eq!(
+        calls(&db),
+        ["DecksController#index -> BaseController#params_for @3 calls probable - params_for"]
+    );
+    assert_eq!(decisions(&db), decisions(&reference(&root)));
+    write(&root, patch, "# patch removed\n");
+    update_file(&root, &db, patch).unwrap();
+    proven();
+    assert_eq!(decisions(&db), decisions(&reference(&root)));
+}

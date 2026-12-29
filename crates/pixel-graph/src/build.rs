@@ -23,6 +23,7 @@ use crate::extract::{
 };
 use crate::imports::{PathSet, js as js_projects, resolve_import_in, ruby as ruby_projects};
 
+pub(crate) mod ruby_calls;
 mod staging;
 use crate::mvp_adapter::ruby_switch::{self, RubySource};
 use crate::mvp_adapter::{self, RustSource};
@@ -300,7 +301,8 @@ pub const EXTRACTOR_VERSION_KEY: &str = "extractor_version";
 /// 115: keep explicit Rust imports when only module fragments remain (#1349).
 /// 116: resolve Rust in source trees without Git or a root manifest (#1349).
 /// 117: use the per-site Ruby merge by default when Ruby sources exist (#1349).
-pub const EXTRACTOR_VERSION: &str = "117";
+/// 118: projected Ruby calls no longer need a second decision in the undo tables (#1349).
+pub const EXTRACTOR_VERSION: &str = "118";
 
 /// A root manifest changes crate boundaries and whether Rust can use
 /// permanent storage. Rebuild before serving either layout.
@@ -978,16 +980,23 @@ fn build_graph_batched(
 
     // Resolving writes edges and unresolved rows, never a symbol or an
     // import, so every batch reads the graph the walk stored.
-    let (calls, references) = staging::resolve_staged(&store, limits.resolve)?;
-    phases.resolve_calls_ms = millis(calls);
+    let dispatch = Instant::now();
+    let ruby_sites = ruby_index
+        .map(|index| mvp_adapter::ruby::mvp_sites(&store, &index.reader))
+        .transpose()?;
+    if let Some(sites) = &ruby_sites {
+        ruby_calls::claim(&store, sites)?;
+    }
+    let dispatch = dispatch.elapsed();
+    let (calls, references) = staging::resolve_staged(&store, limits.resolve, false)?;
+    phases.resolve_calls_ms = millis(dispatch + calls);
     let clock = Instant::now();
-    staging::clear_pending(&store)?;
     if let Some(mvp) = mvp {
         mvp_adapter::merge_into(&store, &mvp.reader)?;
         mvp.record_storage(&store)?;
     }
-    if let Some(index) = ruby_index {
-        ruby_switch::merge_into(&store, &index.reader)?;
+    if let Some((index, sites)) = ruby_index.zip(ruby_sites) {
+        ruby_switch::finish(&store, &index.reader, mvp_adapter::ruby::Scope::All, &sites)?;
     }
     phases.resolve_references_ms = millis(references + clock.elapsed());
 
@@ -2213,9 +2222,8 @@ fn write_rows_in(
     } else {
         HashMap::default()
     };
-    // A merged graph goes back to this resolver's own Ruby rows first, so
-    // every pass below decides as it would without the merge; the merge is
-    // planned again at the end, on what they wrote.
+    // Undo the overlay before applying native changes. Direct Ruby proofs
+    // are base calls, replayed against the refreshed index below.
     let (undo, prints) = if hybrid {
         let undo = ruby_switch::restore(store)?;
         // What this resolver's rows hold before the passes below: the
@@ -2303,8 +2311,9 @@ fn write_rows_in(
         staging::unstage_lang(store, "rust")?;
     }
     resolve_changed_imports(root, store, &st.importers)?;
-    staging::resolve_staged(store, staging::RESOLVE_LIMITS)?;
-    staging::clear_pending(store)?;
+    // Let the index claim Ruby calls after the refresh. Native calls in
+    // other languages and all references can still run concurrently.
+    staging::resolve_staged(store, staging::RESOLVE_LIMITS, hybrid)?;
     affected.record_changed_mixins(store, &[], &[])?;
     // Include the stored file and the importers of its current ID.
     for &(rel, _) in files {

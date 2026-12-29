@@ -239,13 +239,15 @@ fn next_batch<T>(
     Ok((groups, last))
 }
 
-/// Resolves every staged call, then every staged reference, a batch at a
+/// Consumes staged calls and references, leaving Ruby calls pending when
+/// an update is still refreshing its index. Resolve a batch at a
 /// time, each batch against an index of the per-file facts of its files and
 /// the per-name facts of the names it reads ([`BatchResolver`]). Returns the
 /// time each pass took.
 pub(super) fn resolve_staged(
     store: &GraphStore,
     limits: ResolveLimits,
+    defer_ruby: bool,
 ) -> Result<(std::time::Duration, std::time::Duration), StoreError> {
     let mut resolver = BatchResolver::new(store, limits.cache_bytes)?;
     let clock = std::time::Instant::now();
@@ -257,24 +259,25 @@ pub(super) fn resolve_staged(
         let rows = stmt.query_map([], |row| row.get::<_, i64>(0))?;
         rows.collect::<Result<_, _>>()?
     };
+    let calls_sql = if defer_ruby {
+        "SELECT id, file_id, name, enclosing_symbol_id, site_line, receiver, site_byte
+           FROM pending_calls WHERE id > ?1 AND file_id NOT IN (SELECT id FROM files WHERE lang = 'ruby')
+           ORDER BY id LIMIT ?2"
+    } else {
+        "SELECT id, file_id, name, enclosing_symbol_id, site_line, receiver, site_byte
+           FROM pending_calls WHERE id > ?1 ORDER BY id LIMIT ?2"
+    };
     let mut after = 0;
     loop {
-        let (groups, last) = next_batch(
-            store,
-            limits,
-            "SELECT id, file_id, name, enclosing_symbol_id, site_line, receiver, site_byte
-               FROM pending_calls WHERE id > ?1 ORDER BY id LIMIT ?2",
-            after,
-            |r| {
-                Ok(PendingCall {
-                    callee_name: r.get(2)?,
-                    enclosing_symbol_id: r.get(3)?,
-                    site_line: r.get(4)?,
-                    receiver: r.get(5)?,
-                    site_byte: r.get(6)?,
-                })
-            },
-        )?;
+        let (groups, last) = next_batch(store, limits, calls_sql, after, |r| {
+            Ok(PendingCall {
+                callee_name: r.get(2)?,
+                enclosing_symbol_id: r.get(3)?,
+                site_line: r.get(4)?,
+                receiver: r.get(5)?,
+                site_byte: r.get(6)?,
+            })
+        })?;
         if groups.is_empty() {
             break;
         }
@@ -339,6 +342,14 @@ pub(super) fn resolve_staged(
                 .flat_map(|f| f.references.iter().map(|r| r.name.as_str())),
         )?;
         resolve_references_in(store, &idx, &batch)?;
+    }
+    if defer_ruby {
+        store.conn().execute_batch(
+            "DELETE FROM pending_refs;
+             DELETE FROM pending_calls WHERE file_id NOT IN (SELECT id FROM files WHERE lang = 'ruby');",
+        )?;
+    } else {
+        clear_pending(store)?;
     }
     Ok((calls, clock.elapsed()))
 }
