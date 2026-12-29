@@ -4819,3 +4819,162 @@ fn loose_binary_can_import_a_manifest_library_through_its_public_export() {
     build_graph_from(&root, &db, RustSource::Mvp).unwrap();
     check(false);
 }
+
+#[test]
+fn loose_cargo_targets_share_library_lookup_but_not_rename_edges() {
+    let (_dir, root, db) = built(RustSource::Mvp);
+    let lib = "crates/work/src/lib.rs";
+    let bench = "crates/time/benches/profile.rs";
+    let example = "crates/work/examples/simple.rs";
+    let harness = "crates/work/tests/all/main.rs";
+    let child = "crates/work/tests/all/start.rs";
+    let other = "crates/time/src/lib.rs";
+    let jobs = "crates/work/src/jobs.rs";
+    let code = "use work::Job;\npub fn run(j: Job) { j.execute(); }";
+    let call = "use parallel::prelude::*;\npub fn trigger() { work::jobs::launch(); }";
+    for (path, body) in [
+        ("Cargo.toml", "[workspace]"),
+        (lib, "pub mod jobs; pub use jobs::Job;"),
+        (
+            jobs,
+            "pub struct Job; impl Job { pub fn execute(&self) {} }\npub fn launch() {} pub fn ready() {}",
+        ),
+        (bench, code),
+        (example, code),
+        (harness, "mod start;"),
+        (
+            child,
+            &format!("{code}\npub fn known() {{ work::jobs::ready(); }}"),
+        ),
+        ("crates/time/src/main.rs", "fn main() {}"),
+        ("crates/time/misc/profile.rs", code),
+        (other, call),
+    ] {
+        fs::create_dir_all(root.join(path).parent().unwrap()).unwrap();
+        fs::write(root.join(path), body).unwrap();
+    }
+    crate::mvp_adapter::git(&root, &["add", "crates", "Cargo.toml"]);
+    let build = || build_graph_from(&root, &db, RustSource::Mvp).unwrap();
+    let check = |method: &str, expected: &[(&str, &str, &str)]| {
+        let store = GraphStore::open(&db).unwrap();
+        let symbol = store
+            .symbol_by_id(id(&store, jobs, method))
+            .unwrap()
+            .unwrap();
+        let hits =
+            pixel_graph::mvp_adapter::rust_via::indirect_callers(&root, &store, &symbol).unwrap();
+        assert_eq!(hits.len(), expected.len(), "{method} {hits:?}");
+        let plan = pixel_graph::rename::plan(&store, &root, &symbol, "begin").unwrap();
+        for &(src, entry, name) in expected {
+            let (edge, via) = hits
+                .iter()
+                .find(|(e, _)| e.src_id == id(&store, src, name))
+                .unwrap();
+            assert_eq!(
+                (edge.site_line, edge.tier, edge.site_byte),
+                (2, Tier::Probable, None)
+            );
+            assert!(via.contains(entry) && via.contains(lib), "{via}");
+            assert!(!plan.files.contains_key(src));
+        }
+        assert!(
+            store
+                .edges_to(symbol.id, Some(EdgeKind::Calls))
+                .unwrap()
+                .is_empty()
+        );
+    };
+    let save = |path, body: &str| {
+        fs::write(root.join(path), body).unwrap();
+        update_file(&root, &db, path).unwrap();
+    };
+    build();
+    let all = [
+        (bench, bench, "run"),
+        (example, example, "run"),
+        (child, harness, "run"),
+    ];
+    let direct = [(other, other, "trigger")];
+    check("Job::execute", &all);
+    check("launch", &direct);
+    fs::write(root.join(harness), "").unwrap();
+    check("Job::execute", &all[..2]);
+    {
+        let store = GraphStore::open(&db).unwrap();
+        let symbol = store
+            .symbol_by_id(id(&store, jobs, "ready"))
+            .unwrap()
+            .unwrap();
+        let hits =
+            pixel_graph::mvp_adapter::rust_via::indirect_callers(&root, &store, &symbol).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].1, format!("crate root {lib}"));
+    }
+    save(harness, "");
+    check("Job::execute", &all[..2]);
+    save(harness, "mod start;");
+    check("Job::execute", &all);
+    for shadow in [
+        "use extra::prelude::*;",
+        "mod parallel { pub mod prelude { pub mod work {} } }",
+        "mod work {}",
+    ] {
+        save(other, &format!("{shadow}\n{call}"));
+        check("launch", &[]);
+    }
+    save(other, call);
+    check("launch", &direct);
+    save(lib, "pub mod jobs;");
+    check("Job::execute", &[]);
+    build();
+    check("Job::execute", &[]);
+}
+
+#[test]
+fn loose_test_driver_can_connect_two_children_without_a_library_root() {
+    let (_dir, root, db) = built(RustSource::Mvp);
+    let entry = "tests/suite.rs";
+    let src = "tests/cases.rs";
+    let dest = "tests/support.rs";
+    fs::create_dir_all(root.join("tests")).unwrap();
+    for (path, body) in [
+        ("Cargo.toml", "[workspace]"),
+        (entry, "mod support; mod cases;"),
+        (
+            src,
+            "use crate::support::Dir;\nfn setup(dir:&Dir){dir.create();}",
+        ),
+        (dest, "pub struct Dir; impl Dir { pub fn create(&self) {} }"),
+        ("src/other.rs", ""),
+        (
+            "src/main.rs",
+            "#[path=\"other.rs\"] mod extra; fn main() {}",
+        ),
+    ] {
+        fs::write(root.join(path), body).unwrap();
+    }
+    crate::mvp_adapter::git(&root, &["add", "tests", "src", "Cargo.toml"]);
+    let check = |n| {
+        let store = GraphStore::open(&db).unwrap();
+        let method = store
+            .symbol_by_id(id(&store, dest, "Dir::create"))
+            .unwrap()
+            .unwrap();
+        let hits =
+            pixel_graph::mvp_adapter::rust_via::indirect_callers(&root, &store, &method).unwrap();
+        assert_eq!(hits.len(), n);
+        if let Some((edge, via)) = hits.first() {
+            assert_eq!(
+                (edge.src_id, edge.tier, edge.site_byte),
+                (id(&store, src, "setup"), Tier::Probable, None)
+            );
+            assert!(via.contains(entry));
+        }
+    };
+    build_graph_from(&root, &db, RustSource::Mvp).unwrap();
+    check(1);
+    fs::write(root.join(entry), "mod support;").unwrap();
+    check(0);
+    update_file(&root, &db, entry).unwrap();
+    check(0);
+}

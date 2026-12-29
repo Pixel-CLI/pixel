@@ -17,19 +17,62 @@ fn package(path: &str) -> Option<(&str, String)> {
     (parent.rsplit('/').next()? == "crates").then(|| (parent, name.replace('-', "_")))
 }
 
+fn group(path: &str) -> Option<&str> {
+    match path.rfind("/crates/") {
+        Some(i) => Some(&path[..i + "/crates".len()]),
+        None => path.starts_with("crates/").then_some("crates"),
+    }
+}
+
+pub(in crate::mvp_index::rust) fn auxiliary(path: &str) -> Option<&str> {
+    let parent = group(path)?;
+    let (_, rel) = path[parent.len() + 1..].split_once('/')?;
+    matches!(
+        super::automatic_target(rel),
+        Some(super::Target::Test | super::Target::Bench | super::Target::Example)
+    )
+    .then_some(parent)
+}
+
 pub(super) fn candidates(
     files: &[SourceFile<'_>],
     packages: &[Option<usize>],
     has_libraries: bool,
 ) -> Vec<usize> {
-    let roots: Vec<_> = files
+    let mut roots: Vec<_> = files
         .iter()
         .enumerate()
         .filter(|(i, f)| packages[*i].is_none() && package(f.path).is_some())
         .map(|(i, _)| i)
         .take(MAX_BARE_ENTRIES + 1)
         .collect();
-    if (2..=MAX_BARE_ENTRIES).contains(&roots.len()) || (has_libraries && roots.len() == 1) {
+    if roots.is_empty() && !has_libraries || roots.len() > MAX_BARE_ENTRIES {
+        return Vec::new();
+    }
+    // A flat benchmark often has no child modules. Keep a separate cap
+    // on extra targets without allowing more walks over shared subtrees.
+    let extra: Vec<_> = files
+        .iter()
+        .enumerate()
+        .filter(|(i, f)| packages[*i].is_none() && auxiliary(f.path).is_some())
+        .map(|(i, _)| i)
+        .take(MAX_BARE_ENTRIES + 1)
+        .collect();
+    let branches = extra
+        .iter()
+        .filter(|&&i| {
+            files[i]
+                .facts
+                .items
+                .iter()
+                .any(|item| matches!(item.kind, ItemKind::Module { body: None, .. }))
+        })
+        .count();
+    if extra.len() <= MAX_BARE_ENTRIES && roots.len() + branches <= MAX_BARE_ENTRIES {
+        roots.extend(extra);
+        roots.sort_unstable();
+    }
+    if roots.len() >= 2 || has_libraries {
         roots
     } else {
         Vec::new()
@@ -44,7 +87,7 @@ pub fn wire(index: &mut Index<'_>, roots: &[usize]) -> Links {
     let mut exports = HashMap::default();
     for &file in roots {
         let source = &index.files[file];
-        if !source.path.ends_with("/lib.rs") {
+        if !source.path.ends_with("/src/lib.rs") {
             continue;
         }
         let Some((parent, name)) = package(source.path) else {
@@ -71,6 +114,7 @@ pub fn wire(index: &mut Index<'_>, roots: &[usize]) -> Links {
             .or_insert(Some(file));
     }
     let mut imports: HashMap<usize, HashSet<&str>> = HashMap::default();
+    let mut aliases = Vec::new();
     let owner = |file| {
         let m = index.sole_instance(file, 0)?;
         let c = index.tree.modules[m].krate.or_else(|| {
@@ -88,6 +132,14 @@ pub fn wire(index: &mut Index<'_>, roots: &[usize]) -> Links {
                 && let Some(n) = u.path.iter().find(|n| !n.is_empty())
             {
                 set.insert(n.as_str());
+                // An unresolved alias can otherwise fall through to a
+                // same-named sibling in the speculative extern prelude.
+                if let Some(local) = u.local.as_deref()
+                    && local != n
+                    && auxiliary(index.files[root].path).is_some()
+                {
+                    aliases.push((root, local));
+                }
             }
         }
         for item in &source.facts.items {
@@ -107,10 +159,15 @@ pub fn wire(index: &mut Index<'_>, roots: &[usize]) -> Links {
             imports.entry(root).or_default().insert(name);
         }
     }
+    for (root, alias) in aliases {
+        if let Some(names) = imports.get_mut(&root) {
+            names.remove(alias);
+        }
+    }
     let mut links = Links::default();
     let mut facades = Vec::new();
     for (&src, used) in &imports {
-        let Some((parent, _)) = package(index.files[src].path) else {
+        let Some(parent) = group(index.files[src].path) else {
             continue;
         };
         let Some(module) = index.sole_instance(src, 0) else {
@@ -327,11 +384,7 @@ pub fn function_hints(index: &Index<'_>, proven: &[Option<usize>]) -> Vec<mvp_mo
                 return None;
             }
             let source = index.files[origin].path;
-            let group = match source.rfind("/crates/") {
-                Some(i) => &source[..i + "/crates".len()],
-                None if source.starts_with("crates/") => "crates",
-                None => return None,
-            };
+            let group = group(source)?;
             let lib = (*libraries.get(&(group, krate.clone()))?)?;
             let module = index.sole_instance(origin, 0)?;
             match index.extern_crate(module, krate) {
