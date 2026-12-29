@@ -2112,3 +2112,81 @@ fn c10_rust_bare_module_requires_agreement_between_declared_parents() {
         files.reverse();
     }
 }
+
+#[test]
+fn c10_rust_fragment_preserves_explicit_crate_imports_without_a_driver() {
+    // Removing the crate driver from a source snapshot must not turn a
+    // rename of login into an edit of just its definition.
+    let caller = "use crate::login::login;\npub fn go(){ login(); }";
+    let target = "pub fn login() {}";
+    let files = [("caller.rs", caller), ("login.rs", target)];
+    let login = Some("login.rs#login#function");
+    assert_eq!(calls(&files), [edge("go", "login", login)]);
+    assert_eq!(
+        imports(&files),
+        [edge("caller.rs", "crate::login::login", login)]
+    );
+    // Do not infer a binding from a filename in an incomplete package,
+    // a conflicting module layout or a source with hidden declarations.
+    for extra in [
+        ("Cargo.toml", APP),
+        ("lib.rs", "mod caller;"),
+        ("main.rs", ""),
+        ("login/mod.rs", target),
+        ("src/login.rs", target),
+        ("driver.rs", "#[path = \"login.rs\"] mod other;"),
+        ("generated.rs", "include!(\"caller.rs\");"),
+    ] {
+        let cases = [files[0], files[1], extra];
+        assert!(calls(&cases).iter().all(|e| e.2.is_none()), "{extra:?}");
+    }
+    for variant in [
+        "pub fn go() { login(); }",
+        "use another::login; pub fn go(){ login(); }",
+        "use crate::login::*; pub fn go(){ login(); }",
+        "use crate::login::login; pub fn go(){ use other::login; login(); }",
+    ] {
+        let cases = [("caller.rs", variant), files[1]];
+        assert!(calls(&cases).iter().all(|e| e.2.is_none()), "{variant}");
+    }
+    assert_eq!(
+        calls(&[files[0], ("login.rs", "fn login() {}")]),
+        [edge("go", "login", None)]
+    );
+}
+
+#[test]
+fn c10_rust_fragment_keeps_nested_imports_when_the_module_driver_returns() {
+    let mut files = vec![
+        (
+            "src/auth/session.rs",
+            "use crate::auth::login::check;\nuse crate::types::Config;\npub fn go(_: &Config){ check(); }",
+        ),
+        ("src/auth/login.rs", "pub fn check() {}"),
+        ("src/types.rs", "pub struct Config {}"),
+    ];
+    let check = Some("src/auth/login.rs#check#function");
+    // A present parent file without a declaration rules out its child.
+    let mut blocked = files.clone();
+    blocked.push(("src/auth.rs", "pub fn unrelated() {}"));
+    assert_eq!(calls(&blocked), [edge("go", "check", None)]);
+    for declared in [false, true] {
+        if declared {
+            files.push(("src/lib.rs", "mod auth; mod types;"));
+            files.push(("src/auth/mod.rs", "mod login; mod session;"));
+        }
+        assert_eq!(calls(&files), [edge("go", "check", check)], "{declared}");
+        assert_eq!(
+            imports(&files),
+            [
+                edge("src/auth/session.rs", "crate::auth::login::check", check),
+                edge(
+                    "src/auth/session.rs",
+                    "crate::types::Config",
+                    Some("src/types.rs#Config#struct")
+                ),
+            ],
+            "{declared}"
+        );
+    }
+}

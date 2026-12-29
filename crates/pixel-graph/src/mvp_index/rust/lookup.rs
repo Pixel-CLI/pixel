@@ -647,7 +647,49 @@ impl Index<'_> {
 
     /// A `use` path at `pos` (see [`Index::lookup`] for what changes).
     pub fn use_path(&self, pos: Pos, path: &[String], ns: Ns, depth: u32) -> Res {
+        if let Some(dir) = self.tree.fragment_dir
+            && self.world.unread.is_empty()
+            && depth <= DEPTH
+            && let Some((module, name)) = self.fragment_import(pos, dir, path)
+        {
+            return self.in_module(module, name, ns, depth + 1, pos.module);
+        }
         self.walk(pos, path, ns, depth, true)
+    }
+
+    /// Rust Reference, "Use declarations" and "Module source filenames".
+    /// Reuse normal visibility and namespace lookup for an explicit
+    /// absolute import. Never infer a module from the callee's name alone.
+    fn fragment_import<'p>(
+        &self,
+        pos: Pos,
+        dir: &str,
+        path: &'p [String],
+    ) -> Option<(ModId, &'p str)> {
+        let [root, parts @ .., name] = path else {
+            return None;
+        };
+        if root != "crate" || parts.is_empty() || pos.scope != 0 {
+            return None;
+        }
+        let source = &self.files[pos.file];
+        let [Entry::Use(i)] = source.names.get(&0)?.get(name)?.as_slice() else {
+            return None;
+        };
+        let leaf = &source.facts.uses[*i as usize];
+        if leaf.path != path
+            || !leaf.cfg.is_empty()
+            || !source.missing_root_name(path, Some(*i as usize))
+        {
+            return None;
+        }
+        let file = *self
+            .by_path
+            .get(format!("{dir}{}.rs", parts.join("/")).as_str())?;
+        if file == pos.file {
+            return None;
+        }
+        Some((self.sole_instance(file, 0)?, name))
     }
 
     fn walk(&self, pos: Pos, path: &[String], ns: Ns, depth: u32, import: bool) -> Res {

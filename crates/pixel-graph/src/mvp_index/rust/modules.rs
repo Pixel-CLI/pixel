@@ -87,6 +87,8 @@ pub struct Module {
 
 #[derive(Debug, Default)]
 pub struct Tree {
+    /// Conventional source directory for a snapshot of loose modules.
+    pub fragment_dir: Option<&'static str>,
     /// File -> (parent file, declaration) for literal file-scope modules.
     /// Two declarations leave no single context to try.
     literal: HashMap<usize, Option<(usize, usize)>>,
@@ -177,6 +179,33 @@ pub fn applies(kind: DepKind, target: Target) -> bool {
 }
 
 impl Tree {
+    /// A nested mod.rs can name its children as a standalone driver
+    /// but cannot be their root if it lacks an unconditional import's
+    /// first name. Keep every viable interpretation, including ties.
+    fn filter_fragment_roots(&mut self, files: &[SourceFile<'_>]) {
+        for (&(file, scope), instances) in &mut self.at {
+            if scope != 0 || instances.len() < 2 {
+                continue;
+            }
+            let possible = |&id: &ModId| {
+                let Some(krate) = self.modules[id].krate else {
+                    return true;
+                };
+                let root = self.modules[self.crates[krate].root].file;
+                file == root
+                    || !files[root].path.ends_with("/mod.rs")
+                    || !files[file].facts.uses.iter().any(|u| {
+                        u.scope == 0
+                            && u.cfg.is_empty()
+                            && files[root].missing_root_name(&u.path, None)
+                    })
+            };
+            if instances.iter().any(possible) {
+                instances.retain(possible);
+            }
+        }
+    }
+
     /// The dependencies of `package` that give its code the crate name
     /// `name`.
     pub fn externs_named(&self, package: usize, name: &str) -> impl Iterator<Item = &Extern> {
@@ -325,6 +354,9 @@ pub fn build(
         tree: Tree::default(),
         visited: HashSet::default(),
     };
+    if manifests.is_empty() {
+        builder.tree.fragment_dir = fragment_dir(files, &builder.by_path);
+    }
     let mut targets: Vec<(usize, Target, usize)> = Vec::new();
     for (index, file) in files.iter().enumerate() {
         let Some(package) = builder.package_of[index] else {
@@ -404,6 +436,9 @@ pub fn build(
             builder.grow(module);
         }
     }
+    if possible.is_empty() && manifests.is_empty() && entries.len() > 1 {
+        builder.tree.filter_fragment_roots(files);
+    }
     builder.literal_parents();
     builder.exported_macros();
     externs(manifests, dependencies, &mut builder.tree);
@@ -442,6 +477,41 @@ fn possible_entries(files: &[SourceFile<'_>], packages: &[Option<usize>]) -> Vec
         }
     }
     entries
+}
+
+/// The graph also indexes source fragments with no crate driver. Only
+/// infer a layout if all Rust files fit one conventional tree. A driver,
+/// module declaration or generated item leaves the ordinary rules in charge.
+fn fragment_dir(files: &[SourceFile<'_>], by_path: &HashMap<&str, usize>) -> Option<&'static str> {
+    let dir = if files.first()?.path.starts_with("src/") {
+        "src/"
+    } else {
+        ""
+    };
+    for file in files {
+        let path = file.path.strip_prefix(dir)?;
+        // An existing parent without a mod declaration contradicts
+        // the inferred layout (auth.rs cannot supply auth/login.rs).
+        if path
+            .match_indices('/')
+            .any(|(i, _)| by_path.contains_key(format!("{dir}{}.rs", &path[..i]).as_str()))
+            || (dir.is_empty() && path.contains('/'))
+            || matches!(
+                path.rsplit('/').next(),
+                Some("lib.rs" | "main.rs" | "mod.rs" | "build.rs")
+            )
+            || !file.facts.macro_calls.is_empty()
+            || !file.facts.attributes.is_empty()
+            || file
+                .facts
+                .items
+                .iter()
+                .any(|i| matches!(i.kind, ItemKind::Module { .. }))
+        {
+            return None;
+        }
+    }
+    Some(dir)
 }
 
 /// Rust Reference, "Module source filenames". With no target metadata
