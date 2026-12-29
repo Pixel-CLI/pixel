@@ -566,3 +566,76 @@ fn an_indexed_call_should_need_no_shadow_edge_and_recover_after_a_proof_is_withd
     proven();
     assert_eq!(decisions(&db), decisions(&reference(&root)));
 }
+
+#[test]
+fn a_paired_multiline_call_should_keep_its_offset_when_a_proof_returns() {
+    let (_dir, root, db) = controllers();
+    let path = "app/controllers/decks_controller.rb";
+    let caller = "class DecksController < BaseController\n  def index\n    self\n      .params_for\n  end\nend\n";
+    write(&root, path, caller);
+    update_file(&root, &db, path).unwrap();
+    // The statement starts on line 3, the method token on line 4.
+    let offset = caller.find("params_for").unwrap();
+    let check = |tier: &str| {
+        assert_eq!(
+            rows(
+                &db,
+                "SELECT d.qualified || ' ' || e.tier || ' ' || e.site_line || ' ' || e.site_byte FROM edges e JOIN symbols d ON d.id=e.dst_id WHERE e.callee='params_for'"
+            ),
+            [format!("BaseController#params_for {tier} 3 {offset}")]
+        );
+        assert!(
+            rows(
+                &db,
+                "SELECT op FROM ruby_hybrid_edges WHERE callee='params_for'"
+            )
+            .is_empty(),
+            "a unique split call should not need a second decision"
+        );
+        assert_eq!(decisions(&db), decisions(&reference(&root)));
+    };
+    check("exact");
+    let patch = "config/initializers/patch.rb";
+    write(&root, patch, "BaseController.class_eval(ENV[\"X\"])\n");
+    update_file(&root, &db, patch).unwrap();
+    check("probable");
+    write(&root, patch, "# patch removed\n");
+    update_file(&root, &db, patch).unwrap();
+    check("exact");
+}
+
+#[test]
+fn a_paired_external_target_should_keep_the_site_without_storing_a_disproven_guess() {
+    let (_dir, root, db) = built(RubySource::Hybrid);
+    // The index sees Card's generated accessor. There is no matching
+    // graph symbol and guessing Book#title would mislead who-calls.
+    let check = || {
+        assert_eq!(
+            rows(
+                &db,
+                "SELECT name FROM unresolved_calls WHERE name='title' AND site_line=8"
+            ),
+            ["title"]
+        );
+        assert!(rows(&db, "SELECT op FROM ruby_hybrid_edges WHERE callee='title'").is_empty());
+    };
+    check();
+    let path = "app/models/card.rb";
+    let body = fs::read_to_string(root.join(path)).unwrap();
+    write(
+        &root,
+        path,
+        &body.replace("attr_accessor *FIELDS", "# removed"),
+    );
+    update_file(&root, &db, path).unwrap();
+    assert_eq!(decisions(&db), decisions(&reference(&root)));
+    assert!(
+        calls(&db)
+            .iter()
+            .any(|e| e.contains("Card#label -> Book#title @8 calls probable"))
+    );
+    write(&root, path, &body);
+    update_file(&root, &db, path).unwrap();
+    check();
+    assert_eq!(decisions(&db), decisions(&reference(&root)));
+}

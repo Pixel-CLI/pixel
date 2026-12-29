@@ -1287,28 +1287,34 @@ envelope talks to the daemon socket directly.
     wait for it (`write_rows_with`): on this repository (`bb4991fe`,
     `dev-release` build) that refresh is about 0.55 s of a one-file save,
     and `.pixel/` holds about 44 MB more.
-- Graph extractor 118 dispatches Ruby calls by site. The builder reads
+- Graph extractor 119 dispatches Ruby calls by site. The builder reads
   `PIXEL_GRAPH_SOURCE_RUBY` through `pixel_graph::mvp_adapter::ruby_switch`.
   Unset or `hybrid` enables the merge. Use `v1` for the previous resolver.
   Other explicit values disable the merge. Without Ruby files the graph
   records `ruby=waiting for source` and waits for the first Ruby save.
   Full and incremental builds refresh the index in `.pixel/.pixel-mvp/`
   at the root of a Git worktree, including one without a Cargo manifest.
-  A single indexed target with a corresponding graph symbol and exactly
-  one staged call at that file, line and name takes precedence. The builder
-  writes the exact edge directly, preserving the caller, receiver, original
-  spelling and byte position. Top-level calls with no caller stay pending.
+  Staged calls and stored rows use the same pairing rule. Match file,
+  line and name first. Within a caller, pair the remaining occurrences
+  of each name in source order only when the counts agree and each
+  method token is on or after the corresponding expression's first line.
+  For one staged call with a caller and one proven target, the builder
+  keeps the original spelling, receiver and byte position. It writes an
+  exact edge if the graph has the symbol and an unresolved site otherwise.
   The native resolver handles the remaining calls and references.
-  The per-site merge (`mvp_adapter::ruby`, ADR-0037) still handles mixed
-  evidence, calls split over lines, unmatched symbols and index-only sites.
-  A target absent from this graph leaves an unresolved row. References
-  stay probable. The merge records its changes in `ruby_hybrid_edges`
-  and `ruby_hybrid_unresolved`, with the file of each site.
+  The per-site merge (`mvp_adapter::ruby`, ADR-0037) handles mixed
+  evidence and index-only sites. A line-only proof cannot choose among
+  distinct byte positions. References stay probable. The merge records
+  its changes in `ruby_hybrid_edges` and `ruby_hybrid_unresolved`, with
+  the file of each site. For view helpers, `who-calls` checks the
+  original unresolved token and verifies the delegation in the matching
+  index generation. This evidence does not depend on the undo log.
   On an edit, `write_rows` undoes those changes and holds staged Ruby
   calls until the background refresh finishes. In affected files it
-  replays existing exact calls and every position at a newly proved key
-  (`ruby_switch::merge_again`). This recovers the native answer if a
-  separate file withdraws the proof without editing the caller.
+  replays exact and unresolved calls, plus probable calls whose names
+  have indexed proofs in that file (`ruby_switch::merge_again`). This
+  recovers the native answer if a separate file withdraws the proof
+  without editing the caller.
   The merge is decided per file, so only the
   files whose merge may have moved are planned again: the update's own,
   those whose rows the passes moved (a multiset hash of each Ruby file's

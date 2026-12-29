@@ -553,9 +553,10 @@ pub(crate) fn finish(
     mvp: &mvp_store::Store,
     scope: Scope<'_>,
     sites: &[MvpSite],
+    enclosing: impl Fn(i64, u32) -> Option<i64>,
 ) -> Result<(), BoxErr> {
     let rows = ruby::v1_rows_in(store, scope)?;
-    let plan = ruby::merge(&rows, sites, ruby::spans_in(store, scope)?);
+    let plan = ruby::merge(&rows, sites, enclosing);
     apply(store, &plan)?;
     store.meta_set(RUBY_GENERATION_KEY, &mvp.provenance()?.generation)?;
     Ok(())
@@ -612,8 +613,9 @@ pub fn merge_again(
 
 fn replay(store: &GraphStore, mvp: &mvp_store::Store, scope: Scope<'_>) -> Result<(), BoxErr> {
     let sites = ruby::mvp_sites_in(store, mvp, scope)?;
-    crate::build::ruby_calls::resume(store, scope, &sites)?;
-    finish(store, mvp, scope, &sites)
+    let enclosing = ruby::spans_in(store, scope)?;
+    crate::build::ruby_calls::resume(store, scope, &sites, &enclosing)?;
+    finish(store, mvp, scope, &sites, enclosing)
 }
 
 /// Refreshes pixel-mvp's index of `root` under `state`, then
