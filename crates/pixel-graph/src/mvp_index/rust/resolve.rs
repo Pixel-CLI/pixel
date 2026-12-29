@@ -225,6 +225,7 @@ pub fn resolve(
 }
 
 struct Provider {
+    implementation: (usize, u32),
     id: usize,
     owner: Option<Def>,
 }
@@ -298,10 +299,11 @@ fn trait_providers(index: &Index<'_>) -> HashMap<usize, Vec<Provider>> {
                     }
                     _ => None,
                 };
-                providers
-                    .entry(sig)
-                    .or_default()
-                    .push(Provider { id, owner });
+                providers.entry(sig).or_default().push(Provider {
+                    id,
+                    owner,
+                    implementation: (file, assoc.owner),
+                });
             }
         }
     }
@@ -403,8 +405,19 @@ fn dispatch_hints(
             continue;
         };
         let mut allowed = None;
+        let mut guard = None;
         let mut signature = *answer;
         let (name, projected) = match context.form {
+            Form::Method { payload, name, .. } if payload.ends_with(" dispatch") => {
+                guard = payload
+                    .strip_prefix("ok ")
+                    .and_then(|p| p.strip_suffix(" dispatch"))
+                    .map(str::to_owned);
+                if guard.is_none() {
+                    continue;
+                }
+                (name, false)
+            }
             Form::Method { payload, name, .. } if payload == "dispatch" => (name, false),
             Form::Method {
                 local: Some(binding),
@@ -446,7 +459,25 @@ fn dispatch_hints(
         if mvp_model::leaf(&decl.name) != name {
             continue;
         }
-        for &Provider { id, owner } in targets {
+        for &Provider {
+            id,
+            owner,
+            implementation: (file, scope),
+        } in targets
+        {
+            if let Some(method) = &guard {
+                let facts = &index.files[file].facts;
+                if !facts.assocs.iter().any(|a| {
+                    a.owner == scope
+                        && a.name == *method
+                        && a.cfg.is_empty()
+                        && facts.outputs.iter().any(|(key, n)| {
+                            n == method && key.strip_prefix("success ") == Some(&a.uid)
+                        })
+                }) {
+                    continue;
+                }
+            }
             if let Some(members) = &allowed
                 && !owner.is_some_and(|def| members.contains(&def))
             {

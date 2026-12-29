@@ -234,6 +234,41 @@ pub(crate) fn binding_origin<'a>(src: &[u8], node: Node<'a>) -> Option<Node<'a>>
         .map(|(_, origin)| origin)
 }
 
+// Rust Reference, "Block expressions" and "Match expressions". Only
+// follow tail expressions. An unrelated Ok inside a closure or an
+// intermediate statement says nothing about the method's result.
+fn returns_ok(src: &[u8], node: Node, depth: usize) -> bool {
+    if depth >= MAX_NESTING || node.has_error() {
+        return false;
+    }
+    match node.kind() {
+        "call_expression" => node
+            .child_by_field_name("function")
+            .is_some_and(|f| text(src, f) == "Ok"),
+        "block" | "expression_statement" => {
+            if node.kind() == "expression_statement"
+                && node.child(1).is_some_and(|c| c.kind() == ";")
+            {
+                return false;
+            }
+            named_children(node)
+                .into_iter()
+                .rev()
+                .find(|c| !c.is_extra())
+                .is_some_and(|n| returns_ok(src, n, depth + 1))
+        }
+        "match_expression" => node.child_by_field_name("body").is_some_and(|body| {
+            named_children(body).iter().any(|arm| {
+                attribute_items(*arm).is_empty()
+                    && arm
+                        .child_by_field_name("value")
+                        .is_some_and(|n| returns_ok(src, n, depth + 1))
+            })
+        }),
+        _ => false,
+    }
+}
+
 impl<'a> Walker<'a> {
     fn new(src: &'a [u8]) -> Walker<'a> {
         Walker {
@@ -649,6 +684,18 @@ impl<'a> Walker<'a> {
                 let (def, uid) = self.def(SymbolKind::Method, &qualified, node);
                 if owner.kind() == "impl_item" && self.self_kind(node) != SelfKind::None {
                     bindings::payload::callbacks(self.src, node, &uid, &mut self.facts.outputs);
+                    if owner.child_by_field_name("trait").is_some()
+                        && node
+                            .child_by_field_name("return_type")
+                            .is_some_and(|ty| compact(self.src, ty).starts_with("Result<"))
+                        && node
+                            .child_by_field_name("body")
+                            .is_some_and(|body| returns_ok(self.src, body, 0))
+                    {
+                        self.facts
+                            .outputs
+                            .push((format!("success {uid}"), name.clone()));
+                    }
                 }
                 self.push_assoc(node, name, uid, true);
                 def
@@ -1749,9 +1796,8 @@ impl<'a> Walker<'a> {
                                     && matches!(ty.layers.as_slice(), [t] if t.dynamic && t.args.is_empty())
                                     && let Some(v) = value
                                     && v.kind() == "identifier"
-                                    && !self.receiver_guarded(v)
                                 {
-                                    return Some("dispatch".to_owned());
+                                    return self.dispatch(v);
                                 }
                                 None
                             })
@@ -1778,8 +1824,15 @@ impl<'a> Walker<'a> {
     // trait. For example, a provider whose enabled() always returns
     // false cannot receive a draw() guarded by that condition.
     pub(super) fn receiver_guarded(&self, value: Node) -> bool {
+        self.receiver_test(value, value).is_some()
+    }
+
+    fn receiver_test<'t>(
+        &self,
+        value: Node<'t>,
+        mut node: Node<'t>,
+    ) -> Option<(Node<'t>, Node<'t>)> {
         let name = text(self.src, value);
-        let mut node = value;
         while let Some(parent) = node.parent() {
             let field = match parent.kind() {
                 "function_item" => break,
@@ -1796,11 +1849,47 @@ impl<'a> Walker<'a> {
                     .split(|c: char| !c.is_alphanumeric() && c != '_')
                     .any(|word| word == name)
             {
-                return true;
+                return Some((node, test));
             }
             node = parent;
         }
-        false
+        None
+    }
+
+    fn dispatch(&self, value: Node) -> Option<String> {
+        let Some((node, test)) = self.receiver_test(value, value) else {
+            return Some("dispatch".to_owned());
+        };
+        let parent = node.parent()?;
+        // Only an unconditional first Ok arm on this same trait
+        // parameter can be paired with an implementation witness.
+        if self.receiver_test(value, parent).is_some()
+            || parent.kind() != "match_expression"
+            || test.kind() != "call_expression"
+        {
+            return None;
+        }
+        let method = test.child_by_field_name("function")?;
+        let receiver = method.child_by_field_name("value")?;
+        if text(self.src, receiver) != text(self.src, value)
+            || binding_origin(self.src, receiver)? != binding_origin(self.src, value)?
+        {
+            return None;
+        }
+        let arm = named_children(node).into_iter().find(|n| !n.is_extra())?;
+        let pattern = arm.child_by_field_name("pattern")?;
+        let body = arm.child_by_field_name("value")?;
+        let pat = compact(self.src, pattern);
+        let binding = pat.strip_prefix("Ok(")?.strip_suffix(')')?;
+        if !binding.chars().all(|c| c.is_alphanumeric() || c == '_')
+            || !attribute_items(arm).is_empty()
+            || body.start_byte() > value.start_byte()
+            || body.end_byte() < value.end_byte()
+        {
+            return None;
+        }
+        let op = text(self.src, method.child_by_field_name("field")?);
+        Some(format!("ok {op} dispatch"))
     }
 
     fn path_argument(&self, call: Node, path: &[String]) -> Argument {
@@ -2357,7 +2446,7 @@ fn proc_macros(src: &[u8], item: Node, function: &str) -> Vec<ProcMacro> {
 }
 
 /// The attribute items right before `node`, comments skipped.
-pub(super) fn attribute_items(node: Node) -> Vec<Node> {
+pub(crate) fn attribute_items(node: Node) -> Vec<Node> {
     let mut out = Vec::new();
     let mut sibling = node.prev_named_sibling();
     while let Some(previous) = sibling {

@@ -291,7 +291,8 @@ pub const EXTRACTOR_VERSION_KEY: &str = "extractor_version";
 /// 106: publish Rust caller hints alongside the graph generation (#1349).
 /// 107: refresh Rust caller suggestions from declared projections (#1349).
 /// 108: refresh Rust caller suggestions from explicit imports (#1349).
-pub const EXTRACTOR_VERSION: &str = "108";
+/// 109: refresh Rust caller suggestions for successful trait results (#1349).
+pub const EXTRACTOR_VERSION: &str = "109";
 
 /// A full build alone chooses the Rust resolver. The unavailable marker
 /// cannot distinguish a missing Cargo.toml from a failed index refresh
