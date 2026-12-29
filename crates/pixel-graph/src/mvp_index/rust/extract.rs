@@ -1103,6 +1103,7 @@ impl<'a> Walker<'a> {
         let kind = ItemKind::Struct {
             fields: self.declared_fields(node),
             value,
+            tuple: value && node.child_by_field_name("body").is_some(),
             derives,
             plain_default,
         };

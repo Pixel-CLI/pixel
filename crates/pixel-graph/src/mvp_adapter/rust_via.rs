@@ -27,10 +27,17 @@ pub fn indirect_callers(
     store: &GraphStore,
     target: &SymbolRow,
 ) -> Result<Vec<(EdgeRow, String)>, StoreError> {
-    if !matches!(target.kind, SymbolKind::Function | SymbolKind::Method)
-        || !super::rust_is_walled(store)?
+    if !matches!(
+        target.kind,
+        SymbolKind::Function | SymbolKind::Method | SymbolKind::Struct
+    ) || !super::rust_is_walled(store)?
     {
         return Ok(vec![]);
+    }
+    if target.kind == SymbolKind::Struct {
+        let mut hits = Vec::new();
+        add_index_hints(root, store, target, &mut hits)?;
+        return Ok(hits);
     }
     if target.kind == SymbolKind::Method && target.name == "drop" {
         return destructor::callers(root, store, target);

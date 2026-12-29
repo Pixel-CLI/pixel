@@ -5383,3 +5383,266 @@ mod custom {
     update_file(&root, &db, model).unwrap();
     check(&[8, 13]);
 }
+
+// A projected call is useful to who-calls alone. Even if rename
+// edits an import in the same file it must leave the call site alone.
+fn check_layout_call(
+    root: &Path,
+    db: &Path,
+    (path, target): (&str, &str),
+    (file, caller, line): (&str, &str, u32),
+    route: &[&str],
+    expected: usize,
+) {
+    let store = GraphStore::open(db).unwrap();
+    let symbol = store
+        .symbol_by_id(id(&store, path, target))
+        .unwrap()
+        .unwrap();
+    let hits = pixel_graph::mvp_adapter::rust_via::indirect_callers(root, &store, &symbol).unwrap();
+    assert_eq!(hits.len(), expected, "{hits:?}");
+    if let Some((edge, via)) = hits.first() {
+        assert_eq!(
+            (edge.src_id, edge.site_line, edge.tier, edge.site_byte),
+            (id(&store, file, caller), line, Tier::Probable, None)
+        );
+        assert_eq!(via, &format!("crate root {}", route.join(" -> ")));
+    }
+    assert!(
+        store
+            .edges_to(symbol.id, Some(EdgeKind::Calls))
+            .unwrap()
+            .is_empty()
+    );
+    let plan = pixel_graph::rename::plan(&store, root, &symbol, "Replaced").unwrap();
+    assert!(
+        plan.files
+            .get(file)
+            .is_none_or(|edits| edits.iter().all(|edit| edit.line != line))
+    );
+}
+
+#[test]
+fn loose_layout_constructors_need_a_tuple_and_a_live_module_route() {
+    let (_dir, root, db) = built(RustSource::Mvp);
+    let entry = "crates/app/src/main.rs";
+    let caller = "crates/app/src/send.rs";
+    let dest = "crates/app/src/packet.rs";
+    let code = "use crate::packet::data::Packet;\npub fn send() { let _ = Packet(7); }";
+    let module = "mod send; mod packet; fn main() {}\nmacro_rules! init { () => {} } init!();";
+    let tuple = "pub mod data { pub struct Packet(pub u8); }";
+    fs::create_dir_all(root.join("crates/app/src")).unwrap();
+    for (file, body) in [
+        ("Cargo.toml", "[workspace]"),
+        (entry, module),
+        (caller, code),
+        (dest, tuple),
+    ] {
+        fs::write(root.join(file), body).unwrap();
+    }
+    crate::mvp_adapter::git(&root, &["add", "crates", "Cargo.toml"]);
+    let build = || build_graph_from(&root, &db, RustSource::Mvp).unwrap();
+    let save = |path, text: &str| {
+        fs::write(root.join(path), text).unwrap();
+        update_file(&root, &db, path).unwrap();
+    };
+    let check = |count| {
+        check_layout_call(
+            &root,
+            &db,
+            (dest, "Packet"),
+            (caller, "send", 2),
+            &[entry],
+            count,
+        );
+    };
+    build();
+    check(1);
+    fs::write(root.join(entry), "mod send; fn main() {}").unwrap();
+    check(0);
+    save(entry, "mod send; fn main() {}");
+    check(0);
+    save(entry, module);
+    check(1);
+    save(dest, "pub mod data { pub struct Packet; }");
+    check(0);
+    build();
+    check(0);
+    save(dest, tuple);
+    check(1);
+    save(
+        caller,
+        &code.replace("let _", "let Packet = |x: u8| x; let _"),
+    );
+    check(0);
+    save(caller, code);
+    check(1);
+    // Restoring Cargo's package must replace the suggestion with a
+    // direct edge even though no Rust file has changed.
+    let manifest = "crates/app/Cargo.toml";
+    fs::write(
+        root.join(manifest),
+        "[package]\nname='app'\nversion='0.1.0'\n",
+    )
+    .unwrap();
+    crate::mvp_adapter::git(&root, &["add", manifest]);
+    update_file(&root, &db, manifest).unwrap();
+    let direct = || {
+        let store = GraphStore::open(&db).unwrap();
+        let symbol = store
+            .symbol_by_id(id(&store, dest, "Packet"))
+            .unwrap()
+            .unwrap();
+        let calls = store.edges_to(symbol.id, Some(EdgeKind::Calls)).unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(
+            (calls[0].src_id, calls[0].tier),
+            (id(&store, caller, "send"), Tier::Exact)
+        );
+        assert!(
+            pixel_graph::mvp_adapter::rust_via::indirect_callers(&root, &store, &symbol)
+                .unwrap()
+                .is_empty()
+        );
+    };
+    direct();
+    build();
+    direct();
+}
+
+#[test]
+fn loose_layout_children_in_a_test_driver_inherit_the_library_imports() {
+    let (_dir, root, db) = built(RustSource::Mvp);
+    let lib = "crates/jobs/src/lib.rs";
+    let facade = "crates/work/src/lib.rs";
+    let driver = "crates/jobs/tests/suite.rs";
+    let child = "crates/jobs/tests/run.rs";
+    let export = "pub extern crate work_jobs as jobs;";
+    for (file, body) in [
+        ("Cargo.toml", "[workspace]"),
+        (
+            lib,
+            "pub struct Job; impl Job { pub fn new() -> Self { Job } }",
+        ),
+        (facade, export),
+        (driver, "mod run;"),
+        (child, "use work_jobs::Job;\nfn start() { Job::new(); }"),
+    ] {
+        fs::create_dir_all(root.join(file).parent().unwrap()).unwrap();
+        fs::write(root.join(file), body).unwrap();
+    }
+    crate::mvp_adapter::git(&root, &["add", "crates", "Cargo.toml"]);
+    let check = |count| {
+        check_layout_call(
+            &root,
+            &db,
+            (lib, "Job::new"),
+            (child, "start", 2),
+            &[driver, facade, lib],
+            count,
+        );
+    };
+    build_graph_from(&root, &db, RustSource::Mvp).unwrap();
+    check(1);
+    fs::write(root.join(facade), "").unwrap();
+    check(0);
+    update_file(&root, &db, facade).unwrap();
+    check(0);
+    fs::write(root.join(facade), export).unwrap();
+    update_file(&root, &db, facade).unwrap();
+    check(1);
+    let other = "crates/jobs/tests/other.rs";
+    fs::write(root.join(other), "mod run;").unwrap();
+    crate::mvp_adapter::git(&root, &["add", other]);
+    update_file(&root, &db, other).unwrap();
+    check(0);
+    build_graph_from(&root, &db, RustSource::Mvp).unwrap();
+    check(0);
+}
+
+#[test]
+fn loose_layout_self_calls_can_stay_inside_the_inferred_example_crate() {
+    let (_dir, root, db) = built(RustSource::Mvp);
+    let lib = "crates/jobs/src/lib.rs";
+    let driver = "crates/jobs/examples/demo.rs";
+    let worker = "crates/jobs/examples/worker/mod.rs";
+    let harness = "mod worker; struct Task; impl Task { fn flush(&self) {} }";
+    for (file, body) in [
+        ("Cargo.toml", "[workspace]"),
+        (lib, "pub fn launch() {}"),
+        (driver, harness),
+        (
+            worker,
+            "use super::Task;\nimpl Task { fn run(&mut self) { jobs::launch(); self.flush(); } }",
+        ),
+        (
+            "src/main.rs",
+            "macro_rules! init { () => {} } init!(); fn main() {}",
+        ),
+    ] {
+        fs::create_dir_all(root.join(file).parent().unwrap()).unwrap();
+        fs::write(root.join(file), body).unwrap();
+    }
+    crate::mvp_adapter::git(&root, &["add", "crates", "src", "Cargo.toml"]);
+    let check = |count| {
+        check_layout_call(
+            &root,
+            &db,
+            (driver, "Task::flush"),
+            (worker, "Task::run", 2),
+            &[driver],
+            count,
+        );
+    };
+    build_graph_from(&root, &db, RustSource::Mvp).unwrap();
+    check(1);
+    fs::write(root.join(driver), harness.replace("mod worker;", "")).unwrap();
+    check(0);
+    update_file(&root, &db, driver).unwrap();
+    check(0);
+    fs::write(root.join(driver), harness).unwrap();
+    update_file(&root, &db, driver).unwrap();
+    check(1);
+}
+
+#[test]
+fn loose_layout_test_constructor_requires_one_explicit_driver_beside_the_flat_target() {
+    let (_dir, root, db) = built(RustSource::Mvp);
+    fs::create_dir_all(root.join("tests")).unwrap();
+    let driver = "tests/suite.rs";
+    let dest = "tests/support.rs";
+    let src = "tests/check.rs";
+    let body = "mod check; mod support;";
+    for (path, code) in [
+        (driver, body),
+        (dest, "pub struct Row(pub u8);"),
+        (src, "use crate::support::Row;\nfn make() { Row(3); }"),
+    ] {
+        fs::write(root.join(path), code).unwrap();
+    }
+    crate::mvp_adapter::git(&root, &["add", "tests"]);
+    let check = |count| {
+        check_layout_call(
+            &root,
+            &db,
+            (dest, "Row"),
+            (src, "make", 2),
+            &[driver],
+            count,
+        );
+    };
+    build_graph_from(&root, &db, RustSource::Mvp).unwrap();
+    check(1);
+    fs::write(root.join(driver), "mod support;").unwrap();
+    check(0);
+    update_file(&root, &db, driver).unwrap();
+    check(0);
+    fs::write(root.join(driver), body).unwrap();
+    update_file(&root, &db, driver).unwrap();
+    check(1);
+    let other = "tests/other.rs";
+    fs::write(root.join(other), body).unwrap();
+    crate::mvp_adapter::git(&root, &["add", other]);
+    update_file(&root, &db, other).unwrap();
+    check(0);
+}

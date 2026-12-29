@@ -1121,6 +1121,12 @@ envelope talks to the daemon socket directly.
   A matching input type, a named variant field or a shared borrow
   distinguishes these suggestions from identity conversions. They
   remain probable and supply no edit location for rename.
+  Rust rule 51 and graph extractor 103 distinguish tuple constructors
+  from unit structs for probable incoming calls. A flat test file can
+  be a child of a single suite. In a workspace missing package manifests,
+  its explicit parent supplies the module path. Calls on `self` can stay
+  in that same crate even if the layout also links sibling libraries.
+  The query checks each recorded root and never supplies a rename edit.
   Rust rule 50 and graph extractor 102 retain the origin of errors
   passed to a unique local `From<std::io::Error>` implementation.
   Incoming hints check the imports for filesystem calls, directory
