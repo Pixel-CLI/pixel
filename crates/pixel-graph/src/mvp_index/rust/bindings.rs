@@ -15,6 +15,7 @@
 pub(super) mod generic;
 pub(super) mod io;
 pub(super) mod payload;
+pub(super) mod slices;
 
 use tree_sitter::Node;
 
@@ -596,7 +597,6 @@ fn slice_origin(w: &Walker, binding: Node, value: Node) -> Option<String> {
         || !constant.chars().all(|c| c.is_alphanumeric() || c == '_')
         || local(w, source, constant).is_some()
         || generics_at(w.src, source).iter().any(|g| g == constant)
-        || w.receiver_guarded(value)
     {
         return None;
     }
@@ -613,6 +613,15 @@ fn slice_origin(w: &Walker, binding: Node, value: Node) -> Option<String> {
             .any(|token| matches!(token, b"break" | b"continue" | b"return"))
     {
         return None;
+    }
+    // An earlier arm may have tested this item in its guard even
+    // when the match expression itself was switched to another value.
+    if w.receiver_guarded(value)
+        || std::iter::successors(value.parent(), Node::parent)
+            .take_while(|n| *n != binding)
+            .any(|n| n.kind() == "match_pattern")
+    {
+        return Some(format!("slice {constant} {}", slices::guard(w, value)?));
     }
     Some(format!("slice {constant}"))
 }

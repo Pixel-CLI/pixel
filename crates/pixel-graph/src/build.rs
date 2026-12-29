@@ -293,7 +293,8 @@ pub const EXTRACTOR_VERSION_KEY: &str = "extractor_version";
 /// 108: refresh Rust caller suggestions from explicit imports (#1349).
 /// 109: refresh Rust caller suggestions for successful trait results (#1349).
 /// 110: refresh probable Rust callers from concrete generic inputs (#1349).
-pub const EXTRACTOR_VERSION: &str = "110";
+/// 111: refresh guarded dispatch over Rust trait slices (#1349).
+pub const EXTRACTOR_VERSION: &str = "111";
 
 /// A full build alone chooses the Rust resolver. The unavailable marker
 /// cannot distinguish a missing Cargo.toml from a failed index refresh
