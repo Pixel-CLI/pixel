@@ -4978,3 +4978,149 @@ fn loose_test_driver_can_connect_two_children_without_a_library_root() {
     update_file(&root, &db, entry).unwrap();
     check(0);
 }
+
+#[test]
+fn signature_witnesses_follow_the_resolved_callback_and_result_on_relink() {
+    const API: &str = "pub enum Job { One, Two }
+impl Job { pub fn ready(&self) -> bool { true } }
+pub struct Other;
+pub fn send<F>(n: usize, f: F) where F: Fn(Job, usize) -> bool { todo!() }
+pub fn make() -> Job { todo!() }
+pub struct Host;
+impl Host {
+    pub fn read(&self, f: impl FnOnce(&Job) -> bool) { todo!() }
+    pub fn load(&self) -> Result<(), Job> { todo!() }
+}
+";
+    const LIB: &str = "mod api;
+use api::{Host, send, Job};
+impl Host {
+    fn run(&self) {
+        self.read(|j| j.ready());
+        send(0, |j, n| j.ready());
+        if let Err(j) = self.load() { j.ready(); }
+        let mut j = api::make();
+        j.ready();
+        self.read(|j| { let j = other(); j.ready() });
+        send(0, |_, j| j.ready());
+        self.read(|j| j.ready()); self.read(|j| j.ready());
+        self.read(|j, other| j.ready());
+    }
+}
+fn scan(all: &[Job]) {
+    all.iter().filter(|j| j.ready());
+    [Job::One, Job::Two].into_iter().find(|j| j.ready());
+    [Job::One, Other::Two].into_iter().find(|j| j.ready());
+    all.iter().map(change).filter(|j| j.ready());
+}
+";
+    let (_dir, root, db) = built(RustSource::Mvp);
+    let src = "src/lib.rs";
+    let dest = "src/api.rs";
+    fs::write(root.join(src), LIB).unwrap();
+    fs::write(root.join(dest), API).unwrap();
+    crate::mvp_adapter::git(&root, &["add", "src"]);
+    let build = || build_graph_from(&root, &db, RustSource::Mvp).unwrap();
+    let check = |expected: &[u32]| {
+        let store = GraphStore::open(&db).unwrap();
+        let symbol = store
+            .symbol_by_id(id(&store, dest, "Job::ready"))
+            .unwrap()
+            .unwrap();
+        let mut lines = Vec::new();
+        for (edge, label) in
+            pixel_graph::mvp_adapter::rust_via::indirect_callers(&root, &store, &symbol).unwrap()
+        {
+            assert_eq!((edge.tier, edge.site_byte), (Tier::Probable, None));
+            assert!(label.contains("Job"), "{label}");
+            lines.push(edge.site_line);
+        }
+        lines.sort_unstable();
+        assert_eq!(lines, expected);
+        assert!(
+            store
+                .edges_to(symbol.id, Some(EdgeKind::Calls))
+                .unwrap()
+                .is_empty()
+        );
+        let plan = pixel_graph::rename::plan(&store, &root, &symbol, "start").unwrap();
+        assert!(!plan.files.contains_key(src));
+    };
+    let save = |source: &str| {
+        fs::write(root.join(dest), source).unwrap();
+        update_file(&root, &db, dest).unwrap();
+    };
+    build();
+    let all = [5, 6, 7, 9, 17, 18];
+    check(&all);
+    let changed = API
+        .replace("Fn(Job", "Fn(Other")
+        .replace("&Job", "&Other")
+        .replace("-> Job", "-> Other")
+        .replace("(), Job", "(), Other");
+    save(&changed);
+    check(&[17, 18]);
+    build();
+    check(&[17, 18]);
+    save(API);
+    check(&all);
+}
+
+#[test]
+fn signature_path_disambiguates_methods_only_in_the_declared_module() {
+    let (_dir, root, db) = built(RustSource::Mvp);
+    let lib = "crates/work/src/lib.rs";
+    let dest = "crates/work/src/jobs.rs";
+    let caller = "src/lib.rs";
+    let src = "struct Input;
+impl Input { fn jobs(&self) -> &work::jobs::List { todo!() } }
+fn run(input:&Input){ input.jobs().entries(); }
+fn two(input:&Input){ input.jobs(); input.jobs().entries(); }";
+    for (path, body) in [
+        (
+            "Cargo.toml",
+            "[package]\nname='app'\nversion='1.0.0'\n[dependencies]\nwork={path='crates/work'}",
+        ),
+        (
+            "crates/work/Cargo.toml",
+            "[package]\nname='work'\nversion='1.0.0'",
+        ),
+        (
+            lib,
+            "pub mod jobs; pub struct Builder; impl Builder { pub fn entries(&self) {} }",
+        ),
+        (
+            dest,
+            "pub struct List; impl List { pub fn entries(&self) {} }",
+        ),
+        (caller, src),
+    ] {
+        fs::create_dir_all(root.join(path).parent().unwrap()).unwrap();
+        fs::write(root.join(path), body).unwrap();
+    }
+    crate::mvp_adapter::git(&root, &["add", "src", "crates", "Cargo.toml"]);
+    build_graph_from(&root, &db, RustSource::Mvp).unwrap();
+    let check = |count| {
+        let store = GraphStore::open(&db).unwrap();
+        for (path, method, n) in [(lib, "Builder::entries", 0), (dest, "List::entries", count)] {
+            let target = store
+                .symbol_by_id(id(&store, path, method))
+                .unwrap()
+                .unwrap();
+            let hits = pixel_graph::mvp_adapter::rust_via::indirect_callers(&root, &store, &target)
+                .unwrap();
+            assert_eq!(hits.len(), n, "{method} {hits:?}");
+            if let Some((edge, via)) = hits.first() {
+                assert_eq!(
+                    (edge.site_line, edge.tier, edge.site_byte),
+                    (3, Tier::Probable, None)
+                );
+                assert!(via.contains("work::jobs::List"));
+            }
+        }
+    };
+    check(1);
+    fs::write(root.join(caller), src.replace("work::jobs", "other::jobs")).unwrap();
+    update_file(&root, &db, caller).unwrap();
+    check(0);
+}

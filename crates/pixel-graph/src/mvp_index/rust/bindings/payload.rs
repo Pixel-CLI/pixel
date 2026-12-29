@@ -94,6 +94,16 @@ fn closure<'a>(src: &[u8], node: Node<'a>, name: &str) -> Option<(Node<'a>, &'st
     let f = args.parent()?.child_by_field_name("function")?;
     let container = match text(src, f.child_by_field_name("field")?).as_str() {
         "sort_by_key" | "any" | "filter_map" | "find" | "flat_map" | "for_each" => "Vec",
+        "filter"
+            if f.child_by_field_name("value")?
+                .child_by_field_name("function")
+                .and_then(|call| call.child_by_field_name("field"))
+                .is_some_and(|field| {
+                    matches!(text(src, field).as_str(), "iter" | "iter_mut" | "into_iter")
+                }) =>
+        {
+            "Vec"
+        }
         "and_then" | "is_some_and" | "filter" => "Option",
         "is_ok_and" => "Result",
         _ => return None,
@@ -242,6 +252,7 @@ fn binding<'a>(w: &Walker, value: Node<'a>, container: &mut &'static str) -> Opt
         *container = match text(w.src, variant).as_str() {
             "Some" => "Option",
             "Ok" => "Result",
+            "Err" => "Err",
             _ => return None,
         };
     } else {
@@ -267,9 +278,14 @@ fn callback(w: &Walker, node: Node, name: &str) -> Option<String> {
         return None;
     }
     let f = args.parent()?.child_by_field_name("function")?;
-    if f.kind() != "identifier" {
-        return None;
-    }
+    let (line, callee) = match f.kind() {
+        "identifier" => (types::line(f), text(w.src, f)),
+        "field_expression" if f.child_by_field_name("value")?.kind() == "self" => {
+            let field = f.child_by_field_name("field")?;
+            (types::line(field), format!("self.{}", text(w.src, field)))
+        }
+        _ => return None,
+    };
     let params = slots(node.child_by_field_name("parameters")?)?;
     let first = *params.first()?;
     if first.kind() != "identifier" || text(w.src, first) != name {
@@ -278,9 +294,7 @@ fn callback(w: &Walker, node: Node, name: &str) -> Option<String> {
     let args = slots(args)?;
     let position = args.iter().position(|&n| n == node)?;
     Some(format!(
-        "callback {} {} {position}/{}/{}",
-        types::line(f),
-        text(w.src, f),
+        "callback {line} {callee} {position}/{}/{}",
         args.len(),
         params.len()
     ))
@@ -295,6 +309,10 @@ pub(in crate::mvp_index::rust) fn callbacks(
     let Some(params) = node.child_by_field_name("parameters").and_then(slots) else {
         return;
     };
+    let params = match params.as_slice() {
+        [first, rest @ ..] if first.kind() == "self_parameter" => rest,
+        all => all,
+    };
     for (position, param) in params.iter().enumerate() {
         if let Some((arity, owner)) = callback_type(src, *param) {
             outputs.push((
@@ -307,10 +325,28 @@ pub(in crate::mvp_index::rust) fn callbacks(
 
 fn callback_type(src: &[u8], node: Node) -> Option<(usize, String)> {
     let ty = node.child_by_field_name("type")?;
-    if ty.kind() != "abstract_type" {
-        return None;
-    }
-    let function = ty.child_by_field_name("trait")?;
+    let function = match ty.kind() {
+        "abstract_type" => ty.child_by_field_name("trait")?,
+        "type_identifier" if generics_at(src, node).contains(&text(src, ty)) => {
+            let decl = node.parent()?.parent()?;
+            let clause = named_children(decl)
+                .into_iter()
+                .find(|c| c.kind() == "where_clause")?;
+            let mut predicates = named_children(clause).into_iter().filter(|p| {
+                p.child_by_field_name("left")
+                    .is_some_and(|left| text(src, left) == text(src, ty))
+            });
+            let bounds = slots(predicates.next()?.child_by_field_name("bounds")?)?;
+            let [bound] = bounds.as_slice() else {
+                return None;
+            };
+            if predicates.next().is_some() || bound.kind() != "function_type" {
+                return None;
+            }
+            *bound
+        }
+        _ => return None,
+    };
     let name = function.child_by_field_name("trait")?;
     if !matches!(text(src, name).as_str(), "FnOnce" | "FnMut" | "Fn") {
         return None;
@@ -319,7 +355,8 @@ fn callback_type(src: &[u8], node: Node) -> Option<(usize, String)> {
     let (_, inner) = types::references(*args.first()?);
     let layer = types::outer_layer(src, inner, &generics_at(src, node))?;
     let owner = layer.path.last()?;
-    (!layer.dynamic && owner != "Self").then(|| (args.len(), owner.clone()))
+    (!layer.dynamic && owner != "Self" && (ty.kind() == "abstract_type" || layer.path.len() == 1))
+        .then(|| (args.len(), owner.clone()))
 }
 
 pub(in crate::mvp_index::rust) fn witness(w: &Walker, mut v: Node) -> Option<String> {
@@ -355,11 +392,44 @@ pub(in crate::mvp_index::rust) fn witness(w: &Walker, mut v: Node) -> Option<Str
                     text(w.src, v.child_by_field_name("field")?)
                 ));
             }
+            // Bare for loops already carry the crate root that proves
+            // the binding. Keep that evidence for navigation.
+            "array_expression"
+                if container == "Vec" && v.parent()?.kind() == "field_expression" =>
+            {
+                let items = slots(v)?;
+                let first = segments(w.src, *items.first()?)?;
+                let [owner, _] = first.as_slice() else {
+                    return None;
+                };
+                if !owner.starts_with(char::is_uppercase)
+                    || owner == "Self"
+                    || types::rooted_at(&first, &generics_at(w.src, v))
+                    || !items.iter().all(|&item| {
+                        item.kind() == "scoped_identifier"
+                            && segments(w.src, item).is_some_and(|s| s.len() == 2 && s[0] == *owner)
+                    })
+                {
+                    return None;
+                }
+                return Some(format!("typed array {owner}"));
+            }
             "call_expression" => {
                 let f = v.child_by_field_name("function")?;
                 if f.kind() != "field_expression" {
                     let path = segments(w.src, f)?;
                     let (name, prefix) = path.split_last()?;
+                    if depth > 0
+                        && container.is_empty()
+                        && prefix.len() == 1
+                        && prefix[0].starts_with(char::is_lowercase)
+                    {
+                        return Some(format!(
+                            "returned {} {} value",
+                            types::line(f.child_by_field_name("name")?),
+                            path.join("::")
+                        ));
+                    }
                     if container == "ResultOption" || (container == "Option" && prefix.len() > 1) {
                         if types::rooted_at(&path, &generics_at(w.src, v)) {
                             return None;
@@ -396,7 +466,11 @@ pub(in crate::mvp_index::rust) fn witness(w: &Walker, mut v: Node) -> Option<Str
                 }
                 let name = text(w.src, f.child_by_field_name("field")?);
                 let base = f.child_by_field_name("value")?;
+                let line = types::line(f.child_by_field_name("field")?);
                 match (name.as_str(), container) {
+                    (_, "Err") if base.kind() == "self" => {
+                        return Some(format!("returned {line} self.{name} Err"));
+                    }
                     ("map_err", "ResultOption") => {}
                     ("read", "unwrap") if base.kind() == "field_expression" => {
                         container = "ArcRwLock"
@@ -445,6 +519,9 @@ pub(in crate::mvp_index::rust) fn witness(w: &Walker, mut v: Node) -> Option<Str
                     ("borrow" | "borrow_mut", "") => container = "RefCell",
                     ("unwrap" | "expect", "") => container = "unwrap",
                     (_, "") if depth > 0 => return Some(format!("accessor .{name}()")),
+                    (_, "") if base.kind() == "identifier" => {
+                        return Some(format!("qualified {line} {}.{name}", text(w.src, base)));
+                    }
                     (_, "") => return None,
                     _ => return Some(format!("{container} .{name}()")),
                 }
