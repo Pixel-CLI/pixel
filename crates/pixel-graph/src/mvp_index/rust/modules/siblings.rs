@@ -58,18 +58,48 @@ pub(super) fn candidates(
         .map(|(i, _)| i)
         .take(MAX_BARE_ENTRIES + 1)
         .collect();
-    let branches = extra
-        .iter()
-        .filter(|&&i| {
-            files[i]
-                .facts
-                .items
-                .iter()
-                .any(|item| matches!(item.kind, ItemKind::Module { body: None, .. }))
-        })
-        .count();
+    let declares_module = |i: usize| {
+        files[i]
+            .facts
+            .items
+            .iter()
+            .any(|item| matches!(item.kind, ItemKind::Module { body: None, .. }))
+    };
+    let branches = extra.iter().filter(|&&i| declares_module(i)).count();
     if extra.len() <= MAX_BARE_ENTRIES && roots.len() + branches <= MAX_BARE_ENTRIES {
-        roots.extend(extra);
+        // Rust Reference, "Module source filenames". A flat test
+        // driver can declare another file in tests/ as a child. In
+        // this proposed layout keep its explicit parents, so the file
+        // does not also acquire a synthetic standalone crate. Two
+        // drivers still give two instances and cannot pick a route.
+        let mut children = HashSet::default();
+        for &i in &extra {
+            let Some((dir, _)) = files[i].path.rsplit_once('/') else {
+                continue;
+            };
+            if !dir.ends_with("/tests") {
+                continue;
+            }
+            for item in &files[i].facts.items {
+                if item.scope == 0
+                    && item.cfg.is_empty()
+                    && matches!(
+                        item.kind,
+                        ItemKind::Module {
+                            body: None,
+                            path: super::ModPath::Layout
+                        }
+                    )
+                {
+                    children.insert(format!("{dir}/{}.rs", item.name));
+                }
+            }
+        }
+        roots.extend(
+            extra
+                .into_iter()
+                .filter(|&i| !children.contains(files[i].path) || declares_module(i)),
+        );
         roots.sort_unstable();
     }
     if roots.len() >= 2 || has_libraries {

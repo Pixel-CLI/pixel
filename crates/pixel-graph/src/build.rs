@@ -285,7 +285,8 @@ pub const EXTRACTOR_VERSION_KEY: &str = "extractor_version";
 /// 100: retain Rust callback and result signatures for caller hints (#1349).
 /// 101: retain Rust argument positions and member projections for caller hints (#1349).
 /// 102: retain Rust I/O error producers for conversion caller hints (#1349).
-pub const EXTRACTOR_VERSION: &str = "102";
+/// 103: refresh tuple constructor and loose Rust module suggestions (#1349).
+pub const EXTRACTOR_VERSION: &str = "103";
 
 /// A full build alone chooses the Rust resolver. The unavailable marker
 /// cannot distinguish a missing Cargo.toml from a failed index refresh

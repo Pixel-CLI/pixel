@@ -162,7 +162,7 @@ use crate::mvp_index::codec;
 use crate::mvp_index::lang::{Extraction, Rules, World};
 
 /// Bumped by any change to the grammar or these rules.
-pub const VERSION: u32 = 50;
+pub const VERSION: u32 = 51;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LocalBinding {
@@ -522,6 +522,8 @@ pub enum ItemKind {
         fields: Vec<(String, TypeRef)>,
         /// A tuple or unit struct: its name is also a value.
         value: bool,
+        /// Only a tuple struct introduces a function constructor.
+        tuple: bool,
         derives: Vec<String>,
         /// A plain `#[derive(…)]` names `Default`, so `T::default()` is
         /// `T` (`methods::constructed`). One a `cfg_attr` applies proves
@@ -1301,13 +1303,18 @@ impl Facts {
                 ItemKind::Fn => record.push("fn".to_owned()),
                 ItemKind::Struct {
                     value,
+                    tuple,
                     derives,
                     plain_default,
                     fields,
                 } => {
                     record.extend([
                         "struct".to_owned(),
-                        flag(*value),
+                        if *tuple {
+                            "tuple".to_owned()
+                        } else {
+                            flag(*value)
+                        },
                         codec::record(derives),
                         flag(*plain_default),
                     ]);
@@ -1549,6 +1556,7 @@ fn decode_item(record: &[String]) -> Option<Item> {
                 .map(|pair| Some((pair[0].clone(), TypeRef::decode(pair.get(1)?)?)))
                 .collect::<Option<_>>()?,
             value: !field(7)?.is_empty(),
+            tuple: field(7)? == "tuple",
             derives: list(8)?,
             plain_default: field(9).is_some_and(|flag| !flag.is_empty()),
         },
@@ -2079,6 +2087,7 @@ mod contract_tests {
                     kind: ItemKind::Struct {
                         fields: Vec::new(),
                         value: true,
+                        tuple: true,
                         derives: vec!["Debug".to_owned(), "Default".to_owned()],
                         plain_default: true,
                     },

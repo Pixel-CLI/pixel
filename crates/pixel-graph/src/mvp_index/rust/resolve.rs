@@ -755,6 +755,23 @@ fn literal_hints(index: &mut Index<'_>, proven: &[Option<usize>]) -> Vec<mvp_mod
         .collect()
 }
 
+fn tuple_constructors(index: &Index<'_>) -> HashSet<usize> {
+    // Rust Reference, "Structs". A unit struct also binds a value,
+    // but that value is not a tuple constructor. Use the item already
+    // selected in the value namespace, including its disambiguator.
+    let mut tuples = HashSet::default();
+    for (file, source) in index.files.iter().enumerate() {
+        for (i, item) in source.facts.items.iter().enumerate() {
+            if matches!(item.kind, ItemKind::Struct { tuple: true, .. })
+                && let Some(id) = index.symbol(Def::Item(file, i as u32))
+            {
+                tuples.insert(id);
+            }
+        }
+    }
+    tuples
+}
+
 fn project_layout(
     layout: &Index<'_>,
     roots: &[usize],
@@ -801,6 +818,7 @@ fn project_layout(
         paths.push(path(lib));
         Some(mvp_model::CallEvidence::SiblingRoots(paths))
     };
+    let tuples = tuple_constructors(layout);
     let mut known: HashSet<_> = prior.iter().map(|h| (&h.src, h.line, &h.dst)).collect();
     if sibling {
         known.extend(deferred.iter().map(|h| (&h.src, h.line, &h.dst)));
@@ -819,8 +837,26 @@ fn project_layout(
         let probe = layout.method_probe.replace(MethodProbe::Strict);
         if let Some(dst) = *answer {
             let target = &world.symbols[dst];
-            if matches!(target.kind, SymbolKind::Function | SymbolKind::Method)
-                && let Some(evidence) = evidence(root, &target.uid, true)
+            // The sibling layout can be the only one that instantiates
+            // this crate. A resolved self call within it needs just the
+            // local entry, even if other calls import a sibling library.
+            let local = sibling
+                && root.1.is_none()
+                && target.kind == SymbolKind::Method
+                && edge.target.strip_prefix("self.") == Some(mvp_model::leaf(&target.name))
+                && entry(&target.uid) == Some(root);
+            let route = || {
+                if local {
+                    Some(mvp_model::CallEvidence::CrateRoot(
+                        layout.files[root.0].path.to_owned(),
+                    ))
+                } else {
+                    evidence(root, &target.uid, true)
+                }
+            };
+            if (matches!(target.kind, SymbolKind::Function | SymbolKind::Method)
+                || tuples.contains(&dst))
+                && let Some(evidence) = route()
                 && known.insert((&edge.src, edge.line, &target.uid))
             {
                 hints.push(mvp_model::CallHint {
@@ -891,9 +927,44 @@ fn project_layout(
     hints
 }
 
+// Cargo Book, "Integration Tests". A flat test file can also be
+// declared by a suite next to it. Only the explicit module tree can
+// explain a constructor imported from another child of that suite.
+fn test_constructor<'a>(
+    index: &'a Index<'_>,
+    choices: &[(ModId, Option<usize>)],
+    tuples: &HashSet<usize>,
+) -> Option<(&'a str, &'a str)> {
+    let (&[(child, Some(dst)), (standalone, None)] | &[(standalone, None), (child, Some(dst))]) =
+        choices
+    else {
+        return None;
+    };
+    if !tuples.contains(&dst) {
+        return None;
+    }
+    let tree = &index.tree;
+    let suite = &tree.crates[tree.modules[child].krate?];
+    let single = &tree.crates[tree.modules[standalone].krate?];
+    let target = &index.world.symbols[dst];
+    let file = *index.by_path.get(target.file.as_str())?;
+    if single.target != modules::Target::Test
+        || suite.target != modules::Target::Test
+        || single.root != standalone
+        || tree.modules[child].parent != Some(suite.root)
+        || !index
+            .instances(file, 0)
+            .iter()
+            .any(|&m| tree.modules[m].parent == Some(suite.root))
+    {
+        return None;
+    }
+    Some((&target.uid, index.files[tree.modules[suite.root].file].path))
+}
+
 /// Rust Reference, "Modules". A source file may be the root of one crate
-/// and a child of another. Keep a witness for each destination only if
-/// every instance resolves the call, with at least two distinct answers.
+/// and a child of another. For ordinary methods and free functions,
+/// require every instance to resolve with at least two distinct answers.
 fn entry_hints(index: &Index<'_>, proven: &[Option<usize>]) -> Vec<mvp_model::CallHint> {
     let shared: HashSet<_> = index
         .tree
@@ -906,6 +977,7 @@ fn entry_hints(index: &Index<'_>, proven: &[Option<usize>]) -> Vec<mvp_model::Ca
     if shared.is_empty() {
         return hints;
     }
+    let tuples = tuple_constructors(index);
     for (edge, answer) in index.world.edges.iter().zip(proven) {
         if edge.kind != EdgeKind::Call || answer.is_some() {
             continue;
@@ -919,7 +991,18 @@ fn entry_hints(index: &Index<'_>, proven: &[Option<usize>]) -> Vec<mvp_model::Ca
         let Some(choices) = index.decisions(edge) else {
             continue;
         };
+        let choices = choices.collect::<Vec<_>>();
+        if let Some((dst, root)) = test_constructor(index, &choices, &tuples) {
+            hints.push(mvp_model::CallHint {
+                src: edge.src.clone(),
+                dst: dst.to_owned(),
+                line: edge.line,
+                evidence: mvp_model::CallEvidence::CrateRoot(root.to_owned()),
+            });
+            continue;
+        }
         let witnesses = choices
+            .into_iter()
             .map(|(module, dst)| {
                 let target = &index.world.symbols[dst?];
                 if !matches!(target.kind, SymbolKind::Function | SymbolKind::Method) {
