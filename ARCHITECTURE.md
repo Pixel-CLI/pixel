@@ -1204,6 +1204,14 @@ envelope talks to the daemon socket directly.
   path names that library. Both roots must be detached from Cargo
   targets and file modules. A competing binding blocks the suggestion.
   This models a possible rustc `--extern` input for navigation only.
+  Rust rule 61 and graph extractor 113 preserve exact calls across
+  explicit file modules outside Cargo packages. When a leaf imports
+  `crate::sibling::item` unconditionally and cannot supply `sibling`
+  itself, it needs a declared parent. A qualified call alone rules out
+  a standalone file only for that site. A local binding, glob or other
+  import can keep the standalone interpretation possible. Every declared
+  parent must agree before the graph records an exact target or lets
+  rename edit the caller.
   With graph extractor 112, if the companion fails to refresh, the
   Rust build retries in a temporary directory with the same Git root
   and state safety checks. This index has no preceding generation, so
