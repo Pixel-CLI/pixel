@@ -192,7 +192,22 @@ pub fn wire(index: &mut Index<'_>, roots: &[usize]) -> Links {
             }
         }
     }
+    // A parameter may be the only mention of a dependency. Feed the
+    // stated crate name to the same tentative layout as a qualified call.
+    let mut typed = HashSet::default();
     for edge in index.world.edges {
+        if let Some(name) = receiver_crate(edge)
+            && let Some(src) = index.symbols.get(edge.src.as_str())
+            && let Some(&file) = index.by_path.get(index.world.symbols[*src].file.as_str())
+            && !index.files[file]
+                .names
+                .values()
+                .any(|items| items.contains_key(&name))
+            && index.files[file].globs.is_empty()
+            && let Some(root) = owner(file)
+        {
+            typed.insert((root, name));
+        }
         if let Some((name, _)) = edge.target.trim_start_matches("::").split_once("::")
             && let Some(&symbol) = index.symbols.get(edge.src.as_str())
             && let Some(&file) = index.by_path.get(index.world.symbols[symbol].file.as_str())
@@ -200,6 +215,9 @@ pub fn wire(index: &mut Index<'_>, roots: &[usize]) -> Links {
         {
             imports.entry(root).or_default().insert(name);
         }
+    }
+    for (root, name) in &typed {
+        imports.entry(*root).or_default().insert(name);
     }
     for (root, alias) in aliases {
         if let Some(names) = imports.get_mut(&root) {
@@ -377,6 +395,35 @@ pub fn wire(index: &mut Index<'_>, roots: &[usize]) -> Links {
     links
 }
 
+// A plain receiver type such as &git::Runner can import a sibling
+// without writing git:: in a call or use. Leave all actual method
+// selection to the existing receiver probe in the proposed layout.
+fn receiver_crate(edge: &mvp_model::Edge) -> Option<String> {
+    use crate::mvp_index::rust::{Context, Form, Receiver};
+
+    if !edge.context.starts_with("method") {
+        return None;
+    }
+    let Context {
+        form: Form::Method {
+            receiver: Receiver::Type(ty),
+            ..
+        },
+        cfg,
+        ..
+    } = Context::decode(&edge.context)?
+    else {
+        return None;
+    };
+    let [layer] = ty.layers.as_slice() else {
+        return None;
+    };
+    let [name, _] = layer.path.as_slice() else {
+        return None;
+    };
+    (!layer.dynamic && !reserved(name) && !cfg::is_false(&cfg)).then(|| name.clone())
+}
+
 fn standalone_root(index: &Index<'_>, file: usize) -> bool {
     index.sole_instance(file, 0).is_some_and(|id| {
         let module = &index.tree.modules[id];
@@ -466,6 +513,12 @@ pub fn function_hints(index: &Index<'_>, proven: &[Option<usize>]) -> Vec<mvp_mo
     {
         return vec![];
     }
+    let manifests: HashSet<_> = index
+        .world
+        .files
+        .iter()
+        .filter_map(|(path, _)| path.strip_suffix("/Cargo.toml"))
+        .collect();
     let mut functions: HashMap<_, Vec<_>> = HashMap::default();
     let mut modules = Vec::with_capacity(index.files.len());
     for (file, source) in index.files.iter().enumerate() {
@@ -539,7 +592,60 @@ pub fn function_hints(index: &Index<'_>, proven: &[Option<usize>]) -> Vec<mvp_mo
             }
             let source = index.files[origin].path;
             let group = group(source)?;
-            let lib = (*libraries.get(&(group, krate.clone()))?)?;
+            let select = || {
+                let (target, i) = modules[file].select(
+                    &path.join("::"),
+                    choices.iter().map(|&pair| (pair, &modules[pair.0])),
+                )?;
+                if modules[target].path() != path
+                    || index.files[target].facts.items[i].vis != Vis::Public
+                {
+                    return None;
+                }
+                Some((target, i))
+            };
+            // Rust Reference, "Module source filenames". A missing
+            // library driver could declare this file via pub mod.
+            // Report the module path only when neither package has a
+            // manifest and no library root can settle the question.
+            let Some(lib) = libraries.get(&(group, krate.clone())) else {
+                let [_, part] = path.as_slice() else {
+                    return None;
+                };
+                let (_, caller) = package(source)?;
+                let dir = format!("{group}/{krate}");
+                let caller_dir = source.rsplit_once("/src/")?.0;
+                if origin != file
+                    || caller == *krate
+                    || !cfg.is_empty()
+                    || index.tree.libs.contains_key(krate)
+                    || manifests.contains(caller_dir)
+                    || manifests.contains(dir.as_str())
+                    || index
+                        .by_path
+                        .contains_key(format!("{dir}/src/main.rs").as_str())
+                    || index
+                        .by_path
+                        .contains_key(format!("{dir}/src/{part}/mod.rs").as_str())
+                {
+                    return None;
+                }
+                let (target, i) = select()?;
+                if index.files[target].path != format!("{dir}/src/{part}.rs")
+                    || !standalone_root(index, target)
+                    || !index.files[target].facts.items[i].cfg.is_empty()
+                {
+                    return None;
+                }
+                let dst = index.symbol(Def::Item(target, i as u32))?;
+                return Some(CallHint {
+                    src: edge.src.clone(),
+                    line: edge.line,
+                    dst: index.world.symbols[dst].uid.clone(),
+                    evidence: CallEvidence::ModulePath(path.join("::")),
+                });
+            };
+            let lib = (*lib)?;
             let module = index.sole_instance(origin, 0)?;
             match index.extern_crate(module, krate) {
                 Res::Found(Def::Module(m)) if index.tree.modules[m].file == lib => {}
@@ -548,15 +654,7 @@ pub fn function_hints(index: &Index<'_>, proven: &[Option<usize>]) -> Vec<mvp_mo
                         && index.tree.modules[module].krate.is_none() => {}
                 _ => return None,
             }
-            let (target, i) = modules[file].select(
-                &path.join("::"),
-                choices.iter().map(|&pair| (pair, &modules[pair.0])),
-            )?;
-            if modules[target].path() != path
-                || index.files[target].facts.items[i].vis != Vis::Public
-            {
-                return None;
-            }
+            let (target, i) = select()?;
             let mut roots = vec![];
             if origin != file {
                 roots.push(index.files[origin].path.to_owned());

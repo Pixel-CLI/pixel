@@ -114,6 +114,9 @@ pub(super) fn publish(
             mvp_model::CallEvidence::UniqueMethod(witness) => {
                 format!("unique method, {}", witness.escape_debug())
             }
+            mvp_model::CallEvidence::ModulePath(name) => {
+                format!("module path {} (missing library root)", name.escape_debug())
+            }
             mvp_model::CallEvidence::ExternPrelude(name) => {
                 format!("extern prelude {} (glob may shadow)", name.escape_debug())
             }

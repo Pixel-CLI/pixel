@@ -1212,6 +1212,17 @@ envelope talks to the daemon socket directly.
   import can keep the standalone interpretation possible. Every declared
   parent must agree before the graph records an exact target or lets
   rename edit the caller.
+  Rust rule 62 also checks two kinds of incomplete source trees.
+  A type such as `&git::Runner` on a receiver can supply the name
+  of a sibling library to the existing method lookup. In a tree
+  missing a sibling's library root, `idx::sync::current()` can
+  suggest a unique public function in `crates/idx/src/sync.rs`.
+  This requires a direct path from a sibling entry point without
+  a package manifest on either side. An import hiding the crate
+  name or a competing module blocks the suggestion. Companion
+  schema 18 stores the path as evidence. Graph extractor 114
+  reports both cases as probable in `who-calls`. They add no
+  direct edges or rename sites.
   With graph extractor 112, if the companion fails to refresh, the
   Rust build retries in a temporary directory with the same Git root
   and state safety checks. This index has no preceding generation, so

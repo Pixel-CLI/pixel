@@ -31,7 +31,8 @@ use crate::rows;
 /// 15: accept paths witnessing an import across inferred Rust crate roots.
 /// 16: keep the trait declaration behind an implementation suggestion.
 /// 17: preserve the inferred crate root behind a trait dispatch hint.
-pub const SCHEMA_VERSION: i64 = 17;
+/// 18: preserve a module path when the library declaration is missing.
+pub const SCHEMA_VERSION: i64 = 18;
 
 /// The version of the full check of [`shape`], named in every stamp
 /// (`checked`): bumped whenever the check gets stricter, so that no build
@@ -47,6 +48,7 @@ pub(crate) const HINT_ROOTED_TRAIT: &str = "trait_root";
 pub(crate) const HINT_UNIQUE: &str = "unique";
 pub(crate) const HINT_SIBLINGS: &str = "siblings";
 pub(crate) const HINT_ROOT: &str = "root";
+pub(crate) const HINT_MODULE: &str = "module";
 pub(crate) const HINT_WILDCARD: &str = "wildcard";
 
 /// `PRAGMA application_id`: "PXMV". A SQLite file without it is not ours.

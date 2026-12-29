@@ -56,6 +56,8 @@ pub enum CallEvidence {
     },
     /// A named crate which an external wildcard import might shadow.
     ExternPrelude(String),
+    /// A qualified public function in an incomplete sibling source tree.
+    ModulePath(String),
 }
 
 /// The next generation, as changes to the current one. The store applies
