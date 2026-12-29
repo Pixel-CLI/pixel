@@ -36,8 +36,8 @@ pub(super) fn callers(
     let Some(tree) = parse_within(src, PARSE_BUDGET) else {
         return Ok(vec![]);
     };
-    let root = tree.root_node();
-    if !prelude_drop(src, root, target, owner) {
+    let module = tree.root_node();
+    if !prelude_drop(src, module, target, owner) {
         return Ok(vec![]);
     }
     let mut query = store.conn().prepare(
@@ -50,9 +50,10 @@ pub(super) fn callers(
             Ok((r.get::<_, i64>(0)?, r.get::<_, u32>(1)?))
         })?
         .collect::<Result<HashSet<_>, _>>()?;
-    let functions = functions(src, root);
+    let functions = functions(src, module);
     let mut hits = Vec::new();
-    for sym in store.symbols_in_file(file.id)? {
+    let symbols = store.symbols_in_file(file.id)?;
+    for sym in &symbols {
         let id = sym.id;
         if !sites.iter().any(|&(caller, _)| caller == id) {
             continue;
@@ -105,16 +106,38 @@ pub(super) fn callers(
                         |row| Ok((row.get::<_, u32>(0)?, row.get::<_, String>(1)?)),
                     )?
                     .collect::<Result<Vec<_>, _>>()?;
-                let [(start, method)] = rows.as_slice() else {
-                    continue;
+                // A missing package manifest can leave the constructor
+                // itself probable. Follow the same generation-checked
+                // suggestion who-calls would show for that constructor.
+                let mut projection = Vec::new();
+                let (start, method, via) = match rows.as_slice() {
+                    [(start, method)] => (*start, method, None),
+                    [] => {
+                        let mut defs = symbols.iter().filter(|s| s.qualified == path);
+                        let (Some(def), None) = (defs.next(), defs.next()) else {
+                            continue;
+                        };
+                        super::add_index_hints(root, store, def, &mut projection)?;
+                        let Some((_, via)) = projection
+                            .iter()
+                            .find(|(e, _)| e.src_id == id && e.site_line == line(constructor))
+                        else {
+                            continue;
+                        };
+                        (def.start_line, &def.name, Some(via))
+                    }
+                    _ => continue,
                 };
-                let Some(&def) = functions.get(&(*start, method.as_str())) else {
+                let Some(&def) = functions.get(&(start, method.as_str())) else {
                     continue;
                 };
                 let Some(label) = constructor_path(src, def, owner, var, shape) else {
                     continue;
                 };
-                label
+                match via {
+                    Some(via) => format!("{label} via {path} ({via})"),
+                    None => label,
+                }
             } else {
                 continue;
             };

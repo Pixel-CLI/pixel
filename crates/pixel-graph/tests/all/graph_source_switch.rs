@@ -5646,3 +5646,133 @@ fn loose_layout_test_constructor_requires_one_explicit_driver_beside_the_flat_ta
     update_file(&root, &db, other).unwrap();
     check(0);
 }
+
+#[test]
+fn inferred_layout_checks_a_sibling_family_before_suggesting_a_prefixed_crate() {
+    const PREFIX: &str = "pub extern crate kit_a as a; pub extern crate kit_b as b;";
+    const CALL: &str = "use kit::a; mod jobs { pub fn list() {} }\nfn main() { jobs::list(); kit_jobs::Job::new().run(); }";
+    let (_dir, root, db) = built(RustSource::Mvp);
+    let entry = "crates/app/src/main.rs";
+    let facade = "crates/kit/src/lib.rs";
+    let lib = "crates/jobs/src/lib.rs";
+    for (path, code) in [
+        ("Cargo.toml", "[workspace]\n"),
+        (entry, CALL),
+        (facade, PREFIX),
+        ("crates/a/src/lib.rs", "pub fn task() {}"),
+        ("crates/b/src/lib.rs", "pub fn start() {}"),
+        (
+            lib,
+            "pub struct Job;\nimpl Job { pub fn new() -> Self { Self } pub fn run(self) {} }",
+        ),
+    ] {
+        fs::create_dir_all(root.join(path).parent().unwrap()).unwrap();
+        fs::write(root.join(path), code).unwrap();
+    }
+    crate::mvp_adapter::git(&root, &["add", "crates", "Cargo.toml"]);
+    build_graph_from(&root, &db, RustSource::Mvp).unwrap();
+    let check = |expected| {
+        for method in ["Job::new", "Job::run"] {
+            check_layout_call(
+                &root,
+                &db,
+                (lib, method),
+                (entry, "main", 2),
+                &[entry, facade, lib],
+                expected,
+            );
+        }
+    };
+    check(1);
+    // A single re-export could just be a one-off rename.
+    fs::write(root.join(facade), "pub extern crate kit_a as a;").unwrap();
+    check(0);
+    update_file(&root, &db, facade).unwrap();
+    check(0);
+    fs::write(root.join(facade), PREFIX).unwrap();
+    update_file(&root, &db, facade).unwrap();
+    check(1);
+    fs::write(root.join(entry), CALL.replace("use kit::a;", "")).unwrap();
+    update_file(&root, &db, entry).unwrap();
+    check(0);
+    fs::write(root.join(entry), CALL).unwrap();
+    update_file(&root, &db, entry).unwrap();
+    check(1);
+    let other = "crates/kit-jobs/src/lib.rs";
+    fs::create_dir_all(root.join(other).parent().unwrap()).unwrap();
+    fs::write(root.join(other), "pub struct Job;").unwrap();
+    crate::mvp_adapter::git(&root, &["add", other]);
+    update_file(&root, &db, other).unwrap();
+    check(0);
+    build_graph_from(&root, &db, RustSource::Mvp).unwrap();
+    check(0);
+}
+
+#[test]
+fn inferred_layout_can_follow_a_projected_guard_constructor_only_in_the_current_index() {
+    const SOURCE: &str = "struct Guard;
+impl Drop for Guard {
+    fn drop(&mut self) {}
+}
+impl Guard {
+    fn lock() -> Result<Self, ()> { Ok(Self) }
+    fn maybe() -> Option<Self> { Some(Self) }
+}
+fn run() -> Result<(), ()> {
+    let a = Guard::lock()?;
+    drop(a);
+    let b = Guard::maybe();
+    drop(b);
+    Ok(())
+}
+";
+    let (_dir, root, db) = built(RustSource::Mvp);
+    let entry = "crates/app/src/lib.rs";
+    let file = "crates/app/src/guard.rs";
+    fs::create_dir_all(root.join(file).parent().unwrap()).unwrap();
+    fs::write(root.join("Cargo.toml"), "[workspace]\n").unwrap();
+    fs::write(
+        root.join(entry),
+        "mod guard; macro_rules! extra { () => {} } extra!();",
+    )
+    .unwrap();
+    fs::write(root.join(file), SOURCE).unwrap();
+    crate::mvp_adapter::git(&root, &["add", "crates", "Cargo.toml"]);
+    build_graph_from(&root, &db, RustSource::Mvp).unwrap();
+    let check = |lines: &[u32], projected| {
+        let store = GraphStore::open(&db).unwrap();
+        let target = id(&store, file, "Guard::drop");
+        let sym = store.symbol_by_id(target).unwrap().unwrap();
+        let hits =
+            pixel_graph::mvp_adapter::rust_via::indirect_callers(&root, &store, &sym).unwrap();
+        let mut found = Vec::new();
+        for (edge, label) in hits {
+            assert_eq!(edge.src_id, id(&store, file, "run"));
+            assert_eq!((edge.tier, edge.site_byte), (Tier::Probable, None));
+            assert_eq!(label.contains("unexpanded macro"), projected, "{label}");
+            found.push(edge.site_line);
+        }
+        found.sort_unstable();
+        assert_eq!(found, lines);
+        assert!(
+            store
+                .edges_to(target, Some(EdgeKind::Calls))
+                .unwrap()
+                .is_empty()
+        );
+    };
+    check(&[11, 13], true);
+    fs::write(root.join(file), SOURCE.replace("drop(a)", "drop(&a)")).unwrap();
+    check(&[], true);
+    update_file(&root, &db, file).unwrap();
+    check(&[13], true);
+    // The graph still has the same file. A newer companion alone must
+    // never justify a caller from a different snapshot.
+    fs::write(root.join(entry), "mod guard;").unwrap();
+    refresh(&root, &root.join(".pixel")).unwrap();
+    check(&[], true);
+    update_file(&root, &db, entry).unwrap();
+    check(&[13], false);
+    build_graph_from(&root, &db, RustSource::Mvp).unwrap();
+    check(&[13], false);
+}
