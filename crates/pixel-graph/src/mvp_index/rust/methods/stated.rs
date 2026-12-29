@@ -316,6 +316,20 @@ impl Index<'_> {
         let borrowed = source != arg;
         let agrees = match first {
             Argument::Conversion(key) if key == "borrow" => borrowed,
+            Argument::Conversion(key) if key.starts_with("io ") => {
+                let at = Pos {
+                    file: f,
+                    scope: 0,
+                    module: self.sole_instance(f, 0)?,
+                };
+                arg == "std::io::Error"
+                    && self.scoped(at, "std") == Res::Absent
+                    && matches!(
+                        self.extern_crate(at.module, "std"),
+                        Res::External | Res::Absent
+                    )
+                    && self.io_source(pos, key).is_some()
+            }
             Argument::Conversion(key) if !borrowed => {
                 let mut words = key.strip_prefix("project field ")?.split(' ');
                 let scope = words.next()?.parse().ok()?;
@@ -472,5 +486,86 @@ fn stated_call(c: &Context) -> Option<StatedCall<'_>> {
             ..
         } => Some((path, name, *scope, Some(method))),
         _ => None,
+    }
+}
+
+impl Index<'_> {
+    // Match the explicit import at the producer, including aliases.
+    // These are incoming suggestions only. External APIs and blanket
+    // impls are outside the indexed workspace.
+    fn io_source(&self, pos: Pos, key: &str) -> Option<()> {
+        let facts = &self.files[pos.file].facts;
+        let mut parts = key.strip_prefix("io ")?.split(' ');
+        let mut scope: u32 = parts.next()?.parse().ok()?;
+        let kind = parts.next()?;
+        let name = parts.next()?;
+        let local = if kind == "path" { "Path" } else { name };
+        let mut owner = None;
+        let import = loop {
+            let frame = facts.scopes.get(scope as usize)?;
+            if facts
+                .items
+                .iter()
+                .any(|i| i.scope == scope && i.name == local)
+            {
+                return None;
+            }
+            let mut imports = facts
+                .uses
+                .iter()
+                .filter(|u| u.scope == scope && u.local.as_deref() == Some(local));
+            if let Some(first) = imports.next() {
+                if imports.next().is_some() || !first.cfg.is_empty() {
+                    return None;
+                }
+                break first;
+            }
+            match frame.kind {
+                ScopeKind::Impl { .. } => owner = Some(scope),
+                ScopeKind::Block => (),
+                _ => return None,
+            }
+            scope = frame.parent?;
+        };
+        let root = import.path.first()?;
+        let at = Pos { scope, ..pos };
+        if self.scoped(at, root) != Res::Absent
+            || matches!(
+                self.extern_crate(pos.module, root),
+                Res::Found(_) | Res::Unknown
+            )
+        {
+            return None;
+        }
+        match kind {
+            "call" => match (import.path.join("::").as_str(), parts.next()?) {
+                (
+                    "std::fs",
+                    "read_dir" | "read" | "read_to_string" | "metadata" | "symlink_metadata"
+                    | "write" | "canonicalize",
+                )
+                | ("std::fs::File", "open" | "create")
+                | ("same_file::Handle", "from_path") => Some(()),
+                _ => None,
+            },
+            "path" if import.path == ["std", "path", "Path"] => {
+                let owner = owner?;
+                let mut methods = facts
+                    .assocs
+                    .iter()
+                    .filter(|a| a.owner == owner && a.name == name);
+                let method = methods.next()?;
+                if methods.next().is_some() || !method.cfg.is_empty() {
+                    return None;
+                }
+                let target = format!("chain-result {}", method.uid);
+                facts
+                    .outputs
+                    .iter()
+                    .any(|(key, ty)| *key == target && ty == "Path")
+                    .then_some(())
+            }
+            _ => None,
+        }
     }
 }

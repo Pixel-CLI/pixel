@@ -1756,6 +1756,11 @@ impl<'a> Walker<'a> {
         {
             return Argument::Conversion(key);
         }
+        if arg.kind() == "identifier"
+            && let Some(key) = bindings::io::witness(self, arg)
+        {
+            return Argument::Conversion(key);
+        }
         first
     }
 

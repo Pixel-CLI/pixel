@@ -5277,3 +5277,109 @@ impl Check for Queue {
     build();
     check(&[]);
 }
+
+#[test]
+fn io_error_conversion_requires_the_producer_and_a_unique_non_identity_impl() {
+    let (_dir, root, db) = built(RustSource::Mvp);
+    let lib = "src/lib.rs";
+    let model = "src/model.rs";
+    let definitions = r#"pub struct Failure;
+impl From<std::io::Error> for Failure {
+    fn from(_: std::io::Error) -> Self { Failure }
+}
+"#;
+    let callers = r#"mod model;
+use model::Failure;
+use std::{fs::{self, File}, path::Path};
+use same_file::Handle as Id;
+fn scan(p: &Path) -> Result<(), Failure> {
+    let files = match fs::read_dir(p) {
+        Ok(files) => files,
+        Err(e) => return Err(Failure::from(e)),
+    };
+    for file in files {
+        match file {
+            Ok(_) => (),
+            Err(e) => return Err(Failure::from(e)),
+        }
+    }
+    Id::from_path(p).map_err(|e| Failure::from(e))?;
+    File::open(p).map_err(|e| { let e = Failure; Failure::from(e) })?;
+    Ok(())
+}
+fn identity(r: Result<(), Failure>, other: Result<(), Failure>) {
+    let _ = other.map_err(|e| Failure::from(e));
+    match r { Ok(_) => (), Err(e) => { Failure::from(e); } }
+}
+struct Folder;
+impl Folder {
+    fn base(&self) -> &Path { Path::new(".") }
+    fn check(&self, follow: bool) {
+        let path = self.base().join("child");
+        let value = if follow { path.metadata() } else { path.symlink_metadata() };
+        match value { Ok(_) => (), Err(e) => { Failure::from(e); } }
+    }
+}
+fn local() {
+    use crate::custom as fs;
+    match fs::read_dir(".") { Ok(_) => (), Err(e) => { Failure::from(e); } }
+}
+mod custom {
+    pub fn read_dir(_: &str) -> Result<(), super::Failure> { Err(super::Failure) }
+}
+"#;
+    fs::write(root.join(model), definitions).unwrap();
+    fs::write(root.join(lib), callers).unwrap();
+    crate::mvp_adapter::git(&root, &["add", "src"]);
+    build_graph_from(&root, &db, RustSource::Mvp).unwrap();
+    let check = |expected: &[u32]| {
+        let store = GraphStore::open(&db).unwrap();
+        let target = store
+            .symbol_by_id(id(&store, model, "Failure::from"))
+            .unwrap()
+            .unwrap();
+        let hits =
+            pixel_graph::mvp_adapter::rust_via::indirect_callers(&root, &store, &target).unwrap();
+        let mut lines = Vec::new();
+        for (edge, label) in &hits {
+            assert_eq!((edge.tier, edge.site_byte), (Tier::Probable, None));
+            assert!(label.contains("From<std::io::Error>"), "{label}");
+            lines.push(edge.site_line);
+        }
+        lines.sort_unstable();
+        assert_eq!(lines, expected, "{hits:?}");
+        assert!(
+            store
+                .edges_to(target.id, Some(EdgeKind::Calls))
+                .unwrap()
+                .is_empty()
+        );
+        let plan = pixel_graph::rename::plan(&store, &root, &target, "convert").unwrap();
+        assert!(!plan.files.contains_key(lib));
+    };
+    check(&[8, 13, 16, 30]);
+    // A module in the impl file can give the same written input a
+    // different identity, without changing anything in the caller.
+    let shadow = "mod std { pub mod io { pub struct Error; } }";
+    fs::write(root.join(model), format!("{definitions}{shadow}")).unwrap();
+    update_file(&root, &db, model).unwrap();
+    check(&[]);
+    fs::write(root.join(model), definitions).unwrap();
+    update_file(&root, &db, model).unwrap();
+    check(&[8, 13, 16, 30]);
+    let changed = callers
+        .replace("same_file::Handle", "other::Handle")
+        .replace("path.symlink_metadata()", "other(path)");
+    fs::write(root.join(lib), changed).unwrap();
+    update_file(&root, &db, lib).unwrap();
+    check(&[8, 13]);
+    let rival = "impl From<u8> for Failure { fn from(_: u8) -> Self { Failure } }";
+    fs::write(root.join(model), format!("{definitions}{rival}")).unwrap();
+    update_file(&root, &db, model).unwrap();
+    check(&[]);
+    build_graph_from(&root, &db, RustSource::Mvp).unwrap();
+    check(&[]);
+    fs::write(root.join(model), definitions).unwrap();
+    update_file(&root, &db, model).unwrap();
+    check(&[8, 13]);
+}

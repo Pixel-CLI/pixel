@@ -1121,6 +1121,12 @@ envelope talks to the daemon socket directly.
   A matching input type, a named variant field or a shared borrow
   distinguishes these suggestions from identity conversions. They
   remain probable and supply no edit location for rename.
+  Rust rule 50 and graph extractor 102 retain the origin of errors
+  passed to a unique local `From<std::io::Error>` implementation.
+  Incoming hints check the imports for filesystem calls, directory
+  entries and `same_file::Handle::from_path`. Path metadata calls
+  must agree on both branches and start from the same declared Path.
+  External dependencies can change, so the suggestions stay probable.
   Rust rule 44 and graph extractor 96 also offer possible implementations
   of required trait methods for dynamic receivers and associated type
   bounds. A branch testing the receiver can exclude a provider, so its
