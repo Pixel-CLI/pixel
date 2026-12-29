@@ -131,6 +131,15 @@ fn add_index_hints(
             mvp_model::CallEvidence::SameLocal(peer) => {
                 format!("same local as .{}()", peer.escape_debug())
             }
+            mvp_model::CallEvidence::TraitDispatch(uid) => {
+                let Some(name) = uid.split('#').nth(1) else {
+                    continue;
+                };
+                if !current(&super::uid_file(&uid))? {
+                    continue;
+                }
+                format!("possible implementation of {}", name.escape_debug())
+            }
             mvp_model::CallEvidence::UniqueMethod(witness) => {
                 format!("unique method, {}", witness.escape_debug())
             }

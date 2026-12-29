@@ -1094,8 +1094,7 @@ envelope talks to the daemon socket directly.
   Rust rule 39 and graph extractor 91 let incoming queries follow
   a single trait bound on a generic parameter to its declaration.
   For an associated type, its own bound must identify a trait in
-  the same source file. These suggestions stop at the trait contract
-  because an implementation can override a default method.
+  the same source file. The contract is the first target of the query.
   Rust rule 40 and graph extractor 92 share the fallback's file-based
   module lookup with incoming queries. For a qualified function call
   the candidate must also match a unique library under `crates/` and
@@ -1122,6 +1121,13 @@ envelope talks to the daemon socket directly.
   A matching input type, a named variant field or a shared borrow
   distinguishes these suggestions from identity conversions. They
   remain probable and supply no edit location for rename.
+  Rust rule 44 and graph extractor 96 also offer possible implementations
+  of required trait methods for dynamic receivers and associated type
+  bounds. A branch testing the receiver can exclude a provider, so its
+  body gets no such hint. Companion schema 16 stores the declaration
+  UID with each hint. Incoming queries check that declaration, caller
+  and implementation against the indexed files. Direct edges and rename
+  still use the original resolution.
   The graph still uses its fallback when there is no `Cargo.toml` at
   the root, the root is not the top level of a Git worktree, or Git
   tracks `.pixel/`. It keeps this resolver's Rust edges

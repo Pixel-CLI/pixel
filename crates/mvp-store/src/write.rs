@@ -338,6 +338,9 @@ fn apply(conn: &mut Connection, delta: &Delta) -> Result<(), StoreError> {
                     mvp_model::CallEvidence::SameLocal(name) => {
                         (crate::schema::HINT_PEER, name.as_str())
                     }
+                    mvp_model::CallEvidence::TraitDispatch(uid) => {
+                        (crate::schema::HINT_TRAIT, uid.as_str())
+                    }
                     mvp_model::CallEvidence::UniqueMethod(name) => {
                         (crate::schema::HINT_UNIQUE, name.as_str())
                     }

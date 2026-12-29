@@ -288,6 +288,7 @@ pub(crate) fn unreadable(conn: &Connection) -> rusqlite::Result<Option<String>> 
                             && roots.all(|path| !path.is_empty() && paths.contains(path))
                     }
                     crate::schema::HINT_PEER
+                    | crate::schema::HINT_TRAIT
                     | crate::schema::HINT_UNIQUE
                     | crate::schema::HINT_WILDCARD => !value.is_empty(),
                     _ => false,
