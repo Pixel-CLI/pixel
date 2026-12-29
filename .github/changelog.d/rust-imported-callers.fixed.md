@@ -1,0 +1,1 @@
+**graph:** Rust `who-calls` now shows probable callers through explicit imports of platform-specific functions, public library functions in standalone examples and traits implemented for standard library types.

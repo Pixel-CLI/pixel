@@ -8,7 +8,7 @@
 use super::{DepKind, Extern, HashMap, HashSet, ItemKind, MAX_BARE_ENTRIES, SourceFile, number};
 use crate::mvp_index::rust::{Vis, cfg, resolve::Index};
 
-fn package(path: &str) -> Option<(&str, String)> {
+pub(in crate::mvp_index::rust) fn package(path: &str) -> Option<(&str, String)> {
     let dir = path
         .strip_suffix("/src/lib.rs")
         .or_else(|| path.strip_suffix("/src/main.rs"))

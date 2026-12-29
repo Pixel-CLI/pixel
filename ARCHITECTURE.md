@@ -1121,6 +1121,12 @@ envelope talks to the daemon socket directly.
   A matching input type, a named variant field or a shared borrow
   distinguishes these suggestions from identity conversions. They
   remain probable and supply no edit location for rename.
+  Rust rule 55 and graph extractor 108 follow explicit imports in
+  unresolved calls. A local path can name both sides of a complementary
+  cfg pair. A standalone file can name a public function through a
+  unique library and public module. An imported trait can supply an
+  associated function on the same standard library type at both ends.
+  These probable callers appear only in `who-calls` and cannot be renamed.
   Rust rule 54 and graph extractor 107 connect method calls to
   the item of a named iterator in a take_while predicate, a field
   under a matching cfg guard, a borrowed result reached through
