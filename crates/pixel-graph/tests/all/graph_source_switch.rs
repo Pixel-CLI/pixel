@@ -6823,3 +6823,119 @@ fn bare_imports_and_qualified_calls_survive_saves_without_renaming_a_shadow() {
             .is_empty()
     );
 }
+
+#[test]
+fn incomplete_sibling_sources_keep_qualified_and_typed_callers_out_of_rename() {
+    // The dependency may be supplied by rustc --extern. The method is
+    // named only by the parameter type. The other library lacks its driver.
+    const OPS: &str = "pub fn run(r: &git::Runner) {\n r.current();\n}\npub fn wrap(){\n idx::sync::current();\n}\n";
+    const GIT: &str = "pub struct Runner;\nimpl Runner {\n pub fn current(&self){}\n}";
+    const SYNC: &str = "pub fn current() {}";
+    let (_dir, root, db) = built(RustSource::Mvp);
+    let lib = "crates/git/src/lib.rs";
+    let src = "crates/ops/src/lib.rs";
+    let module = "crates/idx/src/sync.rs";
+    let save = |path: &str, body: &str| {
+        let path = root.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, body).unwrap();
+    };
+    for (path, body) in [
+        ("Cargo.toml", "[workspace]\n"),
+        (src, OPS),
+        (lib, GIT),
+        (module, SYNC),
+    ] {
+        save(path, body);
+    }
+    build_graph_from(&root, &db, RustSource::Mvp).unwrap();
+    let check = |shift: u32, method: bool, function: bool| {
+        let store = GraphStore::open(&db).unwrap();
+        for (path, name, caller, line, expected, label) in [
+            (
+                lib,
+                "Runner::current",
+                "run",
+                2,
+                method,
+                "crate root crates/ops/src/lib.rs -> crates/git/src/lib.rs",
+            ),
+            (
+                module,
+                "current",
+                "wrap",
+                5,
+                function,
+                "module path idx::sync (missing library root)",
+            ),
+        ] {
+            let target = store.symbol_by_id(id(&store, path, name)).unwrap().unwrap();
+            let hits = pixel_graph::mvp_adapter::rust_via::indirect_callers(&root, &store, &target)
+                .unwrap();
+            assert_eq!(hits.len(), usize::from(expected), "{name}: {hits:?}");
+            if let [(edge, via)] = hits.as_slice() {
+                assert_eq!(
+                    (
+                        edge.src_id,
+                        edge.dst_id,
+                        edge.site_line,
+                        edge.tier,
+                        edge.site_byte
+                    ),
+                    (
+                        id(&store, src, caller),
+                        target.id,
+                        line + shift,
+                        Tier::Probable,
+                        None
+                    )
+                );
+                assert_eq!(via, label);
+            }
+            assert!(
+                store
+                    .edges_to(target.id, Some(EdgeKind::Calls))
+                    .unwrap()
+                    .is_empty()
+            );
+            let plan = pixel_graph::rename::plan(&store, &root, &target, "next").unwrap();
+            assert!(!plan.files.contains_key(src));
+        }
+    };
+    check(0, true, true);
+    let edit = |path, body: &str| {
+        save(path, body);
+        update_file(&root, &db, path).unwrap();
+    };
+    edit(src, &format!("\n{OPS}"));
+    check(1, true, true);
+    edit(module, "fn current() {}");
+    check(1, true, false);
+    edit(module, SYNC);
+    check(1, true, true);
+    edit(lib, &format!("\n{GIT}"));
+    check(1, true, true);
+    edit(src, &format!("use unrelated as idx;\n{OPS}"));
+    check(1, true, false);
+    edit(src, &format!("use unrelated as git;\n{OPS}"));
+    check(1, false, true);
+    edit(src, OPS);
+    let competing = "crates/other/src/idx/sync.rs";
+    edit(competing, SYNC);
+    check(0, true, false);
+    edit(competing, "pub fn unrelated() {}");
+    check(0, true, true);
+    for path in [
+        "crates/idx/src/sync/mod.rs",
+        "crates/idx/src/main.rs",
+        "crates/idx/Cargo.toml",
+    ] {
+        edit(path, "");
+        check(0, true, false);
+        fs::remove_file(root.join(path)).unwrap();
+        update_file(&root, &db, path).unwrap();
+        check(0, true, true);
+    }
+    edit("crates/idx/src/lib.rs", "mod other;");
+    check(0, true, false);
+}

@@ -1740,6 +1740,10 @@ fn hints_follow_relinks_even_when_no_proven_edge_moves() {
         evidence: mvp_model::CallEvidence::TraitDispatch(a.uid.clone()),
         ..hint.clone()
     };
+    let partial = mvp_model::CallHint {
+        evidence: mvp_model::CallEvidence::ModulePath("other::tools".into()),
+        ..hint.clone()
+    };
     let wildcard = mvp_model::CallHint {
         evidence: mvp_model::CallEvidence::ExternPrelude("read".to_owned()),
         ..hint.clone()
@@ -1750,6 +1754,7 @@ fn hints_follow_relinks_even_when_no_proven_edge_moves() {
     };
     let expected = [
         hint.clone(),
+        partial.clone(),
         local.clone(),
         rooted("a.rs"),
         rooted("b.rs"),
@@ -1777,6 +1782,7 @@ fn hints_follow_relinks_even_when_no_proven_edge_moves() {
         hint,
         local,
         wildcard,
+        partial,
         via_trait,
         via_root,
         unique,

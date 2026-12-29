@@ -348,6 +348,9 @@ fn apply(conn: &mut Connection, delta: &Delta) -> Result<(), StoreError> {
                     mvp_model::CallEvidence::UniqueMethod(name) => {
                         (crate::schema::HINT_UNIQUE, name.as_str())
                     }
+                    mvp_model::CallEvidence::ModulePath(name) => {
+                        (crate::schema::HINT_MODULE, name.as_str())
+                    }
                     mvp_model::CallEvidence::ExternPrelude(name) => {
                         (crate::schema::HINT_WILDCARD, name.as_str())
                     }
