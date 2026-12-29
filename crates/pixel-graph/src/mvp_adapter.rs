@@ -143,6 +143,9 @@ pub fn source_is_current(stored: Option<&str>, wanted: RustSource) -> bool {
 /// The generation its Rust rows were written from goes with it: the build
 /// that records a source writes them again ([`merge_into`]) or not at all.
 pub(crate) fn record_source(store: &GraphStore, source: Option<&str>) -> Result<(), StoreError> {
+    store
+        .conn()
+        .exec_cached("DELETE FROM rust_caller_hints", [])?;
     store.conn().exec_cached(
         "DELETE FROM meta WHERE key = ?1",
         rusqlite::params![RUST_GENERATION_KEY],
@@ -281,9 +284,7 @@ pub fn switch_rust(root: &Path, store: &GraphStore, state: &Path) -> Result<(), 
 /// decides ([`apply`]), and records the generation they were written from
 /// ([`RUST_GENERATION_KEY`]).
 pub fn merge_into(store: &GraphStore, mvp: &mvp_store::Store) -> Result<(), BoxErr> {
-    apply(store, &rust_rows(store, mvp)?)?;
-    store.meta_set(RUST_GENERATION_KEY, &mvp.provenance()?.generation)?;
-    Ok(())
+    merge_scope(store, mvp, Scope::All, true)
 }
 
 /// The Rust rows written again after an update whose files are `batch`,
@@ -331,8 +332,30 @@ pub fn merge_again(
         again.extend(mvp.files_reaching(path)?);
     }
     again.extend(defined);
-    let scope = Scope::Files(&again);
-    apply_in(store, &rust_rows_in(store, mvp, scope)?, scope)?;
+    // A competing definition can change a hint between two kept files
+    // without redirecting a single direct edge. A restaged file can also
+    // have new symbol IDs even when its bytes are unchanged.
+    let project = again.iter().any(|path| path.ends_with(".rs"))
+        || written_from.as_deref() != Some(&mvp.provenance()?.generation);
+    merge_scope(store, mvp, Scope::Files(&again), project)
+}
+
+fn merge_scope(
+    store: &GraphStore,
+    mvp: &mvp_store::Store,
+    scope: Scope<'_>,
+    project: bool,
+) -> Result<(), BoxErr> {
+    let hints = if project {
+        mvp.all_possible_callers()?
+    } else {
+        Vec::new()
+    };
+    let (rows, paired) = project_rows(store, mvp, scope, &hints)?;
+    apply_in(store, &rows, scope)?;
+    if project {
+        rust_via::publish(store, &paired, hints)?;
+    }
     store.meta_set(RUST_GENERATION_KEY, &mvp.provenance()?.generation)?;
     Ok(())
 }
@@ -758,6 +781,17 @@ pub fn rust_rows_in(
     mvp: &mvp_store::Store,
     scope: Scope<'_>,
 ) -> Result<RustRows, BoxErr> {
+    Ok(project_rows(store, mvp, scope, &[])?.0)
+}
+
+type Projection = (RustRows, HashMap<String, i64>);
+
+fn project_rows(
+    store: &GraphStore,
+    mvp: &mvp_store::Store,
+    scope: Scope<'_>,
+    hints: &[mvp_model::CallHint],
+) -> Result<Projection, BoxErr> {
     let files: HashMap<String, i64> = match scope {
         Scope::All => store
             .files()?
@@ -784,6 +818,10 @@ pub fn rust_rows_in(
             }
             let mut paths: BTreeSet<String> = files.keys().cloned().collect();
             paths.extend(edges.iter().filter_map(|e| e.dst.as_deref().map(uid_file)));
+            for hint in hints {
+                paths.insert(uid_file(&hint.src));
+                paths.insert(uid_file(&hint.dst));
+            }
             let (mut ours, mut theirs) = (Vec::new(), Vec::new());
             for path in &paths {
                 ours.extend(rust_symbols(store, Some(path))?);
@@ -917,17 +955,22 @@ pub fn rust_rows_in(
             out.imports.push((id, target));
         }
     }
-    Ok(out)
+    Ok((out, paired))
 }
 
 /// The Rust symbols of `store`, of the file at `path` when one is given, as
 /// the pairing reads them.
 fn rust_symbols(store: &GraphStore, path: Option<&str>) -> Result<Vec<Sym<i64>>, StoreError> {
-    let mut stmt = store.conn().prepare_cached(
+    let filter = if path.is_some() {
+        "f.path = ?1"
+    } else {
+        "?1 IS NULL"
+    };
+    let mut stmt = store.conn().prepare_cached(&format!(
         "SELECT s.id, f.path, s.qualified, s.kind, s.start_line FROM symbols s
            JOIN files f ON f.id = s.file_id
-          WHERE f.lang = 'rust' AND (?1 IS NULL OR f.path = ?1) ORDER BY s.id",
-    )?;
+          WHERE f.lang = 'rust' AND {filter} ORDER BY s.id",
+    ))?;
     let rows = stmt.query_map([path], |r| {
         Ok(Sym {
             key: r.get::<_, i64>(0)?,

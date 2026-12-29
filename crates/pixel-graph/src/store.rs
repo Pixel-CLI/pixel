@@ -2040,6 +2040,11 @@ fn delete_file_rows(conn: &Connection, id: i64) -> Result<()> {
 }
 
 const SCHEMA: &str = "
+-- Ordered suggestions for who-calls only. Never editable edges.
+CREATE TABLE IF NOT EXISTS rust_caller_hints (
+  dst_id INTEGER PRIMARY KEY,
+  hints TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS js_assignment_facts (
   file_id INTEGER PRIMARY KEY,
   facts TEXT NOT NULL
