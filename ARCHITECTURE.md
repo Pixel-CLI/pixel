@@ -1223,6 +1223,16 @@ envelope talks to the daemon socket directly.
   schema 18 stores the path as evidence. Graph extractor 114
   reports both cases as probable in `who-calls`. They add no
   direct edges or rename sites.
+  Rust rule 63 and graph extractor 115 preserve explicit file-level
+  imports such as `use crate::auth::login;` in a fragment of a project.
+  With no manifest, driver, module declarations or opaque item generators,
+  all files must be peers at the root or live under `src/`. The whole
+  module path selects a file, and normal namespace and visibility rules
+  apply to the imported name. This assumes the conventional Rust layout.
+  A present parent file that does not declare its child contradicts that
+  layout. With declarations, a nested `mod.rs` cannot serve as a standalone
+  root for a child whose unconditional import requires a name it lacks.
+  The remaining candidate roots still have to agree.
   With graph extractor 112, if the companion fails to refresh, the
   Rust build retries in a temporary directory with the same Git root
   and state safety checks. This index has no preceding generation, so

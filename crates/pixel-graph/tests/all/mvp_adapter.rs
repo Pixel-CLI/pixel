@@ -465,3 +465,59 @@ fn bare_module_relinks_a_kept_import_after_an_entry_or_target_changes() {
         check(linked, Some(path));
     }
 }
+
+#[test]
+fn fragment_imports_follow_the_driver_and_recheck_unchanged_callers() {
+    const CALLER: &str =
+        "use crate::auth::login;\npub fn go() { login(); }\npub fn pass() { take(login); }";
+    const LOGIN: &str = "pub fn login() {}";
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    fs::create_dir(root.join("src")).unwrap();
+    let caller = "src/caller.rs";
+    let target = "src/auth.rs";
+    let driver = "src/lib.rs";
+    fs::write(root.join(caller), CALLER).unwrap();
+    fs::write(root.join(target), LOGIN).unwrap();
+    git(&root, &["init", "-q"]);
+    git(&root, &["add", "src"]);
+    let state = root.join(".pixel");
+    let check = |linked: bool| {
+        let (index, _) = refresh_changes(&root, &state).unwrap();
+        let edges = index.edges_of(caller).unwrap();
+        for kind in [
+            mvp_model::EdgeKind::Call,
+            mvp_model::EdgeKind::Import,
+            mvp_model::EdgeKind::Reference,
+        ] {
+            let hits: Vec<_> = edges
+                .iter()
+                .filter(|e| e.kind == kind && e.target.ends_with("login"))
+                .map(|e| e.dst.as_deref())
+                .collect();
+            assert_eq!(
+                hits,
+                [linked.then_some("src/auth.rs#login#function")],
+                "{kind:?}"
+            );
+        }
+    };
+    check(true);
+    for (path, body, linked) in [
+        (target, "fn login() {}", false),
+        (target, LOGIN, true),
+        (
+            caller,
+            "use other::login;\npub fn go(){ login(); }\npub fn pass(){ take(login); }",
+            false,
+        ),
+        (caller, CALLER, true),
+        (driver, "mod caller; mod auth { pub fn other() {} }", false),
+        (driver, "mod caller; mod auth;", true),
+    ] {
+        fs::write(root.join(path), body).unwrap();
+        check(linked);
+    }
+    fs::remove_file(root.join(driver)).unwrap();
+    check(true);
+}
