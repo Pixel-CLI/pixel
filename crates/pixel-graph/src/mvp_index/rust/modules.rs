@@ -392,7 +392,12 @@ pub fn build(
         if (possible.is_empty()
             && !entries.is_empty()
             && builder.package_of[index].is_none()
-            && entries.binary_search(&index).is_err())
+            && entries.binary_search(&index).is_err()
+            // An unconditional absolute import can rule out the
+            // standalone interpretation. Keep every declared parent.
+            && !files[index].facts.uses.iter().enumerate().any(|(i, u)| {
+                u.cfg.is_empty() && files[index].missing_root_name(&u.path, Some(i))
+            }))
             || !builder.tree.at.contains_key(&(index, 0))
         {
             let module = builder.module(index, 0, None, None, (None, None), Vec::new());

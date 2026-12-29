@@ -6765,3 +6765,61 @@ fn standalone_rustc_inputs_keep_qualified_calls_out_of_rename() {
     build_graph_from(&root, &db, RustSource::Mvp).unwrap();
     check(2, 0);
 }
+
+#[test]
+fn bare_imports_and_qualified_calls_survive_saves_without_renaming_a_shadow() {
+    let (_dir, root, db) = built(RustSource::Mvp);
+    let lib = "src/lib.rs";
+    let caller = "src/util.rs";
+    let target = "src/store.rs";
+    let other = "src/paths.rs";
+    let entry = "pub mod store; pub mod util; pub mod paths;";
+    let source =
+        "use crate::{store::open as start, paths::open};\npub fn run(){start(); open();}\n";
+    fs::write(root.join("Cargo.toml"), "[workspace]\n").unwrap();
+    fs::write(root.join(lib), entry).unwrap();
+    fs::write(root.join(caller), source).unwrap();
+    fs::write(root.join(target), "pub fn open(){}").unwrap();
+    fs::write(root.join(other), "pub fn open(){}").unwrap();
+    build_graph_from(&root, &db, RustSource::Mvp).unwrap();
+    let check = |line, expected: &str| {
+        let store = GraphStore::open(&db).unwrap();
+        let symbol = store
+            .symbol_by_id(id(&store, target, "open"))
+            .unwrap()
+            .unwrap();
+        let calls = store.edges_to(symbol.id, Some(EdgeKind::Calls)).unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(
+            (calls[0].src_id, calls[0].site_line, calls[0].tier),
+            (id(&store, caller, "run"), line, Tier::Exact)
+        );
+        let plan = pixel_graph::rename::plan(&store, &root, &symbol, "begin").unwrap();
+        let mut edited = fs::read_to_string(root.join(caller)).unwrap();
+        for edit in plan.files[caller].iter().rev() {
+            edited.replace_range(edit.start_byte..edit.end_byte, "begin");
+        }
+        assert_eq!(edited, expected);
+    };
+    let renamed = source.replace("store::open", "store::begin");
+    check(2, &renamed);
+    for file in [target, other, "src/extra.rs"] {
+        fs::write(root.join(file), "\npub fn open() {}").unwrap();
+        update_file(&root, &db, file).unwrap();
+        check(2, &renamed);
+    }
+    let direct = "pub fn run(){crate::store::open();}\n";
+    fs::write(root.join(caller), direct).unwrap();
+    update_file(&root, &db, caller).unwrap();
+    check(1, &direct.replace("open", "begin"));
+    fs::write(root.join(lib), "pub mod util; pub mod paths;").unwrap();
+    update_file(&root, &db, lib).unwrap();
+    let store = GraphStore::open(&db).unwrap();
+    let open = id(&store, target, "open");
+    assert!(
+        store
+            .edges_to(open, Some(EdgeKind::Calls))
+            .unwrap()
+            .is_empty()
+    );
+}

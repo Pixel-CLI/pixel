@@ -2040,3 +2040,75 @@ fn loose_caller_hints_never_depend_on_a_truncated_list_of_entries() {
     );
     assert!(check(MAX_BARE_ENTRIES + 1).is_empty());
 }
+
+#[test]
+fn c10_rust_bare_module_import_needs_a_root_that_can_supply_its_first_name() {
+    let source = "use crate::push::push;\npub fn send() { push(); }";
+    let mut files = [
+        ("lib.rs", "pub mod push; pub mod ship;"),
+        ("ship.rs", source),
+        ("push.rs", "pub fn push() {}"),
+    ];
+    let target = Some("push.rs#push#function");
+    assert_eq!(calls(&files), [edge("send", "push", target)]);
+    assert_eq!(
+        imports(&files),
+        [edge("ship.rs", "crate::push::push", target)]
+    );
+    // A standalone ship.rs could instead supply its own push module.
+    for prefix in [
+        "mod push { pub fn push() {} }",
+        "use another::push;",
+        "use another::*;",
+    ] {
+        let changed = format!("{prefix}\n{source}");
+        let mut variant = files;
+        variant[1].1 = &changed;
+        assert_eq!(calls(&variant), [edge("send", "push", None)], "{prefix}");
+    }
+    files[1].1 = "pub fn send() { crate::push::push(); }";
+    assert_eq!(calls(&files), [edge("send", "crate::push::push", target)]);
+    files[1].1 = "mod push { pub fn push() {} } pub fn send() { crate::push::push(); }";
+    assert_eq!(calls(&files), [edge("send", "crate::push::push", None)]);
+}
+
+#[test]
+fn c10_rust_bare_module_a_conditional_import_cannot_force_a_parent() {
+    // When the feature is off, worker.rs still builds as a standalone
+    // crate and the local service can supply a different run().
+    let files = [
+        ("lib.rs", "mod worker; mod service { pub fn run() {} }"),
+        (
+            "worker.rs",
+            "mod service {pub fn run() {}}\n#[cfg(feature=\"nested\")] use crate::extra::work;\npub fn send() { crate::service::run(); }",
+        ),
+    ];
+    assert_eq!(calls(&files), [edge("send", "crate::service::run", None)]);
+}
+
+#[test]
+fn c10_rust_bare_module_requires_agreement_between_declared_parents() {
+    // The same child can see either crate's inline implementation.
+    let mut files = [
+        ("lib.rs", "mod worker; mod service { pub fn run() {} }"),
+        ("main.rs", "mod worker; mod service { pub fn run() {} }"),
+        (
+            "worker.rs",
+            "use crate::service::run as go;\npub fn send() { go(); crate::service::run(); }",
+        ),
+    ];
+    for _ in 0..2 {
+        assert_eq!(
+            calls(&files),
+            [
+                edge("send", "go", None),
+                edge("send", "crate::service::run", None)
+            ]
+        );
+        assert_eq!(
+            imports(&files),
+            [edge("worker.rs", "crate::service::run", None)]
+        );
+        files.reverse();
+    }
+}

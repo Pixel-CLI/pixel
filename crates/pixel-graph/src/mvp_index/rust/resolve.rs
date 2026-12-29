@@ -1277,6 +1277,28 @@ pub struct SourceFile<'w> {
 }
 
 impl<'w> SourceFile<'w> {
+    // Rust Reference, "Path qualifiers". A standalone file cannot
+    // supply crate::sibling::item without a binding for sibling.
+    // A glob or another import could supply it. The import being
+    // checked cannot bootstrap itself (use crate::push::push).
+    pub(super) fn missing_root_name(&self, path: &[String], importing: Option<usize>) -> bool {
+        let [root, name, _, ..] = path else {
+            return false;
+        };
+        root == "crate"
+            && !matches!(name.as_str(), "core" | "std")
+            && !self.globs.contains_key(&0)
+            && self
+                .names
+                .get(&0)
+                .and_then(|names| names.get(name))
+                .is_none_or(|entries| {
+                    entries
+                        .iter()
+                        .all(|e| matches!(e, Entry::Use(i) if Some(*i as usize) == importing))
+                })
+    }
+
     fn new(path: &'w str, facts: Facts) -> SourceFile<'w> {
         let mut module_scope = Vec::with_capacity(facts.scopes.len());
         let mut trait_scope = HashMap::default();
@@ -1872,10 +1894,15 @@ impl<'w> Index<'w> {
         if context.scope as usize >= self.files[file].facts.scopes.len() {
             return None;
         }
+        let instances = self.instances(file, context.scope);
+        let needs_parent = instances.len() > 1
+            && matches!(&context.form, Form::Path(path) | Form::PathCall{path,..}
+                if self.files[file].missing_root_name(path, None));
         Some(
-            self.instances(file, context.scope)
+            instances
                 .iter()
                 .copied()
+                .filter(move |&m| !needs_parent || self.tree.modules[m].krate.is_some())
                 .map(move |module| (module, self.decide_at(file, module, &context, edge.kind))),
         )
     }
