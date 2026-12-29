@@ -6071,7 +6071,7 @@ fn wrong() { use other::launch; launch(); }
                 .unwrap();
             let hits = pixel_graph::mvp_adapter::rust_via::indirect_callers(&root, &store, &symbol)
                 .unwrap();
-            assert_eq!(hits.len(), usize::from(expected), "{uid} {hits:?}");
+            assert_eq!(hits.len(), usize::from(expected), "caller at {path}:{line}");
             for (edge, label) in hits {
                 assert_eq!(
                     (edge.src_id, edge.site_line),
