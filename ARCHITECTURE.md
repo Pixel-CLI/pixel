@@ -1287,29 +1287,29 @@ envelope talks to the daemon socket directly.
     wait for it (`write_rows_with`): on this repository (`bb4991fe`,
     `dev-release` build) that refresh is about 0.55 s of a one-file save,
     and `.pixel/` holds about 44 MB more.
-- Graph extractor 117 defaults to the per-site Ruby merge. The builder
-  reads `PIXEL_GRAPH_SOURCE_RUBY` through `pixel_graph::mvp_adapter::ruby_switch`.
+- Graph extractor 118 dispatches Ruby calls by site. The builder reads
+  `PIXEL_GRAPH_SOURCE_RUBY` through `pixel_graph::mvp_adapter::ruby_switch`.
   Unset or `hybrid` enables the merge. Use `v1` for the previous resolver.
-  Other explicit values keep their previous meaning and disable the merge.
-  Without Ruby files the graph records `ruby=waiting for source` and skips
-  the Ruby index until the first Ruby save. With Ruby sources, and the
-  merge enabled, the full build and every incremental
-  update refresh pixel-mvp's index in `.pixel/.pixel-mvp/` (any git work
-  tree, no `Cargo.toml` needed) and merge its Ruby answer into this
-  resolver's rows site by site (`mvp_adapter::ruby`, ADR-0037 of the
-  pixel-mvp research repository): where pixel-mvp resolves a site, its
-  targets replace this resolver's edges there (calls `exact`, references
-  `probable`; a target with no symbol here leaves an `unresolved_calls`
-  row); where it abstains or has no such site, this resolver's edge stays
-  in its tier; a site only pixel-mvp has (an ancestor, a route) gains its
-  edge. An edge of this resolver goes only where pixel-mvp proves another
-  target, so its right edges stay, and so do its wrong ones where
-  pixel-mvp abstains. The merge records its undo in `ruby_hybrid_edges`
-  and `ruby_hybrid_unresolved`, each row with its site's file:
-  `write_rows` restores this resolver's rows first, runs its passes as
-  without the switch, then merges again, file by file
-  (`ruby_switch::merge_again`), with the refresh of pixel-mvp's index that
-  ran beside those passes, as for Rust. The merge is decided per file, so only the
+  Other explicit values disable the merge. Without Ruby files the graph
+  records `ruby=waiting for source` and waits for the first Ruby save.
+  Full and incremental builds refresh the index in `.pixel/.pixel-mvp/`
+  at the root of a Git worktree, including one without a Cargo manifest.
+  A single indexed target with a corresponding graph symbol and exactly
+  one staged call at that file, line and name takes precedence. The builder
+  writes the exact edge directly, preserving the caller, receiver, original
+  spelling and byte position. Top-level calls with no caller stay pending.
+  The native resolver handles the remaining calls and references.
+  The per-site merge (`mvp_adapter::ruby`, ADR-0037) still handles mixed
+  evidence, calls split over lines, unmatched symbols and index-only sites.
+  A target absent from this graph leaves an unresolved row. References
+  stay probable. The merge records its changes in `ruby_hybrid_edges`
+  and `ruby_hybrid_unresolved`, with the file of each site.
+  On an edit, `write_rows` undoes those changes and holds staged Ruby
+  calls until the background refresh finishes. In affected files it
+  replays existing exact calls and every position at a newly proved key
+  (`ruby_switch::merge_again`). This recovers the native answer if a
+  separate file withdraws the proof without editing the caller.
+  The merge is decided per file, so only the
   files whose merge may have moved are planned again: the update's own,
   those whose rows the passes moved (a multiset hash of each Ruby file's
   rows before and after them, `ruby_switch::prints`), those pixel-mvp's

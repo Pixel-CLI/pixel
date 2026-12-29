@@ -155,7 +155,12 @@ pub fn site_name(kind: EdgeKind, receiver: Option<&str>, callee: &str) -> String
     {
         return format!("{controller}#{callee}");
     }
-    leaf(callee.trim_start_matches(['.', '#'])).to_string()
+    call_name(callee).to_string()
+}
+
+/// The name both the staged dispatcher and the merge use for a call.
+pub(crate) fn call_name(callee: &str) -> &str {
+    leaf(callee.trim_start_matches(['.', '#']))
 }
 
 /// `receiver` prefix of a route's reference (`extract::ruby_callbacks`).
