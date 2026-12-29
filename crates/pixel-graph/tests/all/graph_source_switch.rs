@@ -6712,3 +6712,56 @@ fn the_result_of_a_module_function_keeps_its_caller_when_storage_fails() {
     update_file(&root, &db, lib).unwrap();
     assert!(hits("Other").is_empty());
 }
+
+#[test]
+fn standalone_rustc_inputs_keep_qualified_calls_out_of_rename() {
+    // rustc --crate-type=rlib --crate-name=pkg pkg/lib.rs
+    // rustc --edition=2021 --extern pkg=libpkg.rlib bin/main.rs
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    crate::mvp_adapter::git(&root, &["init", "-q"]);
+    let db = root.join(".pixel/graph.db");
+    let src = "bin/main.rs";
+    let dst = "pkg/lib.rs";
+    let caller = "fn main() { pkg::serve() }";
+    for (path, body) in [
+        ("Cargo.toml", "[workspace]"),
+        (".pixel/.pixel-mvp", "blocked"),
+        (src, caller),
+        (dst, "pub fn serve() {}"),
+    ] {
+        fs::create_dir_all(root.join(path).parent().unwrap()).unwrap();
+        fs::write(root.join(path), body).unwrap();
+    }
+    crate::mvp_adapter::git(&root, &["add", "Cargo.toml", "bin", "pkg"]);
+    build_graph_from(&root, &db, RustSource::Mvp).unwrap();
+    let check =
+        |line, n| check_layout_call(&root, &db, (dst, "serve"), (src, "main", line), &[dst], n);
+    check(1, 1);
+    for (prefix, n) in [
+        ("extern crate pkg;", 1),
+        ("extern crate another as pkg;", 0),
+        ("mod pkg { pub fn serve() {} }", 0),
+        ("use other::pkg;", 0),
+        ("use other::*;", 0),
+        ("", 1),
+    ] {
+        fs::write(root.join(src), format!("{prefix}\n{caller}")).unwrap();
+        update_file(&root, &db, src).unwrap();
+        check(2, n);
+    }
+    fs::write(root.join(dst), "fn serve() {}").unwrap();
+    update_file(&root, &db, dst).unwrap();
+    check(2, 0);
+    fs::write(root.join(dst), "pub fn serve() {}").unwrap();
+    update_file(&root, &db, dst).unwrap();
+    check(2, 1);
+    // A package target has its own dependency list.
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname='app'\nversion='0.1.0'\n[[bin]]\nname='app'\npath='bin/main.rs'\n",
+    )
+    .unwrap();
+    build_graph_from(&root, &db, RustSource::Mvp).unwrap();
+    check(2, 0);
+}

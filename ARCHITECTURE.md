@@ -1199,6 +1199,11 @@ envelope talks to the daemon socket directly.
   when the qualified function resolves, its owned return type resolves
   in the declaring module and the Rust method probe identifies a single
   target from the caller. This adds no direct edge or rename occurrence.
+  Rust rule 60 also preserves qualified calls from a standalone
+  `main.rs` to a public function in a sibling `name/lib.rs` when the
+  path names that library. Both roots must be detached from Cargo
+  targets and file modules. A competing binding blocks the suggestion.
+  This models a possible rustc `--extern` input for navigation only.
   With graph extractor 112, if the companion fails to refresh, the
   Rust build retries in a temporary directory with the same Git root
   and state safety checks. This index has no preceding generation, so
