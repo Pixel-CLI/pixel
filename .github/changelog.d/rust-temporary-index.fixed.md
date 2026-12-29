@@ -1,1 +1,1 @@
-**graph:** Rust projects with a root Cargo.toml can keep their caller hints through a blocked companion index. When the index comes back, Pixel checks the source tree before showing suggestions built with temporary storage.
+**graph:** Rust projects with a root Cargo.toml can keep their caller hints through a blocked companion index. When the index comes back, Pixel checks the source tree before showing suggestions built with temporary storage. Rust `who-calls` also follows methods on declared results of module functions such as `store::open().len()` as probable callers.

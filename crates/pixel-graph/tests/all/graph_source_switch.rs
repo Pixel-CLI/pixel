@@ -6643,3 +6643,72 @@ impl Jar { pub fn size(&self) -> u8 { 11 } }
     fs::rename(&held, &index).unwrap();
     assert_eq!(hits(), [6], "full builds also remember their source");
 }
+
+#[test]
+fn the_result_of_a_module_function_keeps_its_caller_when_storage_fails() {
+    // The V1 fallback surfaced helper -> Store::len. The same link
+    // must survive both index locations without becoming a rename site.
+    let (_dir, root, db) = built(RustSource::Mvp);
+    let lib = "src/util.rs";
+    let path = "src/store.rs";
+    let hits = |owner: &str| {
+        let store = GraphStore::open(&db).unwrap();
+        let method = id(&store, path, &format!("{owner}::len"));
+        let target = store.symbol_by_id(method).unwrap().unwrap();
+        let helper = id(&store, lib, "helper");
+        let callers =
+            pixel_graph::mvp_adapter::rust_via::indirect_callers(&root, &store, &target).unwrap();
+        assert!(
+            !store
+                .edges_to(method, Some(EdgeKind::Calls))
+                .unwrap()
+                .iter()
+                .any(|e| e.src_id == helper)
+        );
+        let plan = pixel_graph::rename::plan(&store, &root, &target, "count_items").unwrap();
+        assert!(!plan.files.contains_key(lib));
+        callers
+            .into_iter()
+            .filter(|(e, _)| e.src_id == helper)
+            .map(|(e, label)| {
+                assert_eq!(
+                    (e.dst_id, e.site_line, e.tier, e.site_byte),
+                    (method, 2, Tier::Probable, None)
+                );
+                label
+            })
+            .collect::<Vec<_>>()
+    };
+    let expected = ["unique method, crate::store::open() -> Store"];
+    assert_eq!(hits("Store"), expected);
+    let index = root.join(".pixel/.pixel-mvp");
+    fs::rename(&index, root.join(".pixel/held")).unwrap();
+    fs::write(&index, "blocked").unwrap();
+    build_graph_from(&root, &db, RustSource::Mvp).unwrap();
+    assert_eq!(hits("Store"), expected);
+    fs::write(root.join("src/lib.rs"), "pub mod store; pub mod util;").unwrap();
+    update_file(&root, &db, "src/lib.rs").unwrap();
+    assert_eq!(hits("Store"), expected);
+    let source = fs::read_to_string(root.join(path)).unwrap();
+    let changed = format!(
+        "{}\npub struct Other; impl Other {{ pub fn len(&self) -> usize {{ 2 }} }}",
+        source
+            .replace("open() -> Store", "open() -> Other")
+            .replace("Store { n: 1 }", "Other")
+    );
+    fs::write(root.join(path), changed).unwrap();
+    assert!(hits("Store").is_empty());
+    update_file(&root, &db, path).unwrap();
+    assert!(hits("Store").is_empty());
+    assert_eq!(
+        hits("Other"),
+        ["unique method, crate::store::open() -> Other"]
+    );
+    fs::write(
+        root.join(lib),
+        "pub fn helper() -> usize {\n    other::store::open().len()\n}",
+    )
+    .unwrap();
+    update_file(&root, &db, lib).unwrap();
+    assert!(hits("Other").is_empty());
+}

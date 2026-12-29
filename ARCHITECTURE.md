@@ -1195,6 +1195,10 @@ envelope talks to the daemon socket directly.
   UID with each hint. Incoming queries check that declaration, caller
   and implementation against the indexed files. Direct edges and rename
   still use the original resolution.
+  Rust rule 59 preserves a probable caller such as `store::open().len()`
+  when the qualified function resolves, its owned return type resolves
+  in the declaring module and the Rust method probe identifies a single
+  target from the caller. This adds no direct edge or rename occurrence.
   With graph extractor 112, if the companion fails to refresh, the
   Rust build retries in a temporary directory with the same Git root
   and state safety checks. This index has no preceding generation, so

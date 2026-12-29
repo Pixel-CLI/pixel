@@ -590,6 +590,69 @@ impl Index<'_> {
             .then(|| (target, format!("{label} -> {ty}")))
     }
 
+    // Rust Reference, "Call expressions" and "Method-call expressions".
+    // A qualified call can name a free function rather than an associated
+    // constructor. Resolve the function at the call, its declared result
+    // at the definition, then probe the method from the calling module.
+    fn function_result(
+        &self,
+        pairs: &Pairs<'_>,
+        src: &str,
+        name: &str,
+        receiver: &super::Receiver,
+    ) -> Option<(usize, String)> {
+        use super::{Args, Ns, Pos, Projection, Receiver, Res};
+        let Receiver::Ctor {
+            scope,
+            path,
+            method,
+            projection: Projection::Direct,
+        } = receiver
+        else {
+            return None;
+        };
+        let caller = &self.world.symbols[*self.symbols.get(src)?];
+        let file = *self.by_path.get(caller.file.as_str())?;
+        let pos = Pos {
+            file,
+            scope: *scope,
+            module: self.sole_instance(file, *scope)?,
+        };
+        let mut function = path.clone();
+        function.push(method.clone());
+        let Res::Found(def @ Def::Item(f, i)) = self.path(pos, &function, Ns::Value, 0) else {
+            return None;
+        };
+        let item = &self.files[f].facts.items[i as usize];
+        if !matches!(item.kind, ItemKind::Fn) || self.macro_probe(pos, None) {
+            return None;
+        }
+        let uid = &self.world.symbols[self.symbol(def)?].uid;
+        let owner = pairs.single(&format!("returned value {uid}"))?;
+        let at = Pos {
+            file: f,
+            scope: item.scope,
+            module: self.sole_instance(f, item.scope)?,
+        };
+        let result = self.path(at, &[owner.to_owned()], Ns::Type, 0);
+        let Res::Found(Def::Item(file, item)) = self.type_def(result, 0) else {
+            return None;
+        };
+        let ty = (file, item);
+        if !self.is_type(ty) {
+            return None;
+        }
+        let Res::Found(found @ Def::Assoc(..)) =
+            self.method_on(pos, ty, name, false, receiver, &Args::Unknown)
+        else {
+            return None;
+        };
+        Some((
+            self.symbol(found)?,
+            format!("{}() -> {owner}", function.join("::")),
+        ))
+    }
+
     // An ambiguous accessor spelling is useful only once the type
     // of each intermediate value is known. A global method name on
     // its own never supplies a receiver.
@@ -704,6 +767,7 @@ impl Index<'_> {
                 if (producer.is_empty()
                     && payload.is_empty()
                     && ctx.cfg.is_empty()
+                    && !matches!(receiver, super::Receiver::Ctor { .. })
                     && !local.as_ref().is_some_and(|l| l.passed.is_some()))
                     || cfg::is_false(&ctx.cfg)
                 {
@@ -735,7 +799,8 @@ impl Index<'_> {
                         self.declared_projection(
                             &pairs, &edge.src, &name, &payload, &receiver, &ctx.cfg,
                         )
-                    })?;
+                    })
+                    .or_else(|| self.function_result(&pairs, &edge.src, &name, &receiver))?;
                 let dst = &self.world.symbols[index].uid;
                 if known.contains(&(&edge.src, edge.line, dst)) {
                     return None;
