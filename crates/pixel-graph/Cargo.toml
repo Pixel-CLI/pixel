@@ -38,7 +38,7 @@ tree-sitter-ruby = "0.23"
 # tree-sitter 0.27 loads through `tree-sitter-language`. Kotlin is
 # `tree-sitter-kotlin-ng` (MIT, tree-sitter-grammars/tree-sitter-kotlin): the
 # older `tree-sitter-kotlin` crate pins tree-sitter `>= 0.21, < 0.23`.
-tree-sitter-php = "0.25"
+tree-sitter-php = "0.26"
 tree-sitter-c = "0.24"
 tree-sitter-swift = "0.7"
 tree-sitter-elixir = "0.3"
