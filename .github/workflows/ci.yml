@@ -425,7 +425,7 @@ jobs:
       # Prebuilt binary; the profile lives in .config/nextest.toml.
       - name: Install cargo-nextest
         if: ${{ needs.changes.outputs.cargo == 'true' }}
-        uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2
+        uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2
         with:
           tool: cargo-nextest
 
@@ -589,7 +589,7 @@ jobs:
         if: ${{ needs.changes.outputs.scripts == 'true' }}
         run: python3 scripts/test-split-symbols.py
 
-      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         if: needs.changes.outputs.scripts == 'true'
         with:
           node-version: 24
@@ -889,7 +889,7 @@ jobs:
       # Prebuilt binary, same pinned installer as nextest above and cross in
       # cross-build.yml.
       - name: Install cargo-deny
-        uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2
+        uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2
         with:
           tool: cargo-deny
 
